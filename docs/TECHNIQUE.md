@@ -1,0 +1,758 @@
+# Patchwarden — documentation technique
+
+> Référence unique du projet : architecture, protocole, sécurité, données, déploiement,
+> exploitation et feuille de route. Tenue à jour à chaque évolution.
+
+---
+
+## Sommaire
+
+1. [Objectif et périmètre](#1-objectif-et-périmètre)
+2. [Architecture](#2-architecture)
+3. [Arborescence du dépôt](#3-arborescence-du-dépôt)
+4. [Ports et flux réseau](#4-ports-et-flux-réseau)
+5. [Sécurité : PKI, enrôlement, mTLS](#5-sécurité--pki-enrôlement-mtls)
+6. [Protocole agent ↔ serveur (7171)](#6-protocole-agent--serveur-7171)
+7. [Agents : Debian et Windows](#7-agents--debian-et-windows)
+8. [Politiques de mise à jour et planification](#8-politiques-de-mise-à-jour-et-planification)
+9. [Jobs : cycle de vie](#9-jobs--cycle-de-vie)
+10. [Interface web et API REST (7272)](#10-interface-web-et-api-rest-7272)
+11. [Authentification : local, LDAP/AD, OIDC](#11-authentification--local-ldapad-oidc)
+12. [Journalisation et audit](#12-journalisation-et-audit)
+13. [Modèle de données (SQLite)](#13-modèle-de-données-sqlite)
+14. [Configuration du serveur](#14-configuration-du-serveur)
+15. [Déploiement : paquet Debian natif](#15-déploiement--paquet-debian-natif)
+16. [Déploiement : Docker](#16-déploiement--docker)
+17. [Installation des agents](#17-installation-des-agents)
+18. [Build, CI et releases](#18-build-ci-et-releases)
+19. [Exploitation : sauvegarde, mise à jour, dépannage](#19-exploitation--sauvegarde-mise-à-jour-dépannage)
+20. [Limites connues et feuille de route](#20-limites-connues-et-feuille-de-route)
+
+---
+
+## 1. Objectif et périmètre
+
+Patchwarden centralise l'**inventaire logiciel** et l'**application des mises à jour** d'un parc
+**Debian 13** et **Windows** (10/11/Server 2016+).
+
+| Fonction | Détail |
+|---|---|
+| Inventaire | Paquets dpkg (Debian), applications du registre *Uninstall* (Windows), OS, noyau, IP, redémarrage requis |
+| Détection des MAJ | `apt` (Debian, distinction sécurité), Windows Update (API WUA, KB, sévérité MSRC), `winget` (applications tierces Windows) |
+| Application | Immédiate (« instantanée »), planifiée (jours + heure + fuseau) ou manuelle, par **host** ou **groupe de hosts** |
+| Ciblage | Portée *toutes* / *sécurité uniquement*, filtre par source, exclusions avec joker, sélection manuelle de MAJ |
+| Redémarrage | Jamais / si nécessaire / toujours, après patch |
+| Interface | Dashboard, Hosts (ajout Debian/Windows, applications installées, MAJ, historique), Groupes, Planification, Logiciels (inventaire transverse), Jobs, Journaux, Utilisateurs, Paramètres |
+| Sécurité | mTLS agent ↔ serveur avec CA interne, jetons d'enrôlement à usage unique, empreinte épinglée, RBAC 3 rôles, CSRF, audit |
+| Auth UI | Comptes locaux (argon2), LDAP / Active Directory, OIDC (Authentik, Keycloak, Entra ID…) |
+| Déploiement | Image Docker **ou** paquet `.deb` natif qui crée le service automatiquement |
+| Journaux | stdout + fichiers à rotation quotidienne (serveur et agents), audit en base, sortie complète de chaque job |
+| Notifications | Webhook JSON (Slack, Mattermost, Discord, Teams Workflows, n8n…) sur échec et/ou succès |
+
+**Ce que Patchwarden n'est pas** : un miroir de paquets (les agents téléchargent depuis leurs
+sources habituelles : dépôts Debian, Windows Update/WSUS, winget), ni un outil de déploiement
+de logiciels nouveaux.
+
+---
+
+## 2. Architecture
+
+```
+                         ┌───────────────────────────── Serveur Patchwarden (Rust, binaire unique) ─────────────────────────────┐
+  Navigateur ──HTTPS────▶│ :7272  UI (SPA embarquée) + API REST /api/*  ── auth (session cookie + CSRF), RBAC                     │
+  (admin/opérateur)      │                                                                                                       │
+                         │ Planificateur (30 s) ── politiques global > groupe > host ──▶ création de jobs                       │
+                         │                                                                                                       │
+                         │ SQLite (WAL)  ── hosts, paquets, MAJ, jobs, politiques, utilisateurs, sessions, audit                 │
+                         │                                                                                                       │
+  Agents ─────mTLS──────▶│ :7171  API agents /api/v1/*  (long-poll, inventaire, résultats)  + /install.sh /install.ps1 /downloads │
+                         │        CA interne (rcgen) : signe les CSR des agents                                                 │
+                         └───────────────────────────────────────────────────────────────────────────────────────────────────────┘
+        ▲                                   ▲
+        │ long-poll GET /api/v1/poll        │ POST /api/v1/inventory, /jobs/{id}/start|result
+ ┌──────┴───────────────┐          ┌────────┴──────────────┐
+ │ Agent Debian (root)  │          │ Agent Windows (SYSTEM)│
+ │ systemd              │          │ service Windows       │
+ │ apt / dpkg           │          │ WUA (COM via PS) +    │
+ │                      │          │ winget + registre     │
+ └──────────────────────┘          └───────────────────────┘
+```
+
+### « Pull » ou « push » ?
+
+Les deux, sans ouvrir de port sur les machines gérées :
+
+* **Push logique** : l'agent maintient en permanence une requête **long-poll** (`GET /api/v1/poll?wait=50`)
+  vers le serveur. Dès qu'un job est créé (clic dans l'UI, créneau planifié, mode instantané),
+  le serveur réveille la requête en attente (`tokio::sync::Notify`) : le job part **immédiatement**
+  (latence < 1 s), même derrière NAT/pare-feu sortant.
+* **Pull** : l'agent **scanne périodiquement** (intervalle défini par la politique, 60 min par défaut)
+  et remonte l'inventaire + les MAJ disponibles. C'est ce scan qui fait « tomber » les nouvelles MAJ
+  dans la console et déclenche le mode **instantané**.
+
+Les agents n'écoutent sur aucun port : seul le serveur expose 7171 et 7272.
+
+### Choix techniques
+
+| Composant | Choix | Raison |
+|---|---|---|
+| Langage | **Rust** (édition 2021) | Binaires statiques sans runtime, mémoire sûre, même code pour Debian et Windows |
+| HTTP | axum 0.8 + hyper 1 + boucle d'acceptation maison | Accès au certificat client TLS par connexion (identification de l'agent) |
+| TLS | rustls 0.23 + fournisseur **ring** | Pas d'OpenSSL, pas de cmake, cross-compilation Windows triviale |
+| PKI | rcgen 0.13 | CA, certificats serveur, signature des CSR agents |
+| Base | SQLite (sqlx, WAL, migrations embarquées) | Zéro dépendance externe ; suffisant pour plusieurs milliers d'hôtes |
+| UI | HTML/CSS/JS vanilla, embarqués dans le binaire (rust-embed) | Pas de chaîne de build Node, CSP stricte (`script-src 'self'`) |
+| Windows Update | API WUA (COM) via scripts PowerShell embarqués | API officielle, robuste, indépendante de la langue (GUID de catégories) |
+| Service Windows | crate `windows-service` | Service natif avec redémarrage automatique en cas d'échec |
+
+---
+
+## 3. Arborescence du dépôt
+
+```
+patchwarden/
+├── Cargo.toml                    # workspace + profil release (LTO, strip)
+├── crates/
+│   ├── common/                   # types du protocole partagés (serde)
+│   ├── server/
+│   │   ├── migrations/           # schéma SQLite (sqlx migrate, embarqué)
+│   │   ├── ui/                   # SPA : index.html, app.js, style.css, favicon.svg
+│   │   └── src/
+│   │       ├── main.rs           # CLI (run, info, reset-password, sample-config, healthcheck)
+│   │       ├── config.rs         # config TOML + surcharges d'environnement
+│   │       ├── pki.rs            # CA, certificats 7171 / 7272, signature CSR
+│   │       ├── tlsserve.rs       # accept loop HTTP(S), injection du cert client
+│   │       ├── agent_api.rs      # API 7171 (enrôlement, long-poll, inventaire, résultats)
+│   │       ├── scripts.rs        # install.sh / install.ps1 / downloads / commandes d'installation
+│   │       ├── policy.rs         # politiques, héritage, calcul des créneaux, création de jobs
+│   │       ├── scheduler.rs      # boucle 30 s : instantané, planifié, expiration, purge
+│   │       ├── notify.rs         # webhooks
+│   │       ├── logging.rs        # tracing stdout + fichiers à rotation
+│   │       └── web/              # API REST UI : auth.rs (local/LDAP/OIDC), api.rs, users.rs
+│   └── agent/
+│       └── src/
+│           ├── main.rs           # CLI (run, enroll, inventory, status, service …)
+│           ├── runner.rs         # long-poll, scans périodiques, exécution séquentielle des jobs
+│           ├── client.rs         # client HTTP mTLS + enrôlement
+│           ├── tls.rs            # vérificateur à CA épinglée
+│           ├── linux.rs          # dpkg/apt
+│           ├── windows.rs        # WUA + winget + registre
+│           ├── winget_parse.rs   # parseur de la sortie winget (en-têtes localisés)
+│           ├── service.rs        # service Windows
+│           └── scripts/          # wu_scan.ps1, wu_install.ps1 (embarqués)
+├── packaging/
+│   ├── server.toml.example       # configuration commentée (installée en /etc/patchwarden/server.toml)
+│   ├── debian/                   # unités systemd + scripts mainteneur (postinst…)
+│   ├── scripts/                  # install-agent.sh / install-agent.ps1 (servis par le serveur)
+│   └── build-release.sh          # construit dist/ (debs + agents)
+├── Dockerfile, docker-compose.yml
+├── .github/workflows/            # ci.yml (tests, clippy, cross Windows), release.yml (debs, GitHub Release, GHCR)
+└── docs/TECHNIQUE.md             # ce document
+```
+
+---
+
+## 4. Ports et flux réseau
+
+| Port | Sens | Protocole | Usage |
+|---|---|---|---|
+| **7272/tcp** | navigateur → serveur | HTTPS (auto-signé par défaut) ou HTTP derrière reverse proxy | Interface web + API REST + `/install.*` + `/downloads/*` |
+| **7171/tcp** | agent → serveur | HTTPS **mTLS** (CA interne) | Enrôlement, long-poll, inventaire, résultats + scripts/binaires d'installation |
+| sortant agents | agent → Internet/WSUS | selon OS | dépôts Debian, Windows Update / WSUS, sources winget |
+| sortant serveur (optionnel) | serveur → IdP / annuaire / webhook | HTTPS / LDAP(S) | OIDC, LDAP, notifications |
+
+Règles de pare-feu minimales : autoriser **7171** depuis les réseaux des agents, **7272** depuis
+les postes d'administration. Aucun port entrant sur les agents.
+
+---
+
+## 5. Sécurité : PKI, enrôlement, mTLS
+
+### 5.1 PKI interne (générée au premier démarrage, `<data_dir>/pki/`)
+
+| Fichier | Rôle |
+|---|---|
+| `ca.crt` / `ca.key` (0600) | CA « Patchwarden Internal CA », ECDSA P-256, 20 ans, `pathLen=0` |
+| `server.crt` / `server.key` | Certificat du port 7171 signé par la CA, EKU `serverAuth`, SAN = `public_host` + `extra_sans` + hostname + `localhost`/`127.0.0.1`. **Réémis automatiquement** si la liste des SAN change, **en conservant la clé** (l'épinglage des scripts reste valide). |
+| `web.crt` / `web.key` | Certificat auto-signé de l'UI 7272 (mode `tls = "self-signed"`) |
+| `server.sans` | Liste des SAN du certificat 7171 courant |
+
+L'**empreinte de la CA** (`sha256:<hex>`) est affichée dans *Paramètres* et dans chaque commande
+d'installation : `patchwarden-server info` l'affiche aussi en CLI.
+
+### 5.2 Enrôlement d'un agent
+
+1. Un opérateur crée le host dans l'UI (**Hosts → Ajouter**, nom + **Debian/Windows** + groupe).
+   Le serveur génère un **jeton aléatoire 192 bits**, n'en stocke que le **SHA-256**, valable
+   `enroll_token_hours` (72 h par défaut), **à usage unique**.
+2. L'UI affiche une commande prête à copier :
+   * **Debian** : `curl -k --pinnedpubkey 'sha256//<clé publique 7171>' https://srv:7171/install.sh | sudo bash -s -- …`
+     → `curl` refuse la connexion si la clé publique du serveur ne correspond pas (anti-MITM
+     sans CA publique).
+   * **Windows** : PowerShell (admin) qui installe un `ServerCertificateValidationCallback`
+     comparant le **SHA-256 du certificat 7171** avant de télécharger `install.ps1` et l'agent.
+3. L'agent :
+   1. récupère `GET /api/v1/ca`, calcule son empreinte et la **compare à `--ca-fingerprint`**
+      (échec = arrêt immédiat « possible interception ») ;
+   2. génère **localement** sa paire de clés ECDSA P-256 (la clé privée ne quitte jamais l'hôte) ;
+   3. envoie une **CSR** + le jeton + son OS à `POST /api/v1/enroll` en TLS vérifié contre la CA épinglée ;
+4. Le serveur vérifie le jeton (hash, expiration) et que **l'OS déclaré dans l'UI correspond**,
+   signe la CSR (CN = **UUID du host**, EKU `clientAuth`, validité `cert_days`), enregistre
+   l'**empreinte du certificat** et invalide le jeton. Un premier **scan** est mis en file.
+
+### 5.3 Authentification des requêtes agents
+
+* Le port 7171 demande un certificat client (`WebPkiClientVerifier` avec
+  `allow_unauthenticated` pour que `/enroll`, `/ca`, `/install.*` restent accessibles).
+* Chaque requête de l'API agents exige un certificat client dont l'**empreinte SHA-256** correspond
+  à un host `active` en base. **Supprimer un host révoque donc instantanément son agent** (403),
+  sans CRL. Réenrôler (`Réenrôler` dans l'UI + `--force`) remplace l'empreinte.
+* Côté agent, le vérificateur valide la chaîne vers la **seule CA épinglée** (pas les CA système).
+  Par défaut (`relaxed_hostname_check = true`) un nom ne figurant pas dans les SAN est toléré,
+  la chaîne et l'EKU `serverAuth` restant vérifiés (un certificat d'agent, `clientAuth`, ne
+  peut pas usurper le serveur). Mettre `false` pour exiger la correspondance stricte du nom.
+
+### 5.4 Interface web
+
+* Mots de passe locaux : **argon2id** (sel aléatoire), longueur minimale 10.
+* Session : jeton aléatoire 256 bits en cookie `HttpOnly`, `SameSite=Lax`, `Secure` (si TLS) ;
+  seul son SHA-256 est stocké. Durée `session_hours`.
+* **CSRF** : jeton de session renvoyé à la connexion, exigé dans `X-CSRF-Token` pour toute
+  requête non-GET.
+* En-têtes : CSP stricte (aucun script inline), `X-Frame-Options: DENY`, `nosniff`,
+  `Referrer-Policy: same-origin`. Toutes les valeurs dynamiques de l'UI sont échappées.
+* Échec de connexion : délai de 700 ms + entrée d'audit `login.failed` (avec IP).
+
+### 5.5 RBAC
+
+| Rôle | Droits |
+|---|---|
+| `viewer` | Lecture : dashboard, hosts, inventaires, MAJ, jobs, politiques, logiciels |
+| `operator` | + ajout/suppression/modification de hosts et groupes, politiques, scans/patchs/redémarrages, annulation de jobs, audit |
+| `admin` | + utilisateurs, journal technique du serveur, chemins |
+
+---
+
+## 6. Protocole agent ↔ serveur (7171)
+
+Toutes les charges utiles sont en JSON ; les types sont définis dans `crates/common/src/lib.rs`
+(`PROTOCOL_VERSION = 1`).
+
+| Méthode | Chemin | Auth | Corps / réponse |
+|---|---|---|---|
+| GET | `/api/v1/ca` | aucune | PEM de la CA |
+| POST | `/api/v1/enroll` | jeton | `EnrollRequest{token, hostname, os, csr_pem, agent_version}` → `EnrollResponse{host_id, cert_pem, ca_pem}` |
+| GET | `/api/v1/poll?wait=50` | mTLS | `PollResponse{jobs:[Job], settings:{scan_interval_minutes}}` — bloque jusqu'à 55 s s'il n'y a rien |
+| POST | `/api/v1/inventory` | mTLS | `Inventory{hostname, os, os_info, ip_addresses, packages[], updates[], reboot_required, agent_version, collected_at, warnings[]}` → 204 |
+| POST | `/api/v1/jobs/{id}/start` | mTLS | 204, ou **409** si le job a été annulé entre-temps |
+| POST | `/api/v1/jobs/{id}/result` | mTLS | `JobResult{outcome, output, applied[], failed[], reboot_required, rebooting}` → 204 |
+| GET | `/install.sh`, `/install.ps1` | aucune | scripts d'installation |
+| GET | `/downloads/{fichier}` | aucune | binaires/paquets agents de `downloads_dir` |
+| GET | `/api/v1/downloads` | aucune | liste des fichiers disponibles |
+
+Types de jobs (`JobKind`, sérialisé avec `"type"`) :
+
+```json
+{"type":"scan"}
+{"type":"reboot"}
+{"type":"upgrade","scope":"security","reboot":"if_required",
+ "exclusions":["linux-image*","KB5034441"],"sources":["apt"],"only":[]}
+```
+
+* `scope` : `all` | `security`
+* `reboot` : `never` | `if_required` | `always`
+* `exclusions` : correspondance insensible à la casse sur l'id, le nom ou le KB ; `*` final = préfixe
+* `sources` : `apt`, `windows_update`, `winget` (vide = toutes)
+* `only` : liste explicite d'identifiants (prioritaire, ignore exclusions et sources)
+
+Robustesse : l'agent relance le long-poll avec backoff exponentiel (5 s → 120 s) ; l'envoi d'un
+résultat est réessayé 30 fois (backoff jusqu'à 5 min). Un job « envoyé » mais jamais démarré
+(agent redémarré) est **remis en file** après 10 min.
+
+---
+
+## 7. Agents : Debian et Windows
+
+### 7.1 Commun
+
+* Binaire unique `patchwarden-agent` (~6 Mo), sans dépendance.
+* Commandes : `run`, `enroll --server --token --ca-fingerprint [--force]`, `inventory [--refresh]`
+  (JSON local, sans serveur — utile au diagnostic), `status`, et sous Windows `service install|uninstall|start|stop`.
+* Exécution **séquentielle** (verrou interne) des scans et jobs : jamais deux `apt`/WUA en parallèle.
+* Après chaque patch : envoi du résultat **puis** nouveau scan et envoi de l'inventaire, puis
+  redémarrage éventuel (60 s de délai pour laisser partir les messages).
+
+| | Debian | Windows |
+|---|---|---|
+| Exécution | service systemd `patchwarden-agent` (root) | service `PatchwardenAgent` (LocalSystem), redémarrage auto sur échec |
+| Config | `/etc/patchwarden/agent.toml` | `C:\ProgramData\Patchwarden\agent.toml` |
+| Clé / certificats | `/var/lib/patchwarden-agent/` (0700, clé 0600) | `C:\ProgramData\Patchwarden\` (ACL SYSTEM + Administrateurs) |
+| Journaux | `/var/log/patchwarden-agent/*.log` (14 j) + `journalctl -u patchwarden-agent` | `C:\ProgramData\Patchwarden\logs\` (14 j) |
+
+### 7.2 Debian (13 « Trixie », fonctionne aussi sur 12 et dérivées)
+
+* **Inventaire** : `dpkg-query -W` (paquets `ii`, version, architecture, mainteneur), `/etc/os-release`,
+  `/etc/debian_version`, noyau courant.
+* **MAJ disponibles** : `apt-get update` puis simulation `apt-get -s dist-upgrade`, analyse des
+  lignes `Inst paquet [ancienne] (nouvelle origine [arch])`. **Sécurité** = origine contenant
+  `security` (ex. `Debian-Security:13/stable-security`). Les nouvelles dépendances (sans
+  version installée) ne sont pas listées : elles sont tirées automatiquement.
+* **Application** :
+  * aucune restriction → `apt-get dist-upgrade` ;
+  * sinon → `apt-get install --only-upgrade <paquets éligibles>`.
+  * Options : `DEBIAN_FRONTEND=noninteractive`, `--force-confdef --force-confold` (les fichiers de
+    configuration modifiés localement sont conservés), `DPkg::Lock::Timeout=600` (attend
+    `unattended-upgrades`), `NEEDRESTART_MODE=l`.
+  * Si dpkg a été interrompu : `dpkg --configure -a` puis nouvelle tentative.
+  * Les paquets réellement mis à jour sont déterminés en **comparant les versions dpkg avant/après**.
+* **Redémarrage requis** : `/run/reboot-required`, ou noyau plus récent dans `/boot`, ou paquet
+  `linux-image-$(uname -r)` mis à jour depuis le démarrage (comparaison avec `/proc/version`).
+* **Redémarrage** : `shutdown -r +1` (repli `systemctl reboot --when=+60`).
+
+### 7.3 Windows (10, 11, Server 2016 → 2025)
+
+* **Inventaire** : registre `HKLM\…\Uninstall` (vues 64 et 32 bits), en excluant
+  `SystemComponent=1` et les correctifs (`ParentKeyName`) ; OS depuis `CurrentVersion`
+  (détection Windows 11 par numéro de build ≥ 22000).
+* **Windows Update** : script `wu_scan.ps1` → `Microsoft.Update.Session` /
+  `Search("IsInstalled=0 and IsHidden=0 and Type='Software'")`. Sécurité = catégorie
+  *Security Updates* ou *Critical Updates* (**GUID**, donc indépendant de la langue) ou
+  sévérité MSRC renseignée. Respecte la configuration WU de la machine (WSUS/GPO inclus).
+* **Installation WU** : `wu_install.ps1` re-cherche, filtre par **UpdateID**, accepte les EULA,
+  télécharge, installe, renvoie le code par MAJ (2 = OK, 3 = OK avec erreurs, 4 = échec, 5 = annulé)
+  et l'indicateur `RebootRequired`.
+* **winget** : localisé dans `C:\Program Files\WindowsApps\Microsoft.DesktopAppInstaller_*\winget.exe`
+  (absent du PATH du compte SYSTEM). Détection via `winget upgrade --include-unknown`
+  (parseur tolérant aux en-têtes localisés), application paquet par paquet :
+  `winget upgrade --id <Id> --exact --silent --accept-package-agreements --accept-source-agreements`.
+  Code `0x8A150109` = installé, redémarrage requis.
+  *winget n'est pas supporté officiellement sur Windows Server 2019 et antérieurs : l'agent le signale
+  en avertissement et continue avec Windows Update.*
+* **Redémarrage requis** : clés `WindowsUpdate\Auto Update\RebootRequired` et
+  `Component Based Servicing\RebootPending`, + retour WUA.
+* **Redémarrage** : `shutdown.exe /r /t 60 /d p:2:17`.
+* Les scripts PowerShell sont **embarqués dans le binaire**, écrits dans `ProgramData\Patchwarden\tmp`
+  avec BOM UTF-8, exécutés via Windows PowerShell 5.1 (`-ExecutionPolicy Bypass`), puis supprimés.
+
+---
+
+## 8. Politiques de mise à jour et planification
+
+### 8.1 Héritage
+
+```
+host (si définie)  >  groupe du host (si définie)  >  globale (toujours présente)
+```
+
+Dans l'UI : *Planification* (globale + liste des politiques spécifiques), fiche **groupe**,
+onglet **Politique** d'un host. « Revenir à l'héritage » supprime la politique spécifique.
+
+### 8.2 Champs
+
+| Champ | Valeurs | Effet |
+|---|---|---|
+| `mode` | `manual` / `instant` / `scheduled` | Déclenchement (voir ci-dessous) |
+| `days` | 1 (lundi) … 7 (dimanche) | Jours du créneau planifié |
+| `time` | `HH:MM` | Heure du créneau, dans `timezone` |
+| `timezone` | IANA (`Europe/Paris`…) | Gestion correcte des changements d'heure |
+| `update_scope` | `all` / `security` | Portée |
+| `reboot` | `never` / `if_required` / `always` | Redémarrage après patch |
+| `sources` | `apt`, `windows_update`, `winget` | Sources concernées (vide = toutes) |
+| `exclusions` | motifs (virgule / ligne) | Ex. `linux-image*`, `KB5034441`, `Mozilla.Firefox` |
+| `scan_interval` | 5 … 10080 min | Fréquence de scan des agents (transmise à chaque long-poll) |
+
+### 8.3 Modes
+
+* **Manuel** : rien d'automatique. Les MAJ sont visibles ; l'opérateur clique *Patcher maintenant*,
+  *Installer la sélection* (MAJ choisies une à une), ou lance une action groupée (sélection de hosts
+  ou groupe entier).
+* **Instantané** : à chaque passage du planificateur (30 s), si le host a au moins une MAJ
+  **éligible** (portée + sources + exclusions) et aucun patch actif, un job est créé.
+  Garde-fous : pas de relance pendant `retry_after_failure_minutes` après un échec ; pas de
+  nouveau job tant que l'inventaire post-patch n'est pas remonté.
+* **Planifié** : un job est créé quand l'heure locale entre dans `[time, time + 59 min]` un jour
+  sélectionné — la fenêtre de 59 min permet de **rattraper** un créneau si le serveur redémarrait
+  à l'heure pile. Chaque créneau n'est déclenché qu'une fois par host (`last_schedule_slot`).
+  L'agent rafraîchit les sources avant d'appliquer : les MAJ apparues après le dernier scan sont prises.
+  Les jobs planifiés/instantanés restés en file plus de 24 h (host éteint) sont annulés.
+
+---
+
+## 9. Jobs : cycle de vie
+
+```
+queued ──(long-poll)──▶ sent ──(/start)──▶ running ──(/result)──▶ success | failed
+   │                      │                    │
+   └─(annulation UI)──▶ cancelled             └─(> job_timeout_minutes)──▶ failed « délai dépassé »
+                          └─(> 10 min sans /start)──▶ queued
+```
+
+* Un seul job **de chaque type** actif par host (doublon refusé : HTTP 409).
+* Déclencheurs : `manual` (utilisateur), `instant`, `schedule`, `system` (scan initial).
+* Chaque job stocke le **journal complet** (sortie apt / WUA / winget, tronqué à 2 Mo en gardant la
+  fin), la liste des MAJ appliquées, le nombre d'échecs, l'erreur résumée.
+* Un patch est en **échec** si une seule MAJ éligible n'a pas pu être appliquée ; le host passe
+  alors à l'état **« En erreur »** (dashboard) jusqu'au prochain patch réussi.
+
+États d'un host : `pending` (pas encore enrôlé) · `online` · `offline` (pas de contact depuis
+`offline_after_secs`, 180 s par défaut ; le long-poll garantit un contact toutes les ~50 s) ·
+`error` (dernier patch en échec).
+
+---
+
+## 10. Interface web et API REST (7272)
+
+### 10.1 Écrans (barre latérale)
+
+| Menu | Contenu |
+|---|---|
+| **Dashboard** | Hosts total / en ligne / hors ligne / en attente, **hosts en erreur**, **MAJ en attente** (dont sécurité), **MAJ effectuées** (30 j / total), redémarrages requis, graphe 14 jours, derniers jobs, hosts en erreur, top hosts à patcher. Rafraîchi toutes les 15 s. |
+| **Hosts** | Liste filtrable (recherche nom/hostname/IP, OS, groupe, état), sélection multiple + actions groupées, **Ajouter un host** (choix **Debian / Windows**, groupe, notes → commande d'installation). Fiche host : infos système, groupe, notes, politique effective et prochaine exécution, onglets **Mises à jour** (sélection et installation ciblée), **Applications installées** (recherche, source), **Historique** des jobs, **Politique**. Actions : Scanner, Patcher maintenant (portée/redémarrage ajustables), Redémarrer, Réenrôler, Supprimer. |
+| **Groupes** | CRUD, membres, politique de groupe, *Scanner tout* / *Patcher tout* |
+| **Planification** | Politique globale + tableau des politiques spécifiques avec prochaine exécution |
+| **Logiciels** | Inventaire transverse : un logiciel/paquet → versions présentes → hosts concernés |
+| **Jobs** | Historique filtrable ; détail avec paramètres, MAJ appliquées, **journal d'exécution**, annulation |
+| **Journaux** | Audit (filtrable) ; journal technique du serveur (admin) |
+| **Utilisateurs** | (admin) comptes locaux, rôles, activation, réinitialisation ; comptes LDAP/OIDC provisionnés automatiquement |
+| **Paramètres** | URL/empreinte du canal agents, état des fournisseurs d'authentification, agents téléchargeables, changement de mot de passe |
+
+### 10.2 API REST
+
+Préfixe `/api`, JSON, cookie de session ; header `X-CSRF-Token` pour POST/PUT/PATCH/DELETE.
+
+| Méthode | Chemin | Rôle min. |
+|---|---|---|
+| GET | `/auth/providers` | — |
+| POST | `/auth/login` `{username,password}` | — |
+| POST | `/auth/logout` · GET `/auth/me` | viewer |
+| POST | `/me/password` `{current,new}` | viewer (local) |
+| GET | `/dashboard` | viewer |
+| GET/POST | `/hosts` (`?search&os&group&state`) / `{name, os, group_id, notes}` | viewer / operator |
+| POST | `/hosts/bulk` `{host_ids[] \| group_id, action, scope?, reboot?}` | operator |
+| GET/PATCH/DELETE | `/hosts/{id}` | viewer / operator |
+| POST | `/hosts/{id}/token` (nouveau jeton + commandes) | operator |
+| GET | `/hosts/{id}/packages?search&source` · `/hosts/{id}/updates` | viewer |
+| POST | `/hosts/{id}/actions` `{action: scan\|upgrade\|reboot, scope?, reboot?, only?[]}` | operator |
+| GET/POST | `/groups` · PUT/DELETE `/groups/{id}` | viewer / operator |
+| GET | `/policies` | viewer |
+| GET/PUT/DELETE | `/policies/{global\|group\|host}/{id}` | viewer / operator |
+| GET | `/jobs?host&status&kind&limit` · `/jobs/{id}` | viewer |
+| POST | `/jobs/{id}/cancel` | operator |
+| GET | `/software?q=` · `/software?name=&source=` | viewer |
+| GET | `/audit?q&limit` | operator |
+| GET | `/logs?limit` | admin |
+| GET | `/settings` | viewer |
+| GET/POST | `/users` · PATCH/DELETE `/users/{id}` | admin |
+
+Hors `/api` : `/auth/oidc/login`, `/auth/oidc/callback`, `/healthz`, `/install.sh`, `/install.ps1`, `/downloads/*`.
+
+---
+
+## 11. Authentification : local, LDAP/AD, OIDC
+
+Les trois méthodes peuvent être actives simultanément.
+
+### 11.1 Comptes locaux
+
+* Au **premier démarrage**, le compte `admin` est créé avec `auth.local.initial_admin_password`
+  ou un mot de passe aléatoire écrit dans `<data_dir>/initial-admin-password` (0600) et dans le journal.
+* Réinitialisation : `patchwarden-server reset-password [utilisateur] [--password …]`.
+
+### 11.2 LDAP / Active Directory
+
+Ordre à la connexion : si l'identifiant correspond à un compte **local**, seul le mot de passe local
+est testé ; sinon, LDAP :
+
+1. bind avec le compte de service (`bind_dn` / `bind_password`) ;
+2. recherche `user_filter` (`{username}` échappé RFC 4515) sous `user_base_dn` — exactement 1 résultat ;
+3. **bind avec le DN trouvé et le mot de passe saisi** (mot de passe vide refusé : évite le bind anonyme) ;
+4. rôle = premier groupe trouvé parmi `admin_groups` > `operator_groups` > `viewer_groups`
+   (comparaison sur le DN complet **ou** le CN), sinon `default_role` (`none` = refus).
+
+Le compte est créé/mis à jour en base (`source = ldap`) ; le rôle est **recalculé à chaque
+connexion**. LDAPS (`ldaps://`) ou StartTLS (`starttls = true`) recommandés.
+
+```toml
+[auth.ldap]
+enabled = true
+url = "ldaps://dc01.corp.lan:636"
+bind_dn = "CN=svc-patchwarden,OU=Services,DC=corp,DC=lan"
+bind_password = "…"
+user_base_dn = "OU=Utilisateurs,DC=corp,DC=lan"
+user_filter = "(&(objectClass=user)(sAMAccountName={username}))"
+admin_groups = ["GG-Patchwarden-Admins"]
+operator_groups = ["GG-Patchwarden-Operateurs"]
+default_role = "none"
+```
+
+### 11.3 OIDC
+
+Flux *authorization code* + **PKCE S256** + `state` + `nonce`.
+
+1. `/auth/oidc/login` → découverte `.well-known/openid-configuration`, redirection vers l'IdP ;
+2. `/auth/oidc/callback` → échange du code au *token endpoint* (secret client), contrôle
+   `iss`, `aud`, `nonce`, `exp` de l'`id_token` (reçu directement du token endpoint en TLS :
+   OIDC Core §3.1.3.7) ; complément par `userinfo` si les claims manquent ;
+3. identifiant = `username_claim` (sinon `email`, sinon `sub`), groupes = `groups_claim`,
+   mapping de rôle identique au LDAP.
+
+URL de redirection à déclarer chez l'IdP : `https://<serveur>:7272/auth/oidc/callback`
+(ou `redirect_url`). Exemple Authentik : application « OAuth2/OpenID Provider », type
+*confidential*, scope `groups` mappé.
+
+---
+
+## 12. Journalisation et audit
+
+| Source | Destination | Rétention |
+|---|---|---|
+| Serveur | stdout (journald / `docker logs`) **et** `log.dir/patchwarden-server.AAAA-MM-JJ.log` | `retention_days` (30) fichiers |
+| Agent Debian | journald + `/var/log/patchwarden-agent/` | 14 fichiers |
+| Agent Windows | `C:\ProgramData\Patchwarden\logs\` | 14 fichiers |
+| Sortie des jobs | table `jobs.output` (visible dans l'UI) | `history_days` (180) |
+| Audit (qui a fait quoi) | table `audit_log` (UI → Journaux) + journal serveur | `history_days` |
+
+* Niveau : `log.level` (`info` par défaut) ou variable `PATCHWARDEN_LOG` (filtre `tracing`,
+  ex. `debug`, `patchwarden_server=debug,info`).
+* `log.json = true` produit du JSON (Loki, ELK, Graylog).
+* Événements audités : connexions (réussies/échouées, méthode, IP), création/modification/suppression
+  de hosts, groupes, politiques, utilisateurs, enrôlements, jobs manuels, déclenchements
+  instantanés/planifiés, résultats de patch, réinitialisations de mot de passe en CLI.
+
+---
+
+## 13. Modèle de données (SQLite)
+
+Fichier `<data_dir>/patchwarden.db` (mode WAL, clés étrangères actives). Migrations embarquées
+(`crates/server/migrations/`) appliquées automatiquement au démarrage.
+
+| Table | Contenu |
+|---|---|
+| `users` | comptes (local/ldap/oidc), hash argon2, rôle, désactivation |
+| `sessions` | hash du jeton, CSRF, expiration |
+| `oidc_states` | state/nonce/verifier transitoires (15 min) |
+| `groups` | groupes de hosts |
+| `hosts` | id (UUID = CN du certificat), nom, OS déclaré, groupe, statut, jeton d'enrôlement (hash), empreinte du certificat, infos système, dernier contact, dernier créneau planifié |
+| `packages` | inventaire installé (remplacé à chaque inventaire) |
+| `updates` | MAJ disponibles (remplacées à chaque inventaire) |
+| `policies` | politiques (`scope` = global/group/host, `scope_id`) |
+| `jobs` | file + historique : type, paramètres JSON, déclencheur, statut, horodatages, sortie, MAJ appliquées |
+| `audit_log` | piste d'audit |
+| `settings` | clé/valeur (réservé) |
+
+---
+
+## 14. Configuration du serveur
+
+Fichier TOML (`/etc/patchwarden/server.toml`, exemple complet commenté :
+`packaging/server.toml.example`, ou `patchwarden-server sample-config`).
+
+Priorité : **valeurs par défaut < fichier < variables d'environnement**
+`PATCHWARDEN_<SECTION>__<CLÉ>` (double `_`), ex. :
+
+```bash
+PATCHWARDEN_SERVER__PUBLIC_HOST=patch.corp.lan
+PATCHWARDEN_WEB__TLS=off
+PATCHWARDEN_AUTH__LDAP__ENABLED=true
+PATCHWARDEN_SERVER__EXTRA_SANS='["10.0.0.5","patch"]'
+```
+
+Clés importantes :
+
+| Clé | Défaut | Note |
+|---|---|---|
+| `server.web_listen` | `0.0.0.0:7272` | |
+| `server.agent_listen` | `0.0.0.0:7171` | |
+| `server.public_host` | hostname (FQDN injecté par le `.deb`) | **Nom/IP utilisé par les agents** : doit être résolu/joignable depuis eux |
+| `server.extra_sans` | `[]` | Autres noms/IP du certificat 7171 |
+| `server.public_agent_port` | `7171` | Si NAT/redirection |
+| `server.public_url` | déduit | Utile derrière reverse proxy et pour OIDC |
+| `server.data_dir` | `/var/lib/patchwarden` | DB + PKI |
+| `server.downloads_dir` | `/usr/share/patchwarden/agents` | Agents distribués |
+| `web.tls` | `self-signed` | `files` (+ `cert_file`/`key_file`) ou `off` |
+| `agents.enroll_token_hours` | 72 | |
+| `agents.offline_after_secs` | 180 | |
+| `agents.job_timeout_minutes` | 240 | |
+| `agents.retry_after_failure_minutes` | 60 | mode instantané |
+| `log.*` | voir §12 | |
+| `notify.webhook_url` | vide | |
+
+Commandes CLI du serveur :
+
+```
+patchwarden-server [--config FICHIER] run              # défaut
+patchwarden-server info                                # URL agents, empreinte CA, épinglages
+patchwarden-server reset-password [admin] [--password X]
+patchwarden-server sample-config > server.toml
+patchwarden-server healthcheck                         # utilisé par Docker
+```
+
+---
+
+## 15. Déploiement : paquet Debian natif
+
+```bash
+sudo apt install ./patchwarden-server_0.1.0-1_amd64.deb
+```
+
+Le `postinst` :
+
+1. crée l'utilisateur système `patchwarden` ;
+2. crée `/var/lib/patchwarden` et `/var/log/patchwarden` (0750) ;
+3. renseigne `public_host` avec le **FQDN** de la machine (première installation) ;
+4. active et démarre `patchwarden-server.service` (systemd durci : `ProtectSystem=strict`,
+   `NoNewPrivileges`, etc.) ;
+5. affiche l'URL et le **mot de passe admin initial**.
+
+Le paquet serveur **embarque les agents** (`/usr/share/patchwarden/agents/` : `.deb` agent,
+binaire Linux, `.exe` Windows, `install-agent.ps1`) : les commandes « Ajouter un host » fonctionnent
+sans accès Internet.
+
+Désinstallation : `apt remove patchwarden-server` (données conservées) ;
+`apt purge` supprime données, journaux et utilisateur.
+
+---
+
+## 16. Déploiement : Docker
+
+```bash
+# Éditer PATCHWARDEN_SERVER__PUBLIC_HOST dans docker-compose.yml
+docker compose up -d --build
+docker compose logs patchwarden | grep "mot de passe initial"
+```
+
+* Image multi-étapes : compilation (serveur + agent Linux + agent Windows cross + `.deb` agent)
+  puis runtime `debian:trixie-slim`, utilisateur non-root `patchwarden` (uid 7272).
+* Volume `/data` : base, PKI, journaux (`/data/logs`). **À sauvegarder.**
+* Ports publiés : `7272` (UI) et `7171` (agents).
+* `HEALTHCHECK` intégré (`patchwarden-server healthcheck`).
+* Configuration avancée : monter un `server.toml` en lecture seule sur `/etc/patchwarden/server.toml`
+  ou utiliser les variables `PATCHWARDEN_*`.
+* Derrière un reverse proxy TLS (Traefik, Caddy, Nginx) : `PATCHWARDEN_WEB__TLS=off` et
+  `PATCHWARDEN_SERVER__PUBLIC_URL=https://patch.corp.lan`. **Le port 7171 ne doit pas être
+  terminé par le proxy** (mTLS de bout en bout) : publiez-le directement ou en TCP passthrough.
+
+---
+
+## 17. Installation des agents
+
+### 17.1 Depuis l'interface (recommandé)
+
+**Hosts → Ajouter un host** → nom, **Debian** ou **Windows**, groupe → copier la commande.
+
+* Debian : exécuter en root/sudo. Le script installe le `.deb` (ou le binaire seul en repli),
+  enrôle et démarre `patchwarden-agent`. Prérequis : `curl`.
+* Windows : coller dans **Windows PowerShell 5.1 en administrateur**. Installe dans
+  `C:\Program Files\Patchwarden`, verrouille `C:\ProgramData\Patchwarden`, enrôle, crée et
+  démarre le service `PatchwardenAgent`.
+
+### 17.2 Manuelle / déploiement de masse
+
+```bash
+# Debian
+apt install ./patchwarden-agent_0.1.0-1_amd64.deb
+patchwarden-agent enroll --server https://patch.corp.lan:7171 --token <JETON> --ca-fingerprint sha256:<…>
+systemctl enable --now patchwarden-agent
+```
+
+```powershell
+# Windows (admin) — hors ligne avec un exe local
+. .\install-agent.ps1
+Install-PatchwardenAgent -Server https://patch.corp.lan:7171 -Token <JETON> -CaFingerprint sha256:<…> -ExePath .\patchwarden-agent-windows-amd64.exe
+```
+
+Ansible/GPO : créer les hosts via l'API (`POST /api/hosts`), récupérer `enroll.token`, puis
+lancer `enroll` sur chaque machine.
+
+### 17.3 Réenrôlement / désinstallation
+
+* Réenrôler : fiche host → *Réenrôler* → relancer la commande (l'option `--force` est incluse).
+* Désinstaller : Debian `apt purge patchwarden-agent` ; Windows `Uninstall-PatchwardenAgent`
+  (après `. .\install-agent.ps1`) ou `patchwarden-agent.exe service uninstall`.
+  Puis supprimer le host dans l'UI (révocation).
+
+---
+
+## 18. Build, CI et releases
+
+Prérequis : Rust stable (≥ 1.87), `rustup target add x86_64-pc-windows-gnu`, `mingw-w64`,
+`cargo install cargo-deb`.
+
+```bash
+cargo test --workspace                     # tests unitaires (parseurs apt/winget, créneaux, rôles…)
+cargo run -p patchwarden-server -- --config dev.toml run
+cargo build -p patchwarden-agent --target x86_64-pc-windows-gnu
+bash packaging/build-release.sh            # → dist/*.deb, dist/agents/*, SHA256SUMS
+```
+
+GitHub Actions :
+
+* **ci.yml** (push/PR) : tests, clippy `-D warnings` (Linux et cible Windows), contrôle syntaxique des scripts.
+* **release.yml** (tag `v*`) : `build-release.sh`, publication d'une **GitHub Release** (debs,
+  exe Windows, binaire Linux, `install-agent.ps1`, sommes SHA-256) et de l'image
+  **`ghcr.io/<owner>/patchwarden`** (`latest` + version).
+
+Publier une version :
+
+```bash
+# incrémenter workspace.package.version dans Cargo.toml
+git tag v0.2.0 && git push origin v0.2.0
+```
+
+---
+
+## 19. Exploitation : sauvegarde, mise à jour, dépannage
+
+### Sauvegarde
+
+Sauvegarder `data_dir` (`/var/lib/patchwarden` ou le volume `/data`) :
+`patchwarden.db*` **et surtout `pki/`** — perdre la CA impose de réenrôler tous les agents.
+Sauvegarde à chaud cohérente : `sqlite3 patchwarden.db ".backup /sauvegarde/pw.db"` + copie de `pki/`.
+
+### Mise à jour du serveur
+
+`apt install ./patchwarden-server_<nouvelle>.deb` (migrations automatiques, service redémarré) ou
+`docker compose pull && docker compose up -d`.
+
+### Dépannage
+
+| Symptôme | Cause probable / action |
+|---|---|
+| Agent « empreinte de la CA inattendue » | Mauvais serveur, proxy TLS intercepteur, ou CA régénérée : vérifier `patchwarden-server info` |
+| Agent `403 agent inconnu ou révoqué` | Host supprimé ou réenrôlé ailleurs : *Réenrôler* et relancer la commande |
+| Agent `jeton d'enrôlement expiré/invalide` | Jeton déjà utilisé ou > 72 h : *Réenrôler* pour en générer un nouveau |
+| `curl: (90) SSL: public key does not match pinned public key` | La commande vient d'un autre serveur, ou `server.key` a changé : régénérer la commande dans l'UI |
+| Host « Hors ligne » | `systemctl status patchwarden-agent` / service Windows ; pare-feu sur 7171 ; `public_host` résolu depuis l'agent ? |
+| Debian : `apt-get update a échoué` (avertissement) | Dépôt injoignable/clé GPG : voir le journal du job, `apt-get update` à la main |
+| Debian : verrou dpkg | `unattended-upgrades` en cours : l'agent attend jusqu'à 10 min |
+| Windows : `winget introuvable` | App Installer absent (Server ≤ 2019, images LTSC) ; WU continue de fonctionner |
+| Windows : erreur WUA `0x8024402C` / `0x80072EE2` | Accès Windows Update/WSUS (proxy, GPO) |
+| Patch planifié non déclenché | Vérifier fuseau horaire, jours, la fenêtre de 59 min, et que le host est `active` |
+| Mot de passe admin perdu | `patchwarden-server reset-password admin` |
+
+Diagnostic agent hors serveur : `patchwarden-agent inventory --refresh` (JSON complet),
+`patchwarden-agent status`, `PATCHWARDEN_LOG=debug patchwarden-agent run`.
+
+---
+
+## 20. Limites connues et feuille de route
+
+Limites actuelles :
+
+* Agents **amd64** uniquement dans les artefacts (le code compile pour arm64 : ajouter la cible au build).
+* Pas d'auto-mise à jour des agents (redéployer le `.deb` / relancer la commande Windows).
+* Pas de pré/post-scripts (ex. vider un nœud de cluster avant patch).
+* Pas de fenêtre de maintenance avec heure de fin ni de déploiement par vagues (canary).
+* LDAP/OIDC configurés par fichier (pas encore depuis l'UI).
+* Pas d'export de rapports (CSV/PDF) ni de métriques Prometheus.
+
+Suggestions d'évolution (par priorité) :
+
+1. **Auto-mise à jour des agents** depuis `downloads_dir` (version annoncée dans `PollResponse`).
+2. **Pré/post-scripts** par politique (arrêt de service, snapshot Proxmox/VMware avant patch).
+3. **Vagues / canary** : patcher d'abord un sous-groupe, attendre N heures sans échec, puis le reste.
+4. **Fenêtres de maintenance** (début/fin) et report automatique.
+5. **Corrélation CVE** (Debian Security Tracker / MSRC) et score de risque par host.
+6. Export **CSV/PDF** de conformité, endpoint **/metrics** Prometheus, notifications e-mail.
+7. Agents **arm64**, support **Ubuntu** et **RHEL/dnf**, paquet **MSI** signé pour GPO/Intune.
+8. Haute disponibilité : PostgreSQL en option.

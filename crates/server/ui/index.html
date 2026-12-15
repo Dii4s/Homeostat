@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Patchwarden</title>
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div id="app" class="app hidden">
+    <aside class="sidebar">
+      <div class="brand">
+        <img src="favicon.svg" alt="" width="28" height="28">
+        <span>Patchwarden</span>
+      </div>
+      <nav id="nav">
+        <a href="#/dashboard" data-route="dashboard"><span class="ico">◧</span>Dashboard</a>
+        <a href="#/hosts" data-route="hosts"><span class="ico">▤</span>Hosts</a>
+        <a href="#/groups" data-route="groups"><span class="ico">◫</span>Groupes</a>
+        <a href="#/policies" data-route="policies"><span class="ico">◷</span>Planification</a>
+        <a href="#/software" data-route="software"><span class="ico">▦</span>Logiciels</a>
+        <a href="#/jobs" data-route="jobs"><span class="ico">↻</span>Jobs</a>
+        <a href="#/logs" data-route="logs" data-min-role="operator"><span class="ico">≡</span>Journaux</a>
+        <a href="#/users" data-route="users" data-min-role="admin"><span class="ico">⚇</span>Utilisateurs</a>
+        <a href="#/settings" data-route="settings"><span class="ico">⚙</span>Paramètres</a>
+      </nav>
+      <div class="sidebar-foot">
+        <div id="whoami" class="whoami"></div>
+        <button id="logout" class="btn ghost small">Déconnexion</button>
+      </div>
+    </aside>
+    <main id="main" class="main"></main>
+  </div>
+
+  <div id="login" class="login hidden">
+    <form id="login-form" class="login-card" autocomplete="on">
+      <div class="brand big"><img src="favicon.svg" alt="" width="40" height="40"><span>Patchwarden</span></div>
+      <p class="muted">Gestion centralisée des mises à jour</p>
+      <div id="login-error" class="alert error hidden"></div>
+      <div id="login-local">
+        <label>Identifiant<input name="username" autocomplete="username" required></label>
+        <label>Mot de passe<input name="password" type="password" autocomplete="current-password" required></label>
+        <button class="btn primary block" type="submit">Se connecter</button>
+        <p id="login-ldap-hint" class="muted small hidden">Comptes locaux et annuaire LDAP / Active Directory acceptés.</p>
+      </div>
+      <div id="login-oidc" class="hidden">
+        <div class="sep"><span>ou</span></div>
+        <a id="oidc-btn" class="btn block" href="/auth/oidc/login">Connexion SSO</a>
+      </div>
+    </form>
+  </div>
+
+  <div id="modal-root"></div>
+  <div id="toasts" class="toasts"></div>
+  <script src="app.js"></script>
+</body>
+</html>

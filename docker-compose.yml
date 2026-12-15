@@ -1,0 +1,26 @@
+# Patchwarden — déploiement Docker
+#   1. Adaptez PATCHWARDEN_SERVER__PUBLIC_HOST (nom/IP par lequel les agents joignent ce serveur)
+#   2. docker compose up -d && docker compose logs -f   (mot de passe admin initial affiché)
+services:
+  patchwarden:
+    build: .
+    image: ghcr.io/OWNER/patchwarden:latest
+    container_name: patchwarden
+    restart: unless-stopped
+    ports:
+      - "7272:7272"   # interface web
+      - "7171:7171"   # canal agents (mTLS)
+    environment:
+      PATCHWARDEN_SERVER__PUBLIC_HOST: "patch.example.lan"
+      # PATCHWARDEN_SERVER__EXTRA_SANS: '["192.168.1.50"]'
+      # PATCHWARDEN_AUTH__LOCAL__INITIAL_ADMIN_PASSWORD: "ChangeMoi-2026!"
+      # PATCHWARDEN_WEB__TLS: "off"            # derrière un reverse proxy TLS
+      # PATCHWARDEN_NOTIFY__WEBHOOK_URL: "https://hooks.example/..."
+      TZ: "Europe/Paris"
+    volumes:
+      - patchwarden-data:/data
+      # Configuration complète optionnelle (LDAP, OIDC…) :
+      # - ./server.toml:/etc/patchwarden/server.toml:ro
+
+volumes:
+  patchwarden-data:

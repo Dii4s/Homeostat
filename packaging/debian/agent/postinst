@@ -1,0 +1,15 @@
+#!/bin/sh
+set -e
+if [ "$1" = "configure" ]; then
+    install -d -m 0755 /etc/patchwarden
+    install -d -m 0700 /var/lib/patchwarden-agent /var/log/patchwarden-agent
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    if [ -f /var/lib/patchwarden-agent/agent.crt ]; then
+        systemctl enable patchwarden-agent >/dev/null 2>&1 || true
+        systemctl restart patchwarden-agent >/dev/null 2>&1 || true
+    else
+        echo "Patchwarden agent installé. Enrôlez-le avec la commande fournie par l'interface"
+        echo "(Hosts -> Ajouter) ou : patchwarden-agent enroll --server ... --token ... --ca-fingerprint ..."
+    fi
+fi
+exit 0

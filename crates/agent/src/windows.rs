@@ -1,0 +1,346 @@
+//! Windows : Windows Update (API WUA via PowerShell), winget et inventaire registre.
+
+use crate::config::Paths;
+use crate::sysinfo::run;
+use crate::winget_parse::parse_upgrade_table;
+use crate::Collected;
+use anyhow::{bail, Context, Result};
+use patchwarden_common::*;
+use serde::Deserialize;
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::time::Duration;
+use winreg::enums::*;
+use winreg::RegKey;
+
+const WU_SCAN: &str = include_str!("scripts/wu_scan.ps1");
+const WU_INSTALL: &str = include_str!("scripts/wu_install.ps1");
+const JSON_MARK: &str = "##PW_JSON##";
+
+fn powershell() -> String {
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    format!(r"{root}\System32\WindowsPowerShell\v1.0\powershell.exe")
+}
+
+/// Exécute un script PowerShell embarqué ; `params` est exposé dans `$PW`.
+async fn run_ps(paths: &Paths, name: &str, script: &str, params: &serde_json::Value, timeout: Duration) -> Result<(String, serde_json::Value)> {
+    let dir = paths.tmp();
+    std::fs::create_dir_all(&dir)?;
+    let file = dir.join(format!("{name}-{}.ps1", std::process::id()));
+    let body = format!(
+        "$PW = ConvertFrom-Json @'\n{}\n'@\n{}",
+        serde_json::to_string(params)?,
+        script
+    );
+    // BOM UTF-8 : indispensable pour que Windows PowerShell 5.1 lise les accents.
+    let mut bytes = vec![0xEF, 0xBB, 0xBF];
+    bytes.extend_from_slice(body.as_bytes());
+    std::fs::write(&file, bytes)?;
+    let f = file.to_string_lossy().to_string();
+    let out = run(&powershell(), &["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", &f], &[], timeout).await;
+    let _ = std::fs::remove_file(&file);
+    let out = out?;
+    let mut log = String::new();
+    let mut json = None;
+    for l in out.stdout.lines() {
+        if let Some(j) = l.trim().strip_prefix(JSON_MARK) {
+            json = Some(serde_json::from_str(j).with_context(|| format!("JSON {name} invalide"))?);
+        } else {
+            log.push_str(l);
+            log.push('\n');
+        }
+    }
+    if !out.stderr.trim().is_empty() {
+        log.push_str(&out.stderr);
+    }
+    match json {
+        Some(j) => Ok((log, j)),
+        None => bail!("{name} a échoué (code {}) : {}", out.code, log.trim()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Inventaire
+// ---------------------------------------------------------------------------
+
+pub fn os_info() -> OsInfo {
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+    let cv = hklm.open_subkey(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion").ok();
+    let get = |k: &str| cv.as_ref().and_then(|c| c.get_value::<String, _>(k).ok()).unwrap_or_default();
+    let ubr: u32 = cv.as_ref().and_then(|c| c.get_value("UBR").ok()).unwrap_or(0);
+    let build = get("CurrentBuild");
+    let mut name = get("ProductName");
+    if build.parse::<u32>().unwrap_or(0) >= 22000 && name.contains("Windows 10") {
+        name = name.replace("Windows 10", "Windows 11");
+    }
+    let display = get("DisplayVersion");
+    let major: u32 = cv.as_ref().and_then(|c| c.get_value("CurrentMajorVersionNumber").ok()).unwrap_or(10);
+    let minor: u32 = cv.as_ref().and_then(|c| c.get_value("CurrentMinorVersionNumber").ok()).unwrap_or(0);
+    OsInfo {
+        name: if display.is_empty() { name } else { format!("{name} {display}") },
+        version: format!("{build}.{ubr}"),
+        kernel: format!("NT {major}.{minor}.{build}"),
+        arch: std::env::consts::ARCH.to_string(),
+    }
+}
+
+fn registry_apps() -> Vec<InstalledPackage> {
+    let mut out = vec![];
+    let mut seen = HashSet::new();
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+    for flag in [KEY_WOW64_64KEY, KEY_WOW64_32KEY] {
+        let Ok(root) = hklm.open_subkey_with_flags(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall", KEY_READ | flag) else {
+            continue;
+        };
+        for sub in root.enum_keys().filter_map(|k| k.ok()) {
+            let Ok(k) = root.open_subkey_with_flags(&sub, KEY_READ | flag) else { continue };
+            let Ok(name) = k.get_value::<String, _>("DisplayName") else { continue };
+            let sys: u32 = k.get_value("SystemComponent").unwrap_or(0);
+            let parent: Result<String, _> = k.get_value("ParentKeyName");
+            if name.trim().is_empty() || sys == 1 || parent.is_ok() {
+                continue;
+            }
+            let version: String = k.get_value("DisplayVersion").unwrap_or_default();
+            if !seen.insert((name.clone(), version.clone())) {
+                continue;
+            }
+            out.push(InstalledPackage {
+                name,
+                version,
+                source: PackageSource::Registry,
+                publisher: k.get_value::<String, _>("Publisher").ok().filter(|s| !s.is_empty()),
+                arch: Some(if flag == KEY_WOW64_32KEY { "x86".into() } else { "x64".into() }),
+            });
+        }
+    }
+    out.sort_by_key(|p| p.name.to_lowercase());
+    out
+}
+
+pub fn reboot_pending_registry() -> bool {
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+    hklm.open_subkey(r"SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired").is_ok()
+        || hklm.open_subkey(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending").is_ok()
+}
+
+#[derive(Deserialize)]
+struct WuScan {
+    #[serde(default)]
+    updates: Vec<WuUpdate>,
+    #[serde(default)]
+    reboot_required: bool,
+}
+
+#[derive(Deserialize)]
+struct WuUpdate {
+    id: String,
+    title: String,
+    #[serde(default)]
+    kb: String,
+    #[serde(default)]
+    severity: String,
+    #[serde(default)]
+    security: bool,
+}
+
+async fn wu_scan(paths: &Paths) -> Result<(Vec<AvailableUpdate>, bool)> {
+    let (_log, j) = run_ps(paths, "wu_scan", WU_SCAN, &serde_json::json!({}), Duration::from_secs(1800)).await?;
+    let s: WuScan = serde_json::from_value(j)?;
+    let ups = s
+        .updates
+        .into_iter()
+        .map(|u| AvailableUpdate {
+            id: u.id,
+            name: u.title,
+            current_version: None,
+            new_version: None,
+            source: PackageSource::WindowsUpdate,
+            security: u.security,
+            kb: Some(u.kb).filter(|k| !k.is_empty()),
+            severity: Some(u.severity).filter(|s| !s.is_empty()),
+        })
+        .collect();
+    Ok((ups, s.reboot_required))
+}
+
+/// winget.exe n'est pas dans le PATH du compte SYSTEM : on le cherche dans WindowsApps.
+pub fn winget_path() -> Option<PathBuf> {
+    let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into());
+    let apps = PathBuf::from(pf).join("WindowsApps");
+    let mut cands: Vec<PathBuf> = std::fs::read_dir(&apps)
+        .ok()?
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            let n = e.file_name().to_string_lossy().to_string();
+            n.starts_with("Microsoft.DesktopAppInstaller_") && (n.contains("_x64__") || n.contains("_arm64__"))
+        })
+        .map(|e| e.path().join("winget.exe"))
+        .filter(|p| p.exists())
+        .collect();
+    cands.sort_by(|a, b| crate::sysinfo::natural_cmp(&a.to_string_lossy(), &b.to_string_lossy()));
+    cands.pop().or_else(|| {
+        let local = std::env::var("LOCALAPPDATA").ok()?;
+        let p = PathBuf::from(local).join(r"Microsoft\WindowsApps\winget.exe");
+        p.exists().then_some(p)
+    })
+}
+
+async fn winget_scan() -> Result<Vec<AvailableUpdate>> {
+    let Some(w) = winget_path() else { bail!("winget introuvable (App Installer non installé)") };
+    let out = run(
+        &w.to_string_lossy(),
+        &["upgrade", "--include-unknown", "--accept-source-agreements", "--disable-interactivity"],
+        &[],
+        Duration::from_secs(600),
+    )
+    .await?;
+    Ok(parse_upgrade_table(&out.stdout)
+        .into_iter()
+        .filter(|r| r.source.is_empty() || r.source.eq_ignore_ascii_case("winget") || r.source.eq_ignore_ascii_case("msstore"))
+        .map(|r| AvailableUpdate {
+            id: r.id,
+            name: r.name,
+            current_version: Some(r.version),
+            new_version: Some(r.available),
+            source: PackageSource::Winget,
+            security: false,
+            kb: None,
+            severity: None,
+        })
+        .collect())
+}
+
+pub async fn collect(paths: &Paths) -> Result<Collected> {
+    let mut warnings = vec![];
+    let mut updates = vec![];
+    let mut reboot = reboot_pending_registry();
+    match wu_scan(paths).await {
+        Ok((u, r)) => {
+            updates.extend(u);
+            reboot |= r;
+        }
+        Err(e) => {
+            tracing::warn!("Windows Update: {e:#}");
+            warnings.push(format!("Windows Update: {e}"));
+        }
+    }
+    match winget_scan().await {
+        Ok(u) => updates.extend(u),
+        Err(e) => {
+            tracing::warn!("winget: {e:#}");
+            warnings.push(format!("winget: {e}"));
+        }
+    }
+    Ok(Collected { os_info: os_info(), packages: registry_apps(), updates, reboot_required: reboot, warnings })
+}
+
+// ---------------------------------------------------------------------------
+// Installation
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct WuInstall {
+    #[serde(default)]
+    results: Vec<WuResult>,
+    #[serde(default)]
+    reboot_required: bool,
+}
+
+#[derive(Deserialize)]
+struct WuResult {
+    id: String,
+    code: i32,
+}
+
+/// Retourne (appliquées, en échec, redémarrage requis).
+pub async fn upgrade(paths: &Paths, eligible: &[AvailableUpdate], log: &mut String) -> Result<(Vec<String>, Vec<String>, bool)> {
+    let mut applied = vec![];
+    let mut failed = vec![];
+    let mut reboot = false;
+
+    let wu_ids: Vec<&str> = eligible.iter().filter(|u| u.source == PackageSource::WindowsUpdate).map(|u| u.id.as_str()).collect();
+    if !wu_ids.is_empty() {
+        log.push_str(&format!("== Windows Update : {} mise(s) à jour ==\n", wu_ids.len()));
+        match run_ps(paths, "wu_install", WU_INSTALL, &serde_json::json!({ "ids": wu_ids }), Duration::from_secs(4 * 3600)).await {
+            Ok((l, j)) => {
+                log.push_str(&l);
+                let r: WuInstall = serde_json::from_value(j)?;
+                reboot |= r.reboot_required;
+                for x in r.results {
+                    if x.code == 2 || x.code == 3 {
+                        applied.push(x.id);
+                    } else {
+                        failed.push(x.id);
+                    }
+                }
+            }
+            Err(e) => {
+                log.push_str(&format!("ERREUR Windows Update : {e:#}\n"));
+                failed.extend(wu_ids.iter().map(|s| s.to_string()));
+            }
+        }
+    }
+
+    let wg: Vec<&AvailableUpdate> = eligible.iter().filter(|u| u.source == PackageSource::Winget).collect();
+    if !wg.is_empty() {
+        log.push_str(&format!("== winget : {} application(s) ==\n", wg.len()));
+        match winget_path() {
+            None => {
+                log.push_str("winget introuvable\n");
+                failed.extend(wg.iter().map(|u| u.id.clone()));
+            }
+            Some(w) => {
+                for u in wg {
+                    log.push_str(&format!("$ winget upgrade --id {} --exact --silent\n", u.id));
+                    let out = run(
+                        &w.to_string_lossy(),
+                        &[
+                            "upgrade", "--id", &u.id, "--exact", "--silent", "--include-unknown",
+                            "--accept-package-agreements", "--accept-source-agreements", "--disable-interactivity",
+                        ],
+                        &[],
+                        Duration::from_secs(3600),
+                    )
+                    .await;
+                    match out {
+                        Ok(o) => {
+                            let text = o.combined();
+                            log.push_str(&text.lines().map(|l| l.rsplit('\r').next().unwrap_or(l)).filter(|l| !l.trim().is_empty()).collect::<Vec<_>>().join("\n"));
+                            log.push('\n');
+                            // 0x8A150109 = redémarrage requis pour terminer
+                            if o.code == 0 || o.code as u32 == 0x8A15_0109 {
+                                applied.push(u.id.clone());
+                                reboot |= o.code as u32 == 0x8A15_0109;
+                            } else {
+                                log.push_str(&format!("échec (code 0x{:08X})\n", o.code as u32));
+                                failed.push(u.id.clone());
+                            }
+                        }
+                        Err(e) => {
+                            log.push_str(&format!("ERREUR : {e:#}\n"));
+                            failed.push(u.id.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    reboot |= reboot_pending_registry();
+    Ok((applied, failed, reboot))
+}
+
+pub async fn schedule_reboot(log: &mut String) -> Result<()> {
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    let out = run(
+        &format!(r"{root}\System32\shutdown.exe"),
+        &["/r", "/t", "60", "/d", "p:2:17", "/c", "Patchwarden : redemarrage apres mises a jour"],
+        &[],
+        Duration::from_secs(30),
+    )
+    .await?;
+    log.push_str(&out.combined());
+    if !out.ok() {
+        bail!("shutdown.exe a échoué (code {})", out.code);
+    }
+    Ok(())
+}

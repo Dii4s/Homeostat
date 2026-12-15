@@ -1,0 +1,73 @@
+[package]
+name = "patchwarden-server"
+description = "Patchwarden - serveur central de gestion des mises a jour (UI 7272, agents 7171)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "patchwarden-server"
+path = "src/main.rs"
+
+[dependencies]
+patchwarden-common.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tracing-appender.workspace = true
+clap.workspace = true
+sha2.workspace = true
+hex.workspace = true
+base64.workspace = true
+rand.workspace = true
+rustls.workspace = true
+rustls-pemfile.workspace = true
+rcgen.workspace = true
+reqwest = { workspace = true, features = ["rustls-tls-native-roots"] }
+
+axum = { version = "0.8", features = ["macros"] }
+axum-extra = { version = "0.10", features = ["cookie"] }
+tower = "0.5"
+tower-http = { version = "0.6", features = ["trace", "compression-gzip", "set-header"] }
+hyper = { version = "1", features = ["server", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["tokio", "server", "server-auto", "service"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "macros", "migrate", "chrono"] }
+figment = { version = "0.10", features = ["toml", "env"] }
+argon2 = "0.5"
+chrono-tz = "0.10"
+rust-embed = { version = "8", features = ["mime-guess"] }
+mime_guess = "2"
+ldap3 = { version = "0.11", default-features = false, features = ["tls-rustls"] }
+url = "2"
+time = "0.3"
+
+# --- Paquet Debian (cargo deb -p patchwarden-server) -------------------------
+[package.metadata.deb]
+name = "patchwarden-server"
+maintainer = "Patchwarden <admin@localhost>"
+copyright = "2026, Patchwarden"
+section = "admin"
+priority = "optional"
+depends = "$auto, passwd"
+recommends = "ca-certificates"
+extended-description = """\
+Serveur central Patchwarden : inventaire logiciel et application des mises a jour \
+des hotes Debian et Windows via des agents (canal mTLS sur 7171), interface web sur 7272."""
+maintainer-scripts = "../../packaging/debian/server"
+conf-files = ["/etc/patchwarden/server.toml"]
+assets = [
+  ["target/release/patchwarden-server", "usr/bin/", "755"],
+  ["../../packaging/server.toml.example", "etc/patchwarden/server.toml", "640"],
+  ["../../packaging/server.toml.example", "usr/share/doc/patchwarden-server/server.toml.example", "644"],
+  ["../../packaging/debian/patchwarden-server.service", "lib/systemd/system/", "644"],
+  ["../../dist/agents/*", "usr/share/patchwarden/agents/", "644"],
+]

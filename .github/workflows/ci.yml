@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: x86_64-pc-windows-gnu
+      - uses: Swatinem/rust-cache@v2
+      - name: mingw-w64
+        run: sudo apt-get update && sudo apt-get install -y mingw-w64
+      - name: Tests
+        run: cargo test --workspace --locked
+      - name: Clippy
+        run: cargo clippy --workspace --locked -- -D warnings -A clippy::too_many_arguments -A clippy::type_complexity
+      - name: Agent Windows (compilation croisée)
+        run: cargo clippy -p patchwarden-agent --target x86_64-pc-windows-gnu --locked -- -D warnings -A clippy::too_many_arguments
+      - name: Scripts shell
+        run: bash -n packaging/scripts/install-agent.sh && for f in packaging/debian/*/*; do sh -n "$f"; done

@@ -1,0 +1,228 @@
+//! Patchwarden — serveur central.
+//!
+//! * 7272 : interface web + API REST (HTTPS auto-signé par défaut)
+//! * 7171 : canal agents (mTLS, CA interne)
+
+mod agent_api;
+mod config;
+mod db;
+mod logging;
+mod notify;
+mod pki;
+mod policy;
+mod scheduler;
+mod scripts;
+mod state;
+mod tlsserve;
+mod web;
+
+use anyhow::Context;
+use clap::{Parser, Subcommand};
+use config::{Config, WebTls};
+use state::AppState;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::net::TcpListener;
+
+#[derive(Parser)]
+#[command(name = "patchwarden-server", version, about = "Serveur Patchwarden (gestion centralisée des mises à jour)")]
+struct Cli {
+    /// Fichier de configuration TOML.
+    #[arg(short, long, env = "PATCHWARDEN_CONFIG", default_value = config::DEFAULT_CONFIG_PATH)]
+    config: PathBuf,
+    #[command(subcommand)]
+    cmd: Option<Cmd>,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Démarre le serveur (par défaut).
+    Run,
+    /// Affiche une configuration d'exemple commentée.
+    SampleConfig,
+    /// Réinitialise le mot de passe d'un compte local (crée `admin` si absent).
+    ResetPassword {
+        #[arg(default_value = "admin")]
+        username: String,
+        /// Nouveau mot de passe (aléatoire si omis).
+        #[arg(long)]
+        password: Option<String>,
+    },
+    /// Affiche l'empreinte de la CA et les informations d'enrôlement.
+    Info,
+    /// Vérifie que l'interface répond (HEALTHCHECK Docker).
+    Healthcheck,
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let _ = pki::ring_provider().install_default();
+    let cli = Cli::parse();
+    match cli.cmd.unwrap_or(Cmd::Run) {
+        Cmd::SampleConfig => {
+            print!("{}", config::SAMPLE_CONFIG);
+            Ok(())
+        }
+        Cmd::ResetPassword { username, password } => {
+            let cfg = Config::load(&cli.config)?;
+            std::fs::create_dir_all(&cfg.server.data_dir)?;
+            let db = db::connect(&cfg.db_path()).await?;
+            let pw = password.unwrap_or_else(|| web::auth::random_token(12));
+            let hash = web::auth::hash_password(&pw)?;
+            sqlx::query(
+                "INSERT INTO users (username, display_name, password_hash, source, role) VALUES (?, ?, ?, 'local', 'admin')
+                 ON CONFLICT(username) DO UPDATE SET password_hash = excluded.password_hash, disabled = 0",
+            )
+            .bind(&username)
+            .bind(&username)
+            .bind(hash)
+            .execute(&db)
+            .await?;
+            db::audit(&db, "cli", "user.password_reset", &username, "").await;
+            println!("Mot de passe de « {username} » : {pw}");
+            Ok(())
+        }
+        Cmd::Info => {
+            let cfg = Config::load(&cli.config)?;
+            let pki = pki::Pki::load_or_create(&cfg.pki_dir(), &sans(&cfg))?;
+            println!("URL agents            : {}", cfg.agent_url());
+            println!("Empreinte CA          : {}", pki.ca_fingerprint);
+            println!("Épinglage curl (7171) : {}", pki.server_spki_pin);
+            println!("SHA-256 cert 7171     : {}", pki.server_cert_sha256);
+            Ok(())
+        }
+        Cmd::Healthcheck => {
+            let cfg = Config::load(&cli.config)?;
+            let port = cfg.server.web_listen.rsplit(':').next().unwrap_or("7272");
+            let scheme = if cfg.web.tls == WebTls::Off { "http" } else { "https" };
+            let r = reqwest::Client::builder()
+                .danger_accept_invalid_certs(true)
+                .timeout(std::time::Duration::from_secs(5))
+                .build()?
+                .get(format!("{scheme}://127.0.0.1:{port}/healthz"))
+                .send()
+                .await?;
+            anyhow::ensure!(r.status().is_success(), "HTTP {}", r.status());
+            println!("ok");
+            Ok(())
+        }
+        Cmd::Run => run(Config::load(&cli.config).with_context(|| format!("lecture de {}", cli.config.display()))?).await,
+    }
+}
+
+fn sans(cfg: &Config) -> Vec<String> {
+    let mut v = vec![cfg.server.public_host.clone(), config::hostname(), "localhost".into(), "127.0.0.1".into()];
+    v.extend(cfg.server.extra_sans.iter().cloned());
+    v
+}
+
+async fn bootstrap_admin(st: &AppState) -> anyhow::Result<()> {
+    let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users").fetch_one(&st.db).await?;
+    if n > 0 {
+        return Ok(());
+    }
+    let (pw, generated) = match &st.cfg.auth.local.initial_admin_password {
+        Some(p) if !p.is_empty() => (p.clone(), false),
+        _ => (web::auth::random_token(12), true),
+    };
+    sqlx::query("INSERT INTO users (username, display_name, password_hash, source, role) VALUES ('admin', 'Administrateur', ?, 'local', 'admin')")
+        .bind(web::auth::hash_password(&pw)?)
+        .execute(&st.db)
+        .await?;
+    if generated {
+        let f = st.cfg.server.data_dir.join("initial-admin-password");
+        std::fs::write(&f, format!("{pw}\n"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600))?;
+        }
+        tracing::warn!("compte « admin » créé — mot de passe initial : {pw} (aussi dans {})", f.display());
+    } else {
+        tracing::warn!("compte « admin » créé avec le mot de passe fourni par la configuration");
+    }
+    db::audit(&st.db, "system", "user.created", "admin", "compte initial").await;
+    Ok(())
+}
+
+async fn run(cfg: Config) -> anyhow::Result<()> {
+    let _guard = logging::init(&cfg.log)?;
+    tracing::info!(version = env!("CARGO_PKG_VERSION"), "démarrage de Patchwarden");
+    std::fs::create_dir_all(&cfg.server.data_dir).with_context(|| format!("création de {}", cfg.server.data_dir.display()))?;
+
+    let sans = sans(&cfg);
+    let pki = pki::Pki::load_or_create(&cfg.pki_dir(), &sans)?;
+    tracing::info!(fingerprint = %pki.ca_fingerprint, "CA chargée");
+    let db = db::connect(&cfg.db_path()).await?;
+
+    let web_tls = match cfg.web.tls {
+        WebTls::Off => None,
+        WebTls::SelfSigned => {
+            let (c, k) = pki::ensure_web_self_signed(&cfg.pki_dir(), &sans)?;
+            Some(pki::web_tls_config(&c, &k)?)
+        }
+        WebTls::Files => {
+            let c = cfg.web.cert_file.as_ref().context("web.cert_file requis avec tls = \"files\"")?;
+            let k = cfg.web.key_file.as_ref().context("web.key_file requis avec tls = \"files\"")?;
+            Some(pki::web_tls_config(&std::fs::read_to_string(c)?, &std::fs::read_to_string(k)?)?)
+        }
+    };
+    let agent_tls = pki.agent_tls_config()?;
+
+    let http = reqwest::Client::builder()
+        .use_rustls_tls()
+        .timeout(std::time::Duration::from_secs(20))
+        .user_agent(concat!("patchwarden/", env!("CARGO_PKG_VERSION")))
+        .build()?;
+
+    let st = Arc::new(AppState {
+        cfg: cfg.clone(),
+        db,
+        pki,
+        wakeups: Default::default(),
+        http,
+        started_at: chrono::Utc::now(),
+    });
+    bootstrap_admin(&st).await?;
+    scheduler::spawn(st.clone());
+
+    let agent_listener = TcpListener::bind(&cfg.server.agent_listen)
+        .await
+        .with_context(|| format!("écoute agents {}", cfg.server.agent_listen))?;
+    let web_listener = TcpListener::bind(&cfg.server.web_listen)
+        .await
+        .with_context(|| format!("écoute web {}", cfg.server.web_listen))?;
+    tracing::info!(
+        "interface web : {}://{}  |  canal agents (mTLS) : {}",
+        if web_tls.is_some() { "https" } else { "http" },
+        cfg.server.web_listen,
+        cfg.server.agent_listen
+    );
+
+    let agents = tlsserve::serve(agent_listener, Some(agent_tls), agent_api::router(st.clone()));
+    let webui = tlsserve::serve(web_listener, web_tls, web::router(st.clone()));
+
+    tokio::select! {
+        r = agents => r?,
+        r = webui => r?,
+        _ = shutdown_signal() => tracing::info!("arrêt demandé"),
+    }
+    st.db.close().await;
+    Ok(())
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = tokio::signal::ctrl_c();
+    #[cfg(unix)]
+    {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("SIGTERM");
+        tokio::select! {
+            _ = ctrl_c => {},
+            _ = term.recv() => {},
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = ctrl_c.await;
+    }
+}

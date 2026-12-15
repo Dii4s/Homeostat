@@ -1,0 +1,17 @@
+[Unit]
+Description=Patchwarden Agent
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/var/lib/patchwarden-agent/agent.crt
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/patchwarden-agent run
+Restart=always
+RestartSec=10
+# apt/dpkg lancés par l'agent ne doivent pas être tués lors d'un redémarrage du service
+KillMode=process
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,81 @@
+//! Interface web + API REST (port 7272).
+
+pub mod api;
+pub mod auth;
+pub mod users;
+
+use crate::scripts;
+use crate::state::Shared;
+use axum::http::{header, HeaderValue, StatusCode, Uri};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post, put};
+use axum::Router;
+use rust_embed::RustEmbed;
+use tower_http::set_header::SetResponseHeaderLayer;
+
+#[derive(RustEmbed)]
+#[folder = "ui/"]
+struct Assets;
+
+pub fn router(st: Shared) -> Router {
+    let api = Router::new()
+        .route("/auth/providers", get(auth::providers))
+        .route("/auth/login", post(auth::login))
+        .route("/auth/logout", post(auth::logout))
+        .route("/auth/me", get(auth::me))
+        .route("/me/password", post(users::change_password))
+        .route("/dashboard", get(api::dashboard))
+        .route("/hosts", get(api::list_hosts).post(api::create_host))
+        .route("/hosts/bulk", post(api::bulk_action))
+        .route("/hosts/{id}", get(api::get_host).patch(api::update_host).delete(api::delete_host))
+        .route("/hosts/{id}/token", post(api::regen_token))
+        .route("/hosts/{id}/packages", get(api::host_packages))
+        .route("/hosts/{id}/updates", get(api::host_updates))
+        .route("/hosts/{id}/actions", post(api::host_action))
+        .route("/groups", get(api::list_groups).post(api::create_group))
+        .route("/groups/{id}", put(api::update_group).delete(api::delete_group))
+        .route("/policies", get(api::list_policies))
+        .route("/policies/{scope}/{id}", get(api::get_policy).put(api::put_policy).delete(api::delete_policy))
+        .route("/jobs", get(api::list_jobs))
+        .route("/jobs/{id}", get(api::get_job))
+        .route("/jobs/{id}/cancel", post(api::cancel_job))
+        .route("/software", get(api::software))
+        .route("/audit", get(api::audit))
+        .route("/logs", get(api::server_logs))
+        .route("/settings", get(api::settings))
+        .route("/users", get(users::list).post(users::create))
+        .route("/users/{id}", axum::routing::patch(users::update).delete(users::delete));
+
+    Router::new()
+        .nest("/api", api)
+        .route("/auth/oidc/login", get(auth::oidc_login))
+        .route("/auth/oidc/callback", get(auth::oidc_callback))
+        .route("/healthz", get(|| async { "ok" }))
+        .merge(scripts::public_routes())
+        .fallback(static_handler)
+        .layer(SetResponseHeaderLayer::overriding(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY")))
+        .layer(SetResponseHeaderLayer::overriding(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")))
+        .layer(SetResponseHeaderLayer::overriding(header::REFERRER_POLICY, HeaderValue::from_static("same-origin")))
+        .layer(SetResponseHeaderLayer::if_not_present(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static("default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'"),
+        ))
+        .layer(tower_http::compression::CompressionLayer::new())
+        .with_state(st)
+}
+
+async fn static_handler(uri: Uri) -> Response {
+    let path = uri.path().trim_start_matches('/');
+    if path.starts_with("api/") {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    }
+    let path = if path.is_empty() { "index.html" } else { path };
+    match Assets::get(path).or_else(|| Assets::get("index.html")) {
+        Some(f) => {
+            let mime = mime_guess::from_path(path).first_or(mime_guess::mime::TEXT_HTML);
+            let cache = if path.ends_with(".html") { "no-cache" } else { "public, max-age=300" };
+            ([(header::CONTENT_TYPE, mime.as_ref().to_string()), (header::CACHE_CONTROL, cache.to_string())], f.data).into_response()
+        }
+        None => (StatusCode::NOT_FOUND, "not found").into_response(),
+    }
+}

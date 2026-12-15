@@ -1,0 +1,29 @@
+[Unit]
+Description=Patchwarden Server (UI 7272, agents 7171)
+Documentation=file:///usr/share/doc/patchwarden-server/
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=patchwarden
+Group=patchwarden
+ExecStart=/usr/bin/patchwarden-server --config /etc/patchwarden/server.toml run
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=65536
+# Durcissement
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+ReadWritePaths=/var/lib/patchwarden /var/log/patchwarden
+
+[Install]
+WantedBy=multi-user.target

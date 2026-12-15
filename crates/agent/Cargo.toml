@@ -1,0 +1,53 @@
+[package]
+name = "patchwarden-agent"
+description = "Patchwarden - agent d'inventaire et de patch (Debian / Windows)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "patchwarden-agent"
+path = "src/main.rs"
+
+[dependencies]
+patchwarden-common.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+chrono.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tracing-appender.workspace = true
+clap.workspace = true
+sha2.workspace = true
+hex.workspace = true
+rustls.workspace = true
+rustls-pemfile.workspace = true
+rcgen.workspace = true
+reqwest.workspace = true
+gethostname = "0.5"
+if-addrs = "0.13"
+
+[target.'cfg(windows)'.dependencies]
+windows-service = "0.7"
+winreg = "0.55"
+
+# --- Paquet Debian (cargo deb -p patchwarden-agent) --------------------------
+[package.metadata.deb]
+name = "patchwarden-agent"
+maintainer = "Patchwarden <admin@localhost>"
+copyright = "2026, Patchwarden"
+section = "admin"
+priority = "optional"
+depends = "$auto, apt"
+extended-description = """\
+Agent Patchwarden : remonte l'inventaire des paquets et les mises a jour disponibles \
+au serveur central et applique les patchs selon la politique definie."""
+maintainer-scripts = "../../packaging/debian/agent"
+assets = [
+  ["target/release/patchwarden-agent", "usr/bin/", "755"],
+  ["../../packaging/debian/patchwarden-agent.service", "lib/systemd/system/", "644"],
+]
