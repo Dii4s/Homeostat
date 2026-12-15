@@ -690,7 +690,7 @@ GitHub Actions :
 * **ci.yml** (push/PR) : tests, clippy `-D warnings` (Linux et cible Windows), contrôle syntaxique des scripts.
 * **release.yml** (tag `v*`) : `build-release.sh`, publication d'une **GitHub Release** (debs,
   exe Windows, binaire Linux, `install-agent.ps1`, sommes SHA-256) et de l'image
-  **`ghcr.io/<owner>/patchwarden`** (`latest` + version).
+  **`ghcr.io/dii4s/auto-patch`** (`latest` + version).
 
 Publier une version :
 

@@ -4,7 +4,7 @@
 services:
   patchwarden:
     build: .
-    image: ghcr.io/OWNER/patchwarden:latest
+    image: ghcr.io/dii4s/auto-patch:latest
     container_name: patchwarden
     restart: unless-stopped
     ports:
