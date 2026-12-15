@@ -1,17 +1,17 @@
 [package]
-name = "patchwarden-server"
-description = "Patchwarden - serveur central de gestion des mises a jour (UI 7272, agents 7171)"
+name = "homeostat-server"
+description = "Homeostat - serveur central de gestion des mises a jour (UI 7272, agents 7171)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "patchwarden-server"
+name = "homeostat-server"
 path = "src/main.rs"
 
 [dependencies]
-patchwarden-common.workspace = true
+homeostat-common.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true
 serde.workspace = true
@@ -50,24 +50,24 @@ ldap3 = { version = "0.11", default-features = false, features = ["tls-rustls"] 
 url = "2"
 time = "0.3"
 
-# --- Paquet Debian (cargo deb -p patchwarden-server) -------------------------
+# --- Paquet Debian (cargo deb -p homeostat-server) -------------------------
 [package.metadata.deb]
-name = "patchwarden-server"
-maintainer = "Patchwarden <admin@localhost>"
-copyright = "2026, Patchwarden"
+name = "homeostat-server"
+maintainer = "Homeostat <admin@localhost>"
+copyright = "2026, Homeostat"
 section = "admin"
 priority = "optional"
 depends = "$auto, passwd"
 recommends = "ca-certificates"
 extended-description = """\
-Serveur central Patchwarden : inventaire logiciel et application des mises a jour \
+Serveur central Homeostat : inventaire logiciel et application des mises a jour \
 des hotes Debian et Windows via des agents (canal mTLS sur 7171), interface web sur 7272."""
 maintainer-scripts = "../../packaging/debian/server"
-conf-files = ["/etc/patchwarden/server.toml"]
+conf-files = ["/etc/homeostat/server.toml"]
 assets = [
-  ["target/release/patchwarden-server", "usr/bin/", "755"],
-  ["../../packaging/server.toml.example", "etc/patchwarden/server.toml", "640"],
-  ["../../packaging/server.toml.example", "usr/share/doc/patchwarden-server/server.toml.example", "644"],
-  ["../../packaging/debian/patchwarden-server.service", "lib/systemd/system/", "644"],
-  ["../../dist/agents/*", "usr/share/patchwarden/agents/", "644"],
+  ["target/release/homeostat-server", "usr/bin/", "755"],
+  ["../../packaging/server.toml.example", "etc/homeostat/server.toml", "640"],
+  ["../../packaging/server.toml.example", "usr/share/doc/homeostat-server/server.toml.example", "644"],
+  ["../../packaging/debian/homeostat-server.service", "lib/systemd/system/", "644"],
+  ["../../dist/agents/*", "usr/share/homeostat/agents/", "644"],
 ]

@@ -1,9 +1,9 @@
-//! PKI interne : CA Patchwarden, certificat serveur du canal agents (7171),
+//! PKI interne : CA Homeostat, certificat serveur du canal agents (7171),
 //! certificat auto-signé de l'interface web (7272) et signature des CSR agents.
 
 use anyhow::{bail, Context, Result};
 use base64::Engine;
-use patchwarden_common::fingerprint_der;
+use homeostat_common::fingerprint_der;
 use rcgen::{
     BasicConstraints, Certificate, CertificateParams, CertificateSigningRequestParams, DistinguishedName,
     DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose, SerialNumber,
@@ -60,12 +60,12 @@ impl Pki {
         let ca_key_p = dir.join("ca.key");
 
         if !ca_crt.exists() || !ca_key_p.exists() {
-            tracing::info!("génération de la CA Patchwarden");
+            tracing::info!("génération de la CA Homeostat");
             let key = KeyPair::generate()?;
             let mut p = CertificateParams::default();
             let mut dn = DistinguishedName::new();
-            dn.push(DnType::CommonName, "Patchwarden Internal CA");
-            dn.push(DnType::OrganizationName, "Patchwarden");
+            dn.push(DnType::CommonName, "Homeostat Internal CA");
+            dn.push(DnType::OrganizationName, "Homeostat");
             p.distinguished_name = dn;
             p.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
             p.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign, KeyUsagePurpose::DigitalSignature];
@@ -118,7 +118,7 @@ impl Pki {
             };
             let mut p = CertificateParams::new(sans.clone())?;
             let mut dn = DistinguishedName::new();
-            dn.push(DnType::CommonName, sans.first().cloned().unwrap_or_else(|| "patchwarden".into()));
+            dn.push(DnType::CommonName, sans.first().cloned().unwrap_or_else(|| "homeostat".into()));
             p.distinguished_name = dn;
             p.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
             p.key_usages = vec![KeyUsagePurpose::DigitalSignature, KeyUsagePurpose::KeyEncipherment];
@@ -146,7 +146,7 @@ impl Pki {
         let mut csr = CertificateSigningRequestParams::from_pem(csr_pem).context("CSR invalide")?;
         let mut dn = DistinguishedName::new();
         dn.push(DnType::CommonName, host_id);
-        dn.push(DnType::OrganizationName, "Patchwarden Agent");
+        dn.push(DnType::OrganizationName, "Homeostat Agent");
         csr.params.distinguished_name = dn;
         csr.params.subject_alt_names = vec![];
         csr.params.is_ca = IsCa::ExplicitNoCa;
@@ -225,8 +225,8 @@ pub fn ensure_web_self_signed(dir: &Path, sans: &[String]) -> Result<(String, St
         sans.retain(|s| !s.is_empty());
         let mut p = CertificateParams::new(sans.clone())?;
         let mut dn = DistinguishedName::new();
-        dn.push(DnType::CommonName, sans.first().cloned().unwrap_or_else(|| "patchwarden".into()));
-        dn.push(DnType::OrganizationName, "Patchwarden");
+        dn.push(DnType::CommonName, sans.first().cloned().unwrap_or_else(|| "homeostat".into()));
+        dn.push(DnType::OrganizationName, "Homeostat");
         p.distinguished_name = dn;
         p.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
         p.not_before = OffsetDateTime::now_utc() - Duration::hours(1);

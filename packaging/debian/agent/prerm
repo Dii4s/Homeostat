@@ -1,7 +1,7 @@
 #!/bin/sh
 set -e
 if [ "$1" = "remove" ]; then
-    systemctl stop patchwarden-agent >/dev/null 2>&1 || true
-    systemctl disable patchwarden-agent >/dev/null 2>&1 || true
+    systemctl stop homeostat-agent >/dev/null 2>&1 || true
+    systemctl disable homeostat-agent >/dev/null 2>&1 || true
 fi
 exit 0

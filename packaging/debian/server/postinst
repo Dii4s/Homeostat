@@ -2,49 +2,49 @@
 set -e
 
 if [ "$1" = "configure" ]; then
-    if ! getent group patchwarden >/dev/null; then
-        groupadd --system patchwarden
+    if ! getent group homeostat >/dev/null; then
+        groupadd --system homeostat
     fi
-    if ! getent passwd patchwarden >/dev/null; then
-        useradd --system --gid patchwarden --home-dir /var/lib/patchwarden --no-create-home \
-                --shell /usr/sbin/nologin --comment "Patchwarden server" patchwarden
+    if ! getent passwd homeostat >/dev/null; then
+        useradd --system --gid homeostat --home-dir /var/lib/homeostat --no-create-home \
+                --shell /usr/sbin/nologin --comment "Homeostat server" homeostat
     fi
-    install -d -o patchwarden -g patchwarden -m 0750 /var/lib/patchwarden /var/log/patchwarden
-    chown root:patchwarden /etc/patchwarden/server.toml
-    chmod 0640 /etc/patchwarden/server.toml
+    install -d -o homeostat -g homeostat -m 0750 /var/lib/homeostat /var/log/homeostat
+    chown root:homeostat /etc/homeostat/server.toml
+    chmod 0640 /etc/homeostat/server.toml
 
     # Première installation : renseigne public_host avec le FQDN de la machine.
-    if grep -q '^public_host = "patch.example.lan"' /etc/patchwarden/server.toml; then
+    if grep -q '^public_host = "patch.example.lan"' /etc/homeostat/server.toml; then
         FQDN="$(hostname -f 2>/dev/null || hostname)"
-        sed -i "s/^public_host = \"patch.example.lan\"/public_host = \"${FQDN}\"/" /etc/patchwarden/server.toml
+        sed -i "s/^public_host = \"patch.example.lan\"/public_host = \"${FQDN}\"/" /etc/homeostat/server.toml
     fi
 
     systemctl daemon-reload >/dev/null 2>&1 || true
-    systemctl enable patchwarden-server >/dev/null 2>&1 || true
+    systemctl enable homeostat-server >/dev/null 2>&1 || true
     if [ -n "$2" ]; then
-        systemctl restart patchwarden-server >/dev/null 2>&1 || true
+        systemctl restart homeostat-server >/dev/null 2>&1 || true
     else
-        systemctl start patchwarden-server >/dev/null 2>&1 || true
+        systemctl start homeostat-server >/dev/null 2>&1 || true
     fi
 
     # Affiche le mot de passe initial lors de la première installation.
     i=0
-    while [ $i -lt 15 ] && [ ! -f /var/lib/patchwarden/initial-admin-password ] && [ -z "$2" ]; do
+    while [ $i -lt 15 ] && [ ! -f /var/lib/homeostat/initial-admin-password ] && [ -z "$2" ]; do
         sleep 1; i=$((i + 1))
     done
-    FQDN="$(sed -n 's/^public_host = "\(.*\)"/\1/p' /etc/patchwarden/server.toml | head -n1)"
+    FQDN="$(sed -n 's/^public_host = "\(.*\)"/\1/p' /etc/homeostat/server.toml | head -n1)"
     echo ""
     echo "=================================================================="
-    echo " Patchwarden est installé."
+    echo " Homeostat est installé."
     echo "  Interface : https://${FQDN}:7272"
     echo "  Agents    : port 7171 (mTLS)"
-    if [ -f /var/lib/patchwarden/initial-admin-password ] && [ -z "$2" ]; then
-        echo "  Compte    : admin / $(cat /var/lib/patchwarden/initial-admin-password)"
+    if [ -f /var/lib/homeostat/initial-admin-password ] && [ -z "$2" ]; then
+        echo "  Compte    : admin / $(cat /var/lib/homeostat/initial-admin-password)"
         echo "              (changez-le dans Paramètres, puis supprimez"
-        echo "               /var/lib/patchwarden/initial-admin-password)"
+        echo "               /var/lib/homeostat/initial-admin-password)"
     fi
-    echo "  Config    : /etc/patchwarden/server.toml"
-    echo "  Journaux  : /var/log/patchwarden/  +  journalctl -u patchwarden-server"
+    echo "  Config    : /etc/homeostat/server.toml"
+    echo "  Journaux  : /var/log/homeostat/  +  journalctl -u homeostat-server"
     echo "=================================================================="
 fi
 

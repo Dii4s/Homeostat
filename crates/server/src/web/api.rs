@@ -11,7 +11,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
 use chrono::{Duration, Utc};
-use patchwarden_common::{JobKind, OsKind, RebootPolicy, UpdateScope};
+use homeostat_common::{JobKind, OsKind, RebootPolicy, UpdateScope};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 

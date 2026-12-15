@@ -5,7 +5,7 @@ use crate::sysinfo::run;
 use crate::winget_parse::parse_upgrade_table;
 use crate::Collected;
 use anyhow::{bail, Context, Result};
-use patchwarden_common::*;
+use homeostat_common::*;
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -333,7 +333,7 @@ pub async fn schedule_reboot(log: &mut String) -> Result<()> {
     let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
     let out = run(
         &format!(r"{root}\System32\shutdown.exe"),
-        &["/r", "/t", "60", "/d", "p:2:17", "/c", "Patchwarden : redemarrage apres mises a jour"],
+        &["/r", "/t", "60", "/d", "p:2:17", "/c", "Homeostat : redemarrage apres mises a jour"],
         &[],
         Duration::from_secs(30),
     )

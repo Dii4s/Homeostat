@@ -1,4 +1,4 @@
-# Patchwarden — installation de mises à jour Windows Update ciblées
+# Homeostat — installation de mises à jour Windows Update ciblées
 # Le paramètre $PW (injecté par l'agent) contient : ids = UpdateID à installer.
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -6,7 +6,7 @@ $ProgressPreference = 'SilentlyContinue'
 
 $ids = @($PW.ids)
 $session = New-Object -ComObject Microsoft.Update.Session
-$session.ClientApplicationID = 'Patchwarden'
+$session.ClientApplicationID = 'Homeostat'
 $searcher = $session.CreateUpdateSearcher()
 $result = $searcher.Search("IsInstalled=0 and IsHidden=0 and Type='Software'")
 

@@ -1,7 +1,10 @@
-//! Patchwarden — serveur central.
+//! Homeostat — serveur central.
 //!
 //! * 7272 : interface web + API REST (HTTPS auto-signé par défaut)
 //! * 7171 : canal agents (mTLS, CA interne)
+
+// Lignes SQL lues en tuples (sqlx::query_as) : volontaire.
+#![allow(clippy::type_complexity)]
 
 mod agent_api;
 mod config;
@@ -25,10 +28,10 @@ use std::sync::Arc;
 use tokio::net::TcpListener;
 
 #[derive(Parser)]
-#[command(name = "patchwarden-server", version, about = "Serveur Patchwarden (gestion centralisée des mises à jour)")]
+#[command(name = "homeostat-server", version, about = "Serveur Homeostat (gestion centralisée des mises à jour)")]
 struct Cli {
     /// Fichier de configuration TOML.
-    #[arg(short, long, env = "PATCHWARDEN_CONFIG", default_value = config::DEFAULT_CONFIG_PATH)]
+    #[arg(short, long, env = "HOMEOSTAT_CONFIG", default_value = config::DEFAULT_CONFIG_PATH)]
     config: PathBuf,
     #[command(subcommand)]
     cmd: Option<Cmd>,
@@ -147,7 +150,7 @@ async fn bootstrap_admin(st: &AppState) -> anyhow::Result<()> {
 
 async fn run(cfg: Config) -> anyhow::Result<()> {
     let _guard = logging::init(&cfg.log)?;
-    tracing::info!(version = env!("CARGO_PKG_VERSION"), "démarrage de Patchwarden");
+    tracing::info!(version = env!("CARGO_PKG_VERSION"), "démarrage de Homeostat");
     std::fs::create_dir_all(&cfg.server.data_dir).with_context(|| format!("création de {}", cfg.server.data_dir.display()))?;
 
     let sans = sans(&cfg);
@@ -172,7 +175,7 @@ async fn run(cfg: Config) -> anyhow::Result<()> {
     let http = reqwest::Client::builder()
         .use_rustls_tls()
         .timeout(std::time::Duration::from_secs(20))
-        .user_agent(concat!("patchwarden/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("homeostat/", env!("CARGO_PKG_VERSION")))
         .build()?;
 
     let st = Arc::new(AppState {

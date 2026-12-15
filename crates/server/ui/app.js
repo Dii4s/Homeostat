@@ -1,4 +1,4 @@
-/* Patchwarden — interface web (SPA sans dépendance) */
+/* Homeostat — interface web (SPA sans dépendance) */
 'use strict';
 
 const S = { user: null, settings: null, groups: [], timer: null, route: '' };
@@ -300,7 +300,7 @@ async function pageHosts() {
   await loadGroups();
   const params = new URLSearchParams(location.hash.split('?')[1] || '');
   main().innerHTML = `
-    <div class="page-head"><div><h1>Hosts</h1><div class="sub muted">Machines gérées par un agent Patchwarden</div></div>
+    <div class="page-head"><div><h1>Hosts</h1><div class="sub muted">Machines gérées par un agent Homeostat</div></div>
       <div class="actions">${can('operator') ? '<button class="btn primary" id="add-host">+ Ajouter un host</button>' : ''}</div></div>
     <div class="toolbar">
       <input type="search" id="f-search" placeholder="Rechercher (nom, hostname, IP)…">
@@ -368,7 +368,7 @@ function enrollView(name, os, e) {
         <dt>Serveur</dt><dd class="mono">${esc(e.commands.server_url)}</dd>
         <dt>Jeton</dt><dd class="mono">${esc(e.token)}</dd>
         <dt>Empreinte CA</dt><dd class="mono">${esc(e.commands.ca_fingerprint)}</dd>
-        <dt>Commande</dt><dd class="mono">patchwarden-agent enroll --server ${esc(e.commands.server_url)} --token ${esc(e.token)} --ca-fingerprint ${esc(e.commands.ca_fingerprint)}</dd>
+        <dt>Commande</dt><dd class="mono">homeostat-agent enroll --server ${esc(e.commands.server_url)} --token ${esc(e.token)} --ca-fingerprint ${esc(e.commands.ca_fingerprint)}</dd>
       </div></details>`;
 }
 
@@ -887,7 +887,7 @@ async function pageSettings() {
   const s = (S.settings = await api('GET', '/settings'));
   const a = s.auth;
   main().innerHTML = `
-    <div class="page-head"><div><h1>Paramètres</h1><div class="sub muted">Patchwarden ${esc(s.version)} — démarré ${ago(s.started_at)}</div></div></div>
+    <div class="page-head"><div><h1>Paramètres</h1><div class="sub muted">Homeostat ${esc(s.version)} — démarré ${ago(s.started_at)}</div></div></div>
     <div class="grid half">
       <div class="panel"><h2>Canal agents (mTLS)</h2><dl class="dl">
         <dt>URL agents</dt><dd class="mono">${esc(s.agent_url)}</dd>

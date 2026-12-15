@@ -78,7 +78,7 @@ pub fn install_commands(st: &AppState, token: &str) -> InstallCommands {
         "$fp='{thumb}'; [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; \
 [Net.ServicePointManager]::ServerCertificateValidationCallback={{param($s,$c,$h,$e) (-join ([Security.Cryptography.SHA256]::Create().ComputeHash($c.GetRawCertData())|ForEach-Object {{$_.ToString('X2')}})) -eq $fp}}; \
 iex ((New-Object Net.WebClient).DownloadString('{url}/install.ps1')); \
-Install-PatchwardenAgent -Server '{url}' -Token '{token}' -CaFingerprint '{ca}'"
+Install-HomeostatAgent -Server '{url}' -Token '{token}' -CaFingerprint '{ca}'"
     );
     InstallCommands { debian, windows, server_url: url, ca_fingerprint: ca.clone() }
 }

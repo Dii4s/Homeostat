@@ -1,4 +1,4 @@
-# Patchwarden — recherche des mises à jour Windows Update (API Windows Update Agent)
+# Homeostat — recherche des mises à jour Windows Update (API Windows Update Agent)
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
@@ -8,7 +8,7 @@ $SecurityCat = '0fa1201d-4330-4fa8-8ae9-b877473b6441'
 $CriticalCat = 'e6cf1350-c01b-414d-a61f-263d14d133b4'
 
 $session = New-Object -ComObject Microsoft.Update.Session
-$session.ClientApplicationID = 'Patchwarden'
+$session.ClientApplicationID = 'Homeostat'
 $searcher = $session.CreateUpdateSearcher()
 $searcher.Online = $true
 $result = $searcher.Search("IsInstalled=0 and IsHidden=0 and Type='Software'")

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # =============================================================================
-#  Patchwarden — installation de l'agent sur Debian
+#  Homeostat — installation de l'agent sur Debian
 #  Servi par le serveur sur https://<serveur>:7171/install.sh
 #  Usage (commande générée par l'interface, menu Hosts → Ajouter) :
 #    curl -fsSL -k --pinnedpubkey 'sha256//…' https://srv:7171/install.sh \
@@ -19,8 +19,8 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-log() { printf '\033[1;34m[patchwarden]\033[0m %s\n' "$*"; }
-die() { printf '\033[1;31m[patchwarden] ERREUR:\033[0m %s\n' "$*" >&2; exit 1; }
+log() { printf '\033[1;34m[homeostat]\033[0m %s\n' "$*"; }
+die() { printf '\033[1;31m[homeostat] ERREUR:\033[0m %s\n' "$*" >&2; exit 1; }
 
 [ "$(id -u)" -eq 0 ] || die "exécuter en root (sudo)"
 [ -n "$SERVER" ] && [ -n "$TOKEN" ] && [ -n "$CAFP" ] || die "--server, --token et --ca-fingerprint sont requis"
@@ -38,25 +38,25 @@ fi
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 
 log "téléchargement de l'agent ($ARCH) depuis $SERVER"
-if "${CURL[@]}" -o "$TMP/patchwarden-agent.deb" "$SERVER/downloads/patchwarden-agent_${ARCH}.deb"; then
+if "${CURL[@]}" -o "$TMP/homeostat-agent.deb" "$SERVER/downloads/homeostat-agent_${ARCH}.deb"; then
   log "installation du paquet"
-  DEBIAN_FRONTEND=noninteractive apt-get install -y -q "$TMP/patchwarden-agent.deb" >/dev/null
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -q "$TMP/homeostat-agent.deb" >/dev/null
 else
   log "paquet .deb indisponible, installation du binaire seul"
-  "${CURL[@]}" -o "$TMP/patchwarden-agent" "$SERVER/downloads/patchwarden-agent-linux-${ARCH}" \
+  "${CURL[@]}" -o "$TMP/homeostat-agent" "$SERVER/downloads/homeostat-agent-linux-${ARCH}" \
     || die "aucun binaire agent disponible sur le serveur (voir docs/TECHNIQUE.md, section téléchargements)"
-  install -m 0755 "$TMP/patchwarden-agent" /usr/bin/patchwarden-agent
-  install -d -m 0755 /etc/patchwarden
-  install -d -m 0700 /var/lib/patchwarden-agent /var/log/patchwarden-agent
-  cat > /etc/systemd/system/patchwarden-agent.service <<'UNIT'
+  install -m 0755 "$TMP/homeostat-agent" /usr/bin/homeostat-agent
+  install -d -m 0755 /etc/homeostat
+  install -d -m 0700 /var/lib/homeostat-agent /var/log/homeostat-agent
+  cat > /etc/systemd/system/homeostat-agent.service <<'UNIT'
 [Unit]
-Description=Patchwarden Agent
+Description=Homeostat Agent
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/patchwarden-agent run
+ExecStart=/usr/bin/homeostat-agent run
 Restart=always
 RestartSec=10
 KillMode=process
@@ -69,13 +69,13 @@ UNIT
 fi
 
 log "enrôlement auprès du serveur"
-/usr/bin/patchwarden-agent enroll --force --server "$SERVER" --token "$TOKEN" --ca-fingerprint "$CAFP"
+/usr/bin/homeostat-agent enroll --force --server "$SERVER" --token "$TOKEN" --ca-fingerprint "$CAFP"
 
-systemctl enable patchwarden-agent >/dev/null 2>&1 || true
-systemctl restart patchwarden-agent
+systemctl enable homeostat-agent >/dev/null 2>&1 || true
+systemctl restart homeostat-agent
 sleep 2
-if systemctl is-active --quiet patchwarden-agent; then
-  log "agent installé et démarré ✔  (journaux : journalctl -u patchwarden-agent, /var/log/patchwarden-agent/)"
+if systemctl is-active --quiet homeostat-agent; then
+  log "agent installé et démarré ✔  (journaux : journalctl -u homeostat-agent, /var/log/homeostat-agent/)"
 else
-  die "le service ne démarre pas : journalctl -u patchwarden-agent -n 50"
+  die "le service ne démarre pas : journalctl -u homeostat-agent -n 50"
 fi

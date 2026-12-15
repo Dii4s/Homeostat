@@ -7,7 +7,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.87"
 license = "Proprietary"
-authors = ["Patchwarden"]
+authors = ["Homeostat"]
 repository = "https://github.com/Dii4s/Auto-Patch"
 
 [workspace.dependencies]
@@ -31,7 +31,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 rustls-pemfile = "2"
 rcgen = { version = "0.13", default-features = false, features = ["ring", "pem", "x509-parser"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-manual-roots", "charset", "http2"] }
-patchwarden-common = { path = "crates/common" }
+homeostat-common = { path = "crates/common" }
 
 [profile.release]
 opt-level = 3

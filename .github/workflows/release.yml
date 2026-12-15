@@ -29,7 +29,7 @@ jobs:
         run: bash packaging/build-release.sh
       - uses: actions/upload-artifact@v4
         with:
-          name: patchwarden-dist
+          name: homeostat-dist
           path: dist/
       - name: Publication GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
@@ -37,8 +37,8 @@ jobs:
         with:
           files: |
             dist/*.deb
-            dist/agents/patchwarden-agent-windows-amd64.exe
-            dist/agents/patchwarden-agent-linux-amd64
+            dist/agents/homeostat-agent-windows-amd64.exe
+            dist/agents/homeostat-agent-linux-amd64
             dist/agents/install-agent.ps1
             dist/SHA256SUMS
 

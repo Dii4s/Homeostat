@@ -1,14 +1,14 @@
 [Unit]
-Description=Patchwarden Server (UI 7272, agents 7171)
-Documentation=file:///usr/share/doc/patchwarden-server/
+Description=Homeostat Server (UI 7272, agents 7171)
+Documentation=file:///usr/share/doc/homeostat-server/
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-User=patchwarden
-Group=patchwarden
-ExecStart=/usr/bin/patchwarden-server --config /etc/patchwarden/server.toml run
+User=homeostat
+Group=homeostat
+ExecStart=/usr/bin/homeostat-server --config /etc/homeostat/server.toml run
 Restart=on-failure
 RestartSec=5
 LimitNOFILE=65536
@@ -23,7 +23,7 @@ ProtectKernelModules=true
 ProtectControlGroups=true
 RestrictSUIDSGID=true
 LockPersonality=true
-ReadWritePaths=/var/lib/patchwarden /var/log/patchwarden
+ReadWritePaths=/var/lib/homeostat /var/log/homeostat
 
 [Install]
 WantedBy=multi-user.target

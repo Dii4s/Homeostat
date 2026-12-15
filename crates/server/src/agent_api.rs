@@ -14,7 +14,7 @@ use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Utc;
-use patchwarden_common::*;
+use homeostat_common::*;
 use sha2::{Digest, Sha256};
 use sqlx::QueryBuilder;
 use std::time::Duration as StdDuration;

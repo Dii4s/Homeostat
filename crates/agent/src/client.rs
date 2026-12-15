@@ -3,7 +3,7 @@
 use crate::config::{restrict, AgentConfig, Paths};
 use crate::tls;
 use anyhow::{bail, Context, Result};
-use patchwarden_common::*;
+use homeostat_common::*;
 use std::time::Duration;
 
 pub const AGENT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -18,7 +18,7 @@ fn build(cfg: rustls::ClientConfig, timeout: Duration) -> Result<reqwest::Client
         .use_preconfigured_tls(cfg)
         .timeout(timeout)
         .connect_timeout(Duration::from_secs(15))
-        .user_agent(format!("patchwarden-agent/{AGENT_VERSION}"))
+        .user_agent(format!("homeostat-agent/{AGENT_VERSION}"))
         .build()?)
 }
 

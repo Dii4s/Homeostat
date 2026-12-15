@@ -1,9 +1,9 @@
 # =============================================================================
-#  Patchwarden — configuration du serveur
-#  Emplacement par défaut : /etc/patchwarden/server.toml
+#  Homeostat — configuration du serveur
+#  Emplacement par défaut : /etc/homeostat/server.toml
 #  Toute clé peut être surchargée par variable d'environnement :
-#     PATCHWARDEN_<SECTION>__<CLE>   ex : PATCHWARDEN_SERVER__PUBLIC_HOST=patch.corp.lan
-#  Après modification : systemctl restart patchwarden-server
+#     HOMEOSTAT_<SECTION>__<CLE>   ex : HOMEOSTAT_SERVER__PUBLIC_HOST=patch.corp.lan
+#  Après modification : systemctl restart homeostat-server
 # =============================================================================
 
 [server]
@@ -20,19 +20,19 @@ extra_sans = []
 public_agent_port = 7171
 # URL publique de l'interface (OIDC, liens). Vide = déduite de la requête.
 public_url = ""
-data_dir = "/var/lib/patchwarden"
+data_dir = "/var/lib/homeostat"
 # Binaires/paquets agents proposés au téléchargement (install.sh / install.ps1)
-downloads_dir = "/usr/share/patchwarden/agents"
+downloads_dir = "/usr/share/homeostat/agents"
 
 [web]
 # "self-signed" (défaut), "files" (cert_file/key_file) ou "off" (HTTP derrière reverse proxy)
 tls = "self-signed"
-# cert_file = "/etc/patchwarden/tls/web.crt"
-# key_file  = "/etc/patchwarden/tls/web.key"
+# cert_file = "/etc/homeostat/tls/web.crt"
+# key_file  = "/etc/homeostat/tls/web.key"
 session_hours = 12
 
 [log]
-dir = "/var/log/patchwarden"
+dir = "/var/log/homeostat"
 # trace | debug | info | warn | error  (ou filtre tracing complet)
 level = "info"
 retention_days = 30        # fichiers journaux
@@ -67,23 +67,23 @@ enabled = false
 url = "ldaps://dc01.corp.lan:636"
 starttls = false
 insecure_skip_verify = false
-bind_dn = "CN=svc-patchwarden,OU=Services,DC=corp,DC=lan"
+bind_dn = "CN=svc-homeostat,OU=Services,DC=corp,DC=lan"
 bind_password = ""
 user_base_dn = "OU=Utilisateurs,DC=corp,DC=lan"
 user_filter = "(&(objectClass=user)(sAMAccountName={username}))"
 display_name_attr = "displayName"
 group_attr = "memberOf"
 # DN complet ou simple CN
-admin_groups = ["GG-Patchwarden-Admins"]
-operator_groups = ["GG-Patchwarden-Operateurs"]
-viewer_groups = ["GG-Patchwarden-Lecteurs"]
+admin_groups = ["GG-Homeostat-Admins"]
+operator_groups = ["GG-Homeostat-Operateurs"]
+viewer_groups = ["GG-Homeostat-Lecteurs"]
 # Rôle si aucun groupe ne correspond : "none" (refus), "viewer", "operator", "admin"
 default_role = "none"
 
 [auth.oidc]
 enabled = false
 label = "Connexion SSO"
-issuer_url = "https://auth.example.lan/application/o/patchwarden/"
+issuer_url = "https://auth.example.lan/application/o/homeostat/"
 client_id = ""
 client_secret = ""
 # Vide = <public_url>/auth/oidc/callback
@@ -91,7 +91,7 @@ redirect_url = ""
 scopes = ["openid", "profile", "email", "groups"]
 username_claim = "preferred_username"
 groups_claim = "groups"
-admin_groups = ["patchwarden-admins"]
-operator_groups = ["patchwarden-operators"]
+admin_groups = ["homeostat-admins"]
+operator_groups = ["homeostat-operators"]
 viewer_groups = []
 default_role = "none"

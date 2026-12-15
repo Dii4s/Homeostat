@@ -25,6 +25,6 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --locked -- -D warnings -A clippy::too_many_arguments -A clippy::type_complexity
       - name: Agent Windows (compilation croisée)
-        run: cargo clippy -p patchwarden-agent --target x86_64-pc-windows-gnu --locked -- -D warnings -A clippy::too_many_arguments
+        run: cargo clippy -p homeostat-agent --target x86_64-pc-windows-gnu --locked -- -D warnings -A clippy::too_many_arguments
       - name: Scripts shell
         run: bash -n packaging/scripts/install-agent.sh && for f in packaging/debian/*/*; do sh -n "$f"; done

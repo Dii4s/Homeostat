@@ -45,15 +45,15 @@ impl Paths {
     pub fn default_for_os() -> Self {
         #[cfg(windows)]
         {
-            let base = PathBuf::from(std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".into())).join("Patchwarden");
+            let base = PathBuf::from(std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".into())).join("Homeostat");
             Paths { config: base.join("agent.toml"), data: base.clone(), logs: base.join("logs") }
         }
         #[cfg(not(windows))]
         {
             Paths {
-                config: "/etc/patchwarden/agent.toml".into(),
-                data: "/var/lib/patchwarden-agent".into(),
-                logs: "/var/log/patchwarden-agent".into(),
+                config: "/etc/homeostat/agent.toml".into(),
+                data: "/var/lib/homeostat-agent".into(),
+                logs: "/var/log/homeostat-agent".into(),
             }
         }
     }
@@ -90,7 +90,7 @@ impl AgentConfig {
         if let Some(p) = path.parent() {
             std::fs::create_dir_all(p)?;
         }
-        let body = format!("# Patchwarden agent — généré automatiquement\n{}", toml::to_string_pretty(self)?);
+        let body = format!("# Homeostat agent — généré automatiquement\n{}", toml::to_string_pretty(self)?);
         std::fs::write(path, body)?;
         restrict(path);
         Ok(())
@@ -98,7 +98,7 @@ impl AgentConfig {
 }
 
 /// Restreint les droits d'un fichier sensible (0600 sous Unix ; héritage
-/// de C:\ProgramData\Patchwarden, verrouillé par l'installeur, sous Windows).
+/// de C:\ProgramData\Homeostat, verrouillé par l'installeur, sous Windows).
 pub fn restrict(path: &Path) {
     #[cfg(unix)]
     {

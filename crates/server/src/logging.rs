@@ -6,10 +6,10 @@ use tracing_appender::rolling::{RollingFileAppender, Rotation};
 use tracing_subscriber::prelude::*;
 use tracing_subscriber::{fmt, EnvFilter};
 
-pub const LOG_PREFIX: &str = "patchwarden-server";
+pub const LOG_PREFIX: &str = "homeostat-server";
 
 pub fn init(cfg: &LogSection) -> anyhow::Result<Option<WorkerGuard>> {
-    let filter = EnvFilter::try_from_env("PATCHWARDEN_LOG")
+    let filter = EnvFilter::try_from_env("HOMEOSTAT_LOG")
         .or_else(|_| EnvFilter::try_new(&cfg.level))
         .unwrap_or_else(|_| EnvFilter::new("info"));
 

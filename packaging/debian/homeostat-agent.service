@@ -1,12 +1,12 @@
 [Unit]
-Description=Patchwarden Agent
+Description=Homeostat Agent
 After=network-online.target
 Wants=network-online.target
-ConditionPathExists=/var/lib/patchwarden-agent/agent.crt
+ConditionPathExists=/var/lib/homeostat-agent/agent.crt
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/patchwarden-agent run
+ExecStart=/usr/bin/homeostat-agent run
 Restart=always
 RestartSec=10
 # apt/dpkg lancés par l'agent ne doivent pas être tués lors d'un redémarrage du service

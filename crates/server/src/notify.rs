@@ -9,9 +9,9 @@ pub fn job_finished(st: &AppState, host: &str, job_id: i64, kind: &str, success:
         return;
     }
     let text = if success {
-        format!("✅ Patchwarden — {host} : job #{job_id} ({kind}) réussi, {applied} mise(s) à jour appliquée(s).")
+        format!("✅ Homeostat — {host} : job #{job_id} ({kind}) réussi, {applied} mise(s) à jour appliquée(s).")
     } else {
-        format!("❌ Patchwarden — {host} : job #{job_id} ({kind}) en échec : {}", error.unwrap_or("voir le journal"))
+        format!("❌ Homeostat — {host} : job #{job_id} ({kind}) en échec : {}", error.unwrap_or("voir le journal"))
     };
     let body = json!({
         "text": text,

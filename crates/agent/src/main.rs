@@ -1,4 +1,4 @@
-//! Patchwarden — agent (Debian / Windows).
+//! Homeostat — agent (Debian / Windows).
 
 mod client;
 mod config;
@@ -17,7 +17,7 @@ mod windows;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use config::{AgentConfig, Paths};
-use patchwarden_common::*;
+use homeostat_common::*;
 use std::path::PathBuf;
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::prelude::*;
@@ -90,10 +90,10 @@ pub async fn schedule_reboot(log: &mut String) -> Result<()> {
 }
 
 #[derive(Parser)]
-#[command(name = "patchwarden-agent", version, about = "Agent Patchwarden (inventaire + patch)")]
+#[command(name = "homeostat-agent", version, about = "Agent Homeostat (inventaire + patch)")]
 struct Cli {
     /// Fichier de configuration.
-    #[arg(short, long, env = "PATCHWARDEN_AGENT_CONFIG")]
+    #[arg(short, long, env = "HOMEOSTAT_AGENT_CONFIG")]
     config: Option<PathBuf>,
     #[command(subcommand)]
     cmd: Option<Cmd>,
@@ -145,11 +145,11 @@ enum ServiceAction {
 }
 
 pub fn init_logging(paths: &Paths, level: &str, stdout: bool) -> Option<WorkerGuard> {
-    let filter = EnvFilter::try_from_env("PATCHWARDEN_LOG").unwrap_or_else(|_| EnvFilter::new(level));
+    let filter = EnvFilter::try_from_env("HOMEOSTAT_LOG").unwrap_or_else(|_| EnvFilter::new(level));
     let file = std::fs::create_dir_all(&paths.logs).ok().and_then(|_| {
         tracing_appender::rolling::Builder::new()
             .rotation(tracing_appender::rolling::Rotation::DAILY)
-            .filename_prefix("patchwarden-agent")
+            .filename_prefix("homeostat-agent")
             .filename_suffix("log")
             .max_log_files(14)
             .build(&paths.logs)
@@ -186,7 +186,7 @@ pub async fn run_agent(paths: Paths) -> Result<()> {
     let cfg = AgentConfig::load(&paths.config)?;
     if !paths.is_enrolled() {
         anyhow::bail!(
-            "agent non enrôlé : lancez `patchwarden-agent enroll --server … --token … --ca-fingerprint …` \
+            "agent non enrôlé : lancez `homeostat-agent enroll --server … --token … --ca-fingerprint …` \
              (commande fournie par l'interface web, menu Hosts → Ajouter)"
         );
     }
@@ -231,7 +231,7 @@ fn main() -> Result<()> {
                 cfg.enroll_token = Some(token);
                 cfg.ca_fingerprint = ca_fingerprint;
                 let id = client::enroll(&mut cfg, &paths, current_os()).await.context("enrôlement")?;
-                println!("Agent enrôlé (hôte {id}). Démarrez le service patchwarden-agent.");
+                println!("Agent enrôlé (hôte {id}). Démarrez le service homeostat-agent.");
                 Ok(())
             }
             Cmd::Inventory { refresh } => {

@@ -4,7 +4,7 @@ use crate::db::{self, Db};
 use crate::state::{ApiError, ApiResult, AppState};
 use chrono::{Datelike, NaiveTime, TimeZone, Utc};
 use chrono_tz::Tz;
-use patchwarden_common::{is_excluded, JobKind, PackageSource, RebootPolicy, UpdateScope};
+use homeostat_common::{is_excluded, JobKind, PackageSource, RebootPolicy, UpdateScope};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]

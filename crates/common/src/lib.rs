@@ -11,7 +11,7 @@ pub const DEFAULT_AGENT_PORT: u16 = 7171;
 pub const DEFAULT_WEB_PORT: u16 = 7272;
 
 /// En-tête HTTP portant la version du protocole.
-pub const HEADER_PROTOCOL: &str = "x-patchwarden-protocol";
+pub const HEADER_PROTOCOL: &str = "x-homeostat-protocol";
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "lowercase")]

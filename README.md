@@ -1,6 +1,10 @@
-# Patchwarden
+# Homeostat
 
 Gestion centralisée des mises à jour pour parcs **Debian 13** et **Windows**, écrite en **Rust**.
+
+![Dashboard Homeostat (parc de test)](docs/images/dashboard.png)
+
+<sub>Dashboard sur un parc de test fictif : 13 hosts Debian/Windows, 2 en erreur, historique de patchs sur 14 jours.</sub>
 
 - Agents légers (binaire unique) qui remontent **paquets / applications installées** et **mises à jour disponibles** (apt, Windows Update, winget)
 - Patch **instantané**, **planifié** (jours + heure + fuseau) ou **manuel**, par **host** ou **groupe**
@@ -12,30 +16,150 @@ Gestion centralisée des mises à jour pour parcs **Debian 13** et **Windows**, 
 
 📘 **Toute la documentation technique : [`docs/TECHNIQUE.md`](docs/TECHNIQUE.md)**
 
-## Démarrage rapide
+---
 
-### Docker
+## Installation
+
+### 0. Avant de commencer
+
+| Besoin | Détail |
+|---|---|
+| Machine serveur | Debian 13 (paquet natif) **ou** n'importe quel hôte Docker, amd64 |
+| Nom joignable | Un nom DNS ou une IP **par lequel les agents joindront le serveur** (ex. `homeostat.lab.lan`). Il est inscrit dans le certificat présenté aux agents. |
+| Pare-feu | **7272/tcp** depuis les postes d'admin (interface web) · **7171/tcp** depuis tous les hosts gérés (agents) |
+| Accès aux dépôts | Chaque host télécharge ses MAJ depuis ses sources habituelles (miroirs Debian, Windows Update / WSUS, winget). Le serveur ne relaie pas les paquets. |
+
+Récupérer le projet (dépôt privé : `gh auth login` ou un token GitHub au préalable) :
 
 ```bash
-# adapter PATCHWARDEN_SERVER__PUBLIC_HOST dans docker-compose.yml (nom/IP joignable par les agents)
+git clone https://github.com/Dii4s/Auto-Patch.git
+```
+
+```bash
+cd Auto-Patch
+```
+
+### 1. Installer le serveur — choisir **A** ou **B**
+
+#### A. Docker (le plus simple)
+
+1. Dans `docker-compose.yml`, remplacer `HOMEOSTAT_SERVER__PUBLIC_HOST: "patch.example.lan"` par votre nom/IP.
+2. Construire et démarrer (premier build ≈ 10 min : il compile aussi les agents Debian et Windows) :
+
+```bash
 docker compose up -d --build
-docker compose logs patchwarden | grep "mot de passe initial"
 ```
 
-### Paquet Debian
+3. Récupérer le mot de passe `admin` initial :
 
 ```bash
-sudo apt install ./patchwarden-server_0.1.0-1_amd64.deb
-# URL + identifiants admin affichés à la fin de l'installation
+docker compose exec homeostat cat /data/initial-admin-password
 ```
 
-Puis ouvrir `https://<serveur>:7272` → **Hosts → Ajouter un host** → choisir **Debian** ou **Windows** →
-exécuter la commande affichée sur la machine.
+Base, PKI et journaux sont dans le volume `homeostat-data` (`/data` dans le conteneur). L'image est construite localement : rien n'est publié sur un registre.
+
+#### B. Paquet Debian natif
+
+Tant qu'aucune release n'est publiée, construire les paquets une fois (sur le serveur ou une machine de build Debian 13) :
+
+```bash
+sudo apt install -y build-essential curl git mingw-w64 dpkg-dev
+```
+
+```bash
+curl -sSf https://sh.rustup.rs | sh -s -- -y && . "$HOME/.cargo/env"
+```
+
+```bash
+rustup target add x86_64-pc-windows-gnu && cargo install cargo-deb --locked
+```
+
+```bash
+bash packaging/build-release.sh
+```
+
+Puis installer le serveur (il embarque les agents à distribuer aux hosts) :
+
+```bash
+sudo apt install ./dist/homeostat-server_*_amd64.deb
+```
+
+L'installation crée l'utilisateur système, les répertoires et le service `homeostat-server` (activé et démarré), puis affiche **l'URL et le mot de passe `admin`**. Pour le retrouver plus tard : `sudo cat /var/lib/homeostat/initial-admin-password`.
+
+| Élément | Emplacement |
+|---|---|
+| Configuration | `/etc/homeostat/server.toml` (puis `sudo systemctl restart homeostat-server`) |
+| Données / PKI | `/var/lib/homeostat/` |
+| Journaux | `/var/log/homeostat/` et `journalctl -u homeostat-server` |
+
+### 2. Première connexion
+
+1. Ouvrir `https://<serveur>:7272` (certificat auto-signé au départ : accepter l'exception, ou fournir le vôtre dans `server.toml`, section `[web]`).
+2. Se connecter en `admin` avec le mot de passe initial.
+3. **Paramètres → Mon mot de passe** : le changer, puis supprimer le fichier `initial-admin-password`.
+4. Optionnel : **Utilisateurs** pour créer d'autres comptes ; LDAP/AD et OIDC se configurent dans `server.toml` (voir [`docs/TECHNIQUE.md`](docs/TECHNIQUE.md)).
+
+### 3. Ajouter les machines
+
+**Hosts → Ajouter un host** → nom, **Debian** ou **Windows**, groupe éventuel. L'interface affiche une commande prête à copier, avec un jeton à usage unique valable 72 h.
+
+| Système | Où lancer la commande |
+|---|---|
+| Debian 13 | Terminal sur la machine, avec un compte `sudo` (la commande appelle `sudo bash`) |
+| Windows | **PowerShell en tant qu'administrateur** |
+
+La commande vérifie l'empreinte du serveur, installe l'agent en service (`homeostat-agent` sous Debian, `HomeostatAgent` sous Windows) et l'enrôle. Le host passe **En ligne** en moins d'une minute, avec son inventaire : paquets, applications, MAJ disponibles.
+
+### 4. Définir quand patcher
+
+**Planification** (politique globale), ou fiche d'un **groupe** / d'un **host**. La plus précise l'emporte : host > groupe > global.
+
+| Mode | Effet |
+|---|---|
+| Manuel | Rien d'automatique : bouton **Patcher** sur le host, le groupe, ou en masse |
+| Instantané | Patch dès qu'une MAJ est détectée |
+| Planifié | Jours + heure + fuseau (ex. lun–ven 03:00 Europe/Paris) |
+
+Réglages associés : sécurité seulement ou tout, redémarrage (jamais / si requis / toujours), sources (apt, Windows Update, winget), exclusions (`linux-image-*`, `Mozilla.Firefox`…).
+
+### 5. Vérifier
+
+- **Dashboard** : hosts en ligne / en erreur, MAJ en attente, MAJ effectuées.
+- **Jobs** : sortie complète de chaque patch.
+- **Journaux** : journal applicatif et audit des actions.
+
+### Désinstaller
+
+Serveur, ou agent sur un host Debian :
+
+```bash
+sudo apt purge homeostat-server
+```
+
+```bash
+sudo apt purge homeostat-agent
+```
+
+Agent Windows (PowerShell administrateur) :
+
+```powershell
+& "$env:ProgramFiles\Homeostat\homeostat-agent.exe" service uninstall
+```
+
+Supprimer un host dans l'interface révoque immédiatement son certificat.
+
+---
 
 ## Développement
 
 ```bash
 cargo test --workspace
-cargo run -p patchwarden-server -- --config dev.toml run
+```
+
+```bash
+cargo run -p homeostat-server -- --config dev.toml run
+```
+
+```bash
 bash packaging/build-release.sh   # debs + agents (Linux/Windows) dans dist/
 ```

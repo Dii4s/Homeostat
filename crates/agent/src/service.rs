@@ -13,8 +13,8 @@ use windows_service::service_control_handler::{self, ServiceControlHandlerResult
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 use windows_service::{define_windows_service, service_dispatcher};
 
-pub const SERVICE_NAME: &str = "PatchwardenAgent";
-const DISPLAY_NAME: &str = "Patchwarden Agent";
+pub const SERVICE_NAME: &str = "HomeostatAgent";
+const DISPLAY_NAME: &str = "Homeostat Agent";
 
 define_windows_service!(ffi_service_main, service_main);
 
@@ -91,7 +91,7 @@ pub fn install() -> Result<()> {
         account_password: None,
     };
     let svc = mgr.create_service(&info, ServiceAccess::CHANGE_CONFIG | ServiceAccess::START)?;
-    svc.set_description("Inventaire logiciel et application des mises à jour (Windows Update, winget) — Patchwarden")?;
+    svc.set_description("Inventaire logiciel et application des mises à jour (Windows Update, winget) — Homeostat")?;
     svc.update_failure_actions(ServiceFailureActions {
         reset_period: ServiceFailureResetPeriod::After(Duration::from_secs(86400)),
         reboot_msg: None,

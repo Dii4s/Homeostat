@@ -1,12 +1,12 @@
 //! Configuration du serveur : valeurs par défaut < fichier TOML < variables d'environnement
-//! (`PATCHWARDEN_<SECTION>__<CLE>`, ex : `PATCHWARDEN_SERVER__WEB_LISTEN=0.0.0.0:7272`).
+//! (`HOMEOSTAT_<SECTION>__<CLE>`, ex : `HOMEOSTAT_SERVER__WEB_LISTEN=0.0.0.0:7272`).
 
 use figment::providers::{Env, Format, Serialized, Toml};
 use figment::Figment;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-pub const DEFAULT_CONFIG_PATH: &str = "/etc/patchwarden/server.toml";
+pub const DEFAULT_CONFIG_PATH: &str = "/etc/homeostat/server.toml";
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
@@ -82,7 +82,7 @@ pub struct WebSection {
 #[serde(default)]
 pub struct LogSection {
     pub dir: PathBuf,
-    /// Filtre tracing (`info`, `debug`, `patchwarden_server=debug,info`…).
+    /// Filtre tracing (`info`, `debug`, `homeostat_server=debug,info`…).
     pub level: String,
     /// Rétention des fichiers journaux (jours).
     pub retention_days: u32,
@@ -177,10 +177,10 @@ impl Default for ServerSection {
             agent_listen: "0.0.0.0:7171".into(),
             public_host: String::new(),
             extra_sans: vec![],
-            public_agent_port: patchwarden_common::DEFAULT_AGENT_PORT,
+            public_agent_port: homeostat_common::DEFAULT_AGENT_PORT,
             public_url: String::new(),
-            data_dir: "/var/lib/patchwarden".into(),
-            downloads_dir: "/usr/share/patchwarden/agents".into(),
+            data_dir: "/var/lib/homeostat".into(),
+            downloads_dir: "/usr/share/homeostat/agents".into(),
         }
     }
 }
@@ -200,7 +200,7 @@ impl Default for WebSection {
 impl Default for LogSection {
     fn default() -> Self {
         Self {
-            dir: "/var/log/patchwarden".into(),
+            dir: "/var/log/homeostat".into(),
             level: "info".into(),
             retention_days: 30,
             history_days: 180,
@@ -256,7 +256,7 @@ impl Config {
         if path.exists() {
             fig = fig.merge(Toml::file(path));
         }
-        fig = fig.merge(Env::prefixed("PATCHWARDEN_").split("__"));
+        fig = fig.merge(Env::prefixed("HOMEOSTAT_").split("__"));
         let mut cfg: Config = fig.extract()?;
         if cfg.server.public_host.is_empty() {
             cfg.server.public_host = hostname();
@@ -273,7 +273,7 @@ impl Config {
     }
 
     pub fn db_path(&self) -> PathBuf {
-        self.server.data_dir.join("patchwarden.db")
+        self.server.data_dir.join("homeostat.db")
     }
 
     /// URL du canal agents telle qu'elle apparaît dans les commandes d'installation.
@@ -291,5 +291,5 @@ pub fn hostname() -> String {
         .unwrap_or_else(|| "localhost".into())
 }
 
-/// Configuration d'exemple écrite par `patchwarden-server init-config`.
+/// Configuration d'exemple écrite par `homeostat-server init-config`.
 pub const SAMPLE_CONFIG: &str = include_str!("../../../packaging/server.toml.example");

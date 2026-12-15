@@ -1,4 +1,4 @@
--- Schéma initial Patchwarden (SQLite)
+-- Schéma initial Homeostat (SQLite)
 
 CREATE TABLE users (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,

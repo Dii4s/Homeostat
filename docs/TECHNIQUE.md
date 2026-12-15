@@ -1,4 +1,4 @@
-# Patchwarden — documentation technique
+# Homeostat — documentation technique
 
 > Référence unique du projet : architecture, protocole, sécurité, données, déploiement,
 > exploitation et feuille de route. Tenue à jour à chaque évolution.
@@ -32,7 +32,7 @@
 
 ## 1. Objectif et périmètre
 
-Patchwarden centralise l'**inventaire logiciel** et l'**application des mises à jour** d'un parc
+Homeostat centralise l'**inventaire logiciel** et l'**application des mises à jour** d'un parc
 **Debian 13** et **Windows** (10/11/Server 2016+).
 
 | Fonction | Détail |
@@ -49,7 +49,7 @@ Patchwarden centralise l'**inventaire logiciel** et l'**application des mises à
 | Journaux | stdout + fichiers à rotation quotidienne (serveur et agents), audit en base, sortie complète de chaque job |
 | Notifications | Webhook JSON (Slack, Mattermost, Discord, Teams Workflows, n8n…) sur échec et/ou succès |
 
-**Ce que Patchwarden n'est pas** : un miroir de paquets (les agents téléchargent depuis leurs
+**Ce que Homeostat n'est pas** : un miroir de paquets (les agents téléchargent depuis leurs
 sources habituelles : dépôts Debian, Windows Update/WSUS, winget), ni un outil de déploiement
 de logiciels nouveaux.
 
@@ -58,7 +58,7 @@ de logiciels nouveaux.
 ## 2. Architecture
 
 ```
-                         ┌───────────────────────────── Serveur Patchwarden (Rust, binaire unique) ─────────────────────────────┐
+                         ┌───────────────────────────── Serveur Homeostat (Rust, binaire unique) ─────────────────────────────┐
   Navigateur ──HTTPS────▶│ :7272  UI (SPA embarquée) + API REST /api/*  ── auth (session cookie + CSRF), RBAC                     │
   (admin/opérateur)      │                                                                                                       │
                          │ Planificateur (30 s) ── politiques global > groupe > host ──▶ création de jobs                       │
@@ -110,7 +110,7 @@ Les agents n'écoutent sur aucun port : seul le serveur expose 7171 et 7272.
 ## 3. Arborescence du dépôt
 
 ```
-patchwarden/
+homeostat/
 ├── Cargo.toml                    # workspace + profil release (LTO, strip)
 ├── crates/
 │   ├── common/                   # types du protocole partagés (serde)
@@ -141,7 +141,7 @@ patchwarden/
 │           ├── service.rs        # service Windows
 │           └── scripts/          # wu_scan.ps1, wu_install.ps1 (embarqués)
 ├── packaging/
-│   ├── server.toml.example       # configuration commentée (installée en /etc/patchwarden/server.toml)
+│   ├── server.toml.example       # configuration commentée (installée en /etc/homeostat/server.toml)
 │   ├── debian/                   # unités systemd + scripts mainteneur (postinst…)
 │   ├── scripts/                  # install-agent.sh / install-agent.ps1 (servis par le serveur)
 │   └── build-release.sh          # construit dist/ (debs + agents)
@@ -172,13 +172,13 @@ les postes d'administration. Aucun port entrant sur les agents.
 
 | Fichier | Rôle |
 |---|---|
-| `ca.crt` / `ca.key` (0600) | CA « Patchwarden Internal CA », ECDSA P-256, 20 ans, `pathLen=0` |
+| `ca.crt` / `ca.key` (0600) | CA « Homeostat Internal CA », ECDSA P-256, 20 ans, `pathLen=0` |
 | `server.crt` / `server.key` | Certificat du port 7171 signé par la CA, EKU `serverAuth`, SAN = `public_host` + `extra_sans` + hostname + `localhost`/`127.0.0.1`. **Réémis automatiquement** si la liste des SAN change, **en conservant la clé** (l'épinglage des scripts reste valide). |
 | `web.crt` / `web.key` | Certificat auto-signé de l'UI 7272 (mode `tls = "self-signed"`) |
 | `server.sans` | Liste des SAN du certificat 7171 courant |
 
 L'**empreinte de la CA** (`sha256:<hex>`) est affichée dans *Paramètres* et dans chaque commande
-d'installation : `patchwarden-server info` l'affiche aussi en CLI.
+d'installation : `homeostat-server info` l'affiche aussi en CLI.
 
 ### 5.2 Enrôlement d'un agent
 
@@ -275,7 +275,7 @@ résultat est réessayé 30 fois (backoff jusqu'à 5 min). Un job « envoyé » 
 
 ### 7.1 Commun
 
-* Binaire unique `patchwarden-agent` (~6 Mo), sans dépendance.
+* Binaire unique `homeostat-agent` (~6 Mo), sans dépendance.
 * Commandes : `run`, `enroll --server --token --ca-fingerprint [--force]`, `inventory [--refresh]`
   (JSON local, sans serveur — utile au diagnostic), `status`, et sous Windows `service install|uninstall|start|stop`.
 * Exécution **séquentielle** (verrou interne) des scans et jobs : jamais deux `apt`/WUA en parallèle.
@@ -284,10 +284,10 @@ résultat est réessayé 30 fois (backoff jusqu'à 5 min). Un job « envoyé » 
 
 | | Debian | Windows |
 |---|---|---|
-| Exécution | service systemd `patchwarden-agent` (root) | service `PatchwardenAgent` (LocalSystem), redémarrage auto sur échec |
-| Config | `/etc/patchwarden/agent.toml` | `C:\ProgramData\Patchwarden\agent.toml` |
-| Clé / certificats | `/var/lib/patchwarden-agent/` (0700, clé 0600) | `C:\ProgramData\Patchwarden\` (ACL SYSTEM + Administrateurs) |
-| Journaux | `/var/log/patchwarden-agent/*.log` (14 j) + `journalctl -u patchwarden-agent` | `C:\ProgramData\Patchwarden\logs\` (14 j) |
+| Exécution | service systemd `homeostat-agent` (root) | service `HomeostatAgent` (LocalSystem), redémarrage auto sur échec |
+| Config | `/etc/homeostat/agent.toml` | `C:\ProgramData\Homeostat\agent.toml` |
+| Clé / certificats | `/var/lib/homeostat-agent/` (0700, clé 0600) | `C:\ProgramData\Homeostat\` (ACL SYSTEM + Administrateurs) |
+| Journaux | `/var/log/homeostat-agent/*.log` (14 j) + `journalctl -u homeostat-agent` | `C:\ProgramData\Homeostat\logs\` (14 j) |
 
 ### 7.2 Debian (13 « Trixie », fonctionne aussi sur 12 et dérivées)
 
@@ -331,7 +331,7 @@ résultat est réessayé 30 fois (backoff jusqu'à 5 min). Un job « envoyé » 
 * **Redémarrage requis** : clés `WindowsUpdate\Auto Update\RebootRequired` et
   `Component Based Servicing\RebootPending`, + retour WUA.
 * **Redémarrage** : `shutdown.exe /r /t 60 /d p:2:17`.
-* Les scripts PowerShell sont **embarqués dans le binaire**, écrits dans `ProgramData\Patchwarden\tmp`
+* Les scripts PowerShell sont **embarqués dans le binaire**, écrits dans `ProgramData\Homeostat\tmp`
   avec BOM UTF-8, exécutés via Windows PowerShell 5.1 (`-ExecutionPolicy Bypass`), puis supprimés.
 
 ---
@@ -456,7 +456,7 @@ Les trois méthodes peuvent être actives simultanément.
 
 * Au **premier démarrage**, le compte `admin` est créé avec `auth.local.initial_admin_password`
   ou un mot de passe aléatoire écrit dans `<data_dir>/initial-admin-password` (0600) et dans le journal.
-* Réinitialisation : `patchwarden-server reset-password [utilisateur] [--password …]`.
+* Réinitialisation : `homeostat-server reset-password [utilisateur] [--password …]`.
 
 ### 11.2 LDAP / Active Directory
 
@@ -476,12 +476,12 @@ connexion**. LDAPS (`ldaps://`) ou StartTLS (`starttls = true`) recommandés.
 [auth.ldap]
 enabled = true
 url = "ldaps://dc01.corp.lan:636"
-bind_dn = "CN=svc-patchwarden,OU=Services,DC=corp,DC=lan"
+bind_dn = "CN=svc-homeostat,OU=Services,DC=corp,DC=lan"
 bind_password = "…"
 user_base_dn = "OU=Utilisateurs,DC=corp,DC=lan"
 user_filter = "(&(objectClass=user)(sAMAccountName={username}))"
-admin_groups = ["GG-Patchwarden-Admins"]
-operator_groups = ["GG-Patchwarden-Operateurs"]
+admin_groups = ["GG-Homeostat-Admins"]
+operator_groups = ["GG-Homeostat-Operateurs"]
 default_role = "none"
 ```
 
@@ -506,14 +506,14 @@ URL de redirection à déclarer chez l'IdP : `https://<serveur>:7272/auth/oidc/c
 
 | Source | Destination | Rétention |
 |---|---|---|
-| Serveur | stdout (journald / `docker logs`) **et** `log.dir/patchwarden-server.AAAA-MM-JJ.log` | `retention_days` (30) fichiers |
-| Agent Debian | journald + `/var/log/patchwarden-agent/` | 14 fichiers |
-| Agent Windows | `C:\ProgramData\Patchwarden\logs\` | 14 fichiers |
+| Serveur | stdout (journald / `docker logs`) **et** `log.dir/homeostat-server.AAAA-MM-JJ.log` | `retention_days` (30) fichiers |
+| Agent Debian | journald + `/var/log/homeostat-agent/` | 14 fichiers |
+| Agent Windows | `C:\ProgramData\Homeostat\logs\` | 14 fichiers |
 | Sortie des jobs | table `jobs.output` (visible dans l'UI) | `history_days` (180) |
 | Audit (qui a fait quoi) | table `audit_log` (UI → Journaux) + journal serveur | `history_days` |
 
-* Niveau : `log.level` (`info` par défaut) ou variable `PATCHWARDEN_LOG` (filtre `tracing`,
-  ex. `debug`, `patchwarden_server=debug,info`).
+* Niveau : `log.level` (`info` par défaut) ou variable `HOMEOSTAT_LOG` (filtre `tracing`,
+  ex. `debug`, `homeostat_server=debug,info`).
 * `log.json = true` produit du JSON (Loki, ELK, Graylog).
 * Événements audités : connexions (réussies/échouées, méthode, IP), création/modification/suppression
   de hosts, groupes, politiques, utilisateurs, enrôlements, jobs manuels, déclenchements
@@ -523,7 +523,7 @@ URL de redirection à déclarer chez l'IdP : `https://<serveur>:7272/auth/oidc/c
 
 ## 13. Modèle de données (SQLite)
 
-Fichier `<data_dir>/patchwarden.db` (mode WAL, clés étrangères actives). Migrations embarquées
+Fichier `<data_dir>/homeostat.db` (mode WAL, clés étrangères actives). Migrations embarquées
 (`crates/server/migrations/`) appliquées automatiquement au démarrage.
 
 | Table | Contenu |
@@ -544,17 +544,17 @@ Fichier `<data_dir>/patchwarden.db` (mode WAL, clés étrangères actives). Migr
 
 ## 14. Configuration du serveur
 
-Fichier TOML (`/etc/patchwarden/server.toml`, exemple complet commenté :
-`packaging/server.toml.example`, ou `patchwarden-server sample-config`).
+Fichier TOML (`/etc/homeostat/server.toml`, exemple complet commenté :
+`packaging/server.toml.example`, ou `homeostat-server sample-config`).
 
 Priorité : **valeurs par défaut < fichier < variables d'environnement**
-`PATCHWARDEN_<SECTION>__<CLÉ>` (double `_`), ex. :
+`HOMEOSTAT_<SECTION>__<CLÉ>` (double `_`), ex. :
 
 ```bash
-PATCHWARDEN_SERVER__PUBLIC_HOST=patch.corp.lan
-PATCHWARDEN_WEB__TLS=off
-PATCHWARDEN_AUTH__LDAP__ENABLED=true
-PATCHWARDEN_SERVER__EXTRA_SANS='["10.0.0.5","patch"]'
+HOMEOSTAT_SERVER__PUBLIC_HOST=patch.corp.lan
+HOMEOSTAT_WEB__TLS=off
+HOMEOSTAT_AUTH__LDAP__ENABLED=true
+HOMEOSTAT_SERVER__EXTRA_SANS='["10.0.0.5","patch"]'
 ```
 
 Clés importantes :
@@ -567,8 +567,8 @@ Clés importantes :
 | `server.extra_sans` | `[]` | Autres noms/IP du certificat 7171 |
 | `server.public_agent_port` | `7171` | Si NAT/redirection |
 | `server.public_url` | déduit | Utile derrière reverse proxy et pour OIDC |
-| `server.data_dir` | `/var/lib/patchwarden` | DB + PKI |
-| `server.downloads_dir` | `/usr/share/patchwarden/agents` | Agents distribués |
+| `server.data_dir` | `/var/lib/homeostat` | DB + PKI |
+| `server.downloads_dir` | `/usr/share/homeostat/agents` | Agents distribués |
 | `web.tls` | `self-signed` | `files` (+ `cert_file`/`key_file`) ou `off` |
 | `agents.enroll_token_hours` | 72 | |
 | `agents.offline_after_secs` | 180 | |
@@ -580,11 +580,11 @@ Clés importantes :
 Commandes CLI du serveur :
 
 ```
-patchwarden-server [--config FICHIER] run              # défaut
-patchwarden-server info                                # URL agents, empreinte CA, épinglages
-patchwarden-server reset-password [admin] [--password X]
-patchwarden-server sample-config > server.toml
-patchwarden-server healthcheck                         # utilisé par Docker
+homeostat-server [--config FICHIER] run              # défaut
+homeostat-server info                                # URL agents, empreinte CA, épinglages
+homeostat-server reset-password [admin] [--password X]
+homeostat-server sample-config > server.toml
+homeostat-server healthcheck                         # utilisé par Docker
 ```
 
 ---
@@ -592,23 +592,23 @@ patchwarden-server healthcheck                         # utilisé par Docker
 ## 15. Déploiement : paquet Debian natif
 
 ```bash
-sudo apt install ./patchwarden-server_0.1.0-1_amd64.deb
+sudo apt install ./homeostat-server_0.1.0-1_amd64.deb
 ```
 
 Le `postinst` :
 
-1. crée l'utilisateur système `patchwarden` ;
-2. crée `/var/lib/patchwarden` et `/var/log/patchwarden` (0750) ;
+1. crée l'utilisateur système `homeostat` ;
+2. crée `/var/lib/homeostat` et `/var/log/homeostat` (0750) ;
 3. renseigne `public_host` avec le **FQDN** de la machine (première installation) ;
-4. active et démarre `patchwarden-server.service` (systemd durci : `ProtectSystem=strict`,
+4. active et démarre `homeostat-server.service` (systemd durci : `ProtectSystem=strict`,
    `NoNewPrivileges`, etc.) ;
 5. affiche l'URL et le **mot de passe admin initial**.
 
-Le paquet serveur **embarque les agents** (`/usr/share/patchwarden/agents/` : `.deb` agent,
+Le paquet serveur **embarque les agents** (`/usr/share/homeostat/agents/` : `.deb` agent,
 binaire Linux, `.exe` Windows, `install-agent.ps1`) : les commandes « Ajouter un host » fonctionnent
 sans accès Internet.
 
-Désinstallation : `apt remove patchwarden-server` (données conservées) ;
+Désinstallation : `apt remove homeostat-server` (données conservées) ;
 `apt purge` supprime données, journaux et utilisateur.
 
 ---
@@ -616,20 +616,20 @@ Désinstallation : `apt remove patchwarden-server` (données conservées) ;
 ## 16. Déploiement : Docker
 
 ```bash
-# Éditer PATCHWARDEN_SERVER__PUBLIC_HOST dans docker-compose.yml
+# Éditer HOMEOSTAT_SERVER__PUBLIC_HOST dans docker-compose.yml
 docker compose up -d --build
-docker compose logs patchwarden | grep "mot de passe initial"
+docker compose logs homeostat | grep "mot de passe initial"
 ```
 
 * Image multi-étapes : compilation (serveur + agent Linux + agent Windows cross + `.deb` agent)
-  puis runtime `debian:trixie-slim`, utilisateur non-root `patchwarden` (uid 7272).
+  puis runtime `debian:trixie-slim`, utilisateur non-root `homeostat` (uid 7272).
 * Volume `/data` : base, PKI, journaux (`/data/logs`). **À sauvegarder.**
 * Ports publiés : `7272` (UI) et `7171` (agents).
-* `HEALTHCHECK` intégré (`patchwarden-server healthcheck`).
-* Configuration avancée : monter un `server.toml` en lecture seule sur `/etc/patchwarden/server.toml`
-  ou utiliser les variables `PATCHWARDEN_*`.
-* Derrière un reverse proxy TLS (Traefik, Caddy, Nginx) : `PATCHWARDEN_WEB__TLS=off` et
-  `PATCHWARDEN_SERVER__PUBLIC_URL=https://patch.corp.lan`. **Le port 7171 ne doit pas être
+* `HEALTHCHECK` intégré (`homeostat-server healthcheck`).
+* Configuration avancée : monter un `server.toml` en lecture seule sur `/etc/homeostat/server.toml`
+  ou utiliser les variables `HOMEOSTAT_*`.
+* Derrière un reverse proxy TLS (Traefik, Caddy, Nginx) : `HOMEOSTAT_WEB__TLS=off` et
+  `HOMEOSTAT_SERVER__PUBLIC_URL=https://patch.corp.lan`. **Le port 7171 ne doit pas être
   terminé par le proxy** (mTLS de bout en bout) : publiez-le directement ou en TCP passthrough.
 
 ---
@@ -641,24 +641,24 @@ docker compose logs patchwarden | grep "mot de passe initial"
 **Hosts → Ajouter un host** → nom, **Debian** ou **Windows**, groupe → copier la commande.
 
 * Debian : exécuter en root/sudo. Le script installe le `.deb` (ou le binaire seul en repli),
-  enrôle et démarre `patchwarden-agent`. Prérequis : `curl`.
+  enrôle et démarre `homeostat-agent`. Prérequis : `curl`.
 * Windows : coller dans **Windows PowerShell 5.1 en administrateur**. Installe dans
-  `C:\Program Files\Patchwarden`, verrouille `C:\ProgramData\Patchwarden`, enrôle, crée et
-  démarre le service `PatchwardenAgent`.
+  `C:\Program Files\Homeostat`, verrouille `C:\ProgramData\Homeostat`, enrôle, crée et
+  démarre le service `HomeostatAgent`.
 
 ### 17.2 Manuelle / déploiement de masse
 
 ```bash
 # Debian
-apt install ./patchwarden-agent_0.1.0-1_amd64.deb
-patchwarden-agent enroll --server https://patch.corp.lan:7171 --token <JETON> --ca-fingerprint sha256:<…>
-systemctl enable --now patchwarden-agent
+apt install ./homeostat-agent_0.1.0-1_amd64.deb
+homeostat-agent enroll --server https://patch.corp.lan:7171 --token <JETON> --ca-fingerprint sha256:<…>
+systemctl enable --now homeostat-agent
 ```
 
 ```powershell
 # Windows (admin) — hors ligne avec un exe local
 . .\install-agent.ps1
-Install-PatchwardenAgent -Server https://patch.corp.lan:7171 -Token <JETON> -CaFingerprint sha256:<…> -ExePath .\patchwarden-agent-windows-amd64.exe
+Install-HomeostatAgent -Server https://patch.corp.lan:7171 -Token <JETON> -CaFingerprint sha256:<…> -ExePath .\homeostat-agent-windows-amd64.exe
 ```
 
 Ansible/GPO : créer les hosts via l'API (`POST /api/hosts`), récupérer `enroll.token`, puis
@@ -667,8 +667,8 @@ lancer `enroll` sur chaque machine.
 ### 17.3 Réenrôlement / désinstallation
 
 * Réenrôler : fiche host → *Réenrôler* → relancer la commande (l'option `--force` est incluse).
-* Désinstaller : Debian `apt purge patchwarden-agent` ; Windows `Uninstall-PatchwardenAgent`
-  (après `. .\install-agent.ps1`) ou `patchwarden-agent.exe service uninstall`.
+* Désinstaller : Debian `apt purge homeostat-agent` ; Windows `Uninstall-HomeostatAgent`
+  (après `. .\install-agent.ps1`) ou `homeostat-agent.exe service uninstall`.
   Puis supprimer le host dans l'UI (révocation).
 
 ---
@@ -680,8 +680,8 @@ Prérequis : Rust stable (≥ 1.87), `rustup target add x86_64-pc-windows-gnu`, 
 
 ```bash
 cargo test --workspace                     # tests unitaires (parseurs apt/winget, créneaux, rôles…)
-cargo run -p patchwarden-server -- --config dev.toml run
-cargo build -p patchwarden-agent --target x86_64-pc-windows-gnu
+cargo run -p homeostat-server -- --config dev.toml run
+cargo build -p homeostat-agent --target x86_64-pc-windows-gnu
 bash packaging/build-release.sh            # → dist/*.deb, dist/agents/*, SHA256SUMS
 ```
 
@@ -705,33 +705,33 @@ git tag v0.2.0 && git push origin v0.2.0
 
 ### Sauvegarde
 
-Sauvegarder `data_dir` (`/var/lib/patchwarden` ou le volume `/data`) :
-`patchwarden.db*` **et surtout `pki/`** — perdre la CA impose de réenrôler tous les agents.
-Sauvegarde à chaud cohérente : `sqlite3 patchwarden.db ".backup /sauvegarde/pw.db"` + copie de `pki/`.
+Sauvegarder `data_dir` (`/var/lib/homeostat` ou le volume `/data`) :
+`homeostat.db*` **et surtout `pki/`** — perdre la CA impose de réenrôler tous les agents.
+Sauvegarde à chaud cohérente : `sqlite3 homeostat.db ".backup /sauvegarde/pw.db"` + copie de `pki/`.
 
 ### Mise à jour du serveur
 
-`apt install ./patchwarden-server_<nouvelle>.deb` (migrations automatiques, service redémarré) ou
+`apt install ./homeostat-server_<nouvelle>.deb` (migrations automatiques, service redémarré) ou
 `docker compose pull && docker compose up -d`.
 
 ### Dépannage
 
 | Symptôme | Cause probable / action |
 |---|---|
-| Agent « empreinte de la CA inattendue » | Mauvais serveur, proxy TLS intercepteur, ou CA régénérée : vérifier `patchwarden-server info` |
+| Agent « empreinte de la CA inattendue » | Mauvais serveur, proxy TLS intercepteur, ou CA régénérée : vérifier `homeostat-server info` |
 | Agent `403 agent inconnu ou révoqué` | Host supprimé ou réenrôlé ailleurs : *Réenrôler* et relancer la commande |
 | Agent `jeton d'enrôlement expiré/invalide` | Jeton déjà utilisé ou > 72 h : *Réenrôler* pour en générer un nouveau |
 | `curl: (90) SSL: public key does not match pinned public key` | La commande vient d'un autre serveur, ou `server.key` a changé : régénérer la commande dans l'UI |
-| Host « Hors ligne » | `systemctl status patchwarden-agent` / service Windows ; pare-feu sur 7171 ; `public_host` résolu depuis l'agent ? |
+| Host « Hors ligne » | `systemctl status homeostat-agent` / service Windows ; pare-feu sur 7171 ; `public_host` résolu depuis l'agent ? |
 | Debian : `apt-get update a échoué` (avertissement) | Dépôt injoignable/clé GPG : voir le journal du job, `apt-get update` à la main |
 | Debian : verrou dpkg | `unattended-upgrades` en cours : l'agent attend jusqu'à 10 min |
 | Windows : `winget introuvable` | App Installer absent (Server ≤ 2019, images LTSC) ; WU continue de fonctionner |
 | Windows : erreur WUA `0x8024402C` / `0x80072EE2` | Accès Windows Update/WSUS (proxy, GPO) |
 | Patch planifié non déclenché | Vérifier fuseau horaire, jours, la fenêtre de 59 min, et que le host est `active` |
-| Mot de passe admin perdu | `patchwarden-server reset-password admin` |
+| Mot de passe admin perdu | `homeostat-server reset-password admin` |
 
-Diagnostic agent hors serveur : `patchwarden-agent inventory --refresh` (JSON complet),
-`patchwarden-agent status`, `PATCHWARDEN_LOG=debug patchwarden-agent run`.
+Diagnostic agent hors serveur : `homeostat-agent inventory --refresh` (JSON complet),
+`homeostat-agent status`, `HOMEOSTAT_LOG=debug homeostat-agent run`.
 
 ---
 

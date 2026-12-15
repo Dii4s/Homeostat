@@ -5,7 +5,7 @@ use crate::config::{AgentConfig, Paths};
 use crate::{collect, current_os, sysinfo};
 use anyhow::Result;
 use chrono::Utc;
-use patchwarden_common::*;
+use homeostat_common::*;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;

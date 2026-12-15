@@ -1105,6 +1105,87 @@ dependencies = [
 ]
 
 [[package]]
+name = "homeostat-agent"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "clap",
+ "gethostname",
+ "hex",
+ "homeostat-common",
+ "if-addrs",
+ "rcgen",
+ "reqwest",
+ "rustls 0.23.49",
+ "rustls-pemfile 2.2.0",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "toml",
+ "tracing",
+ "tracing-appender",
+ "tracing-subscriber",
+ "windows-service",
+ "winreg",
+]
+
+[[package]]
+name = "homeostat-common"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
+name = "homeostat-server"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "argon2",
+ "axum",
+ "axum-extra",
+ "base64 0.22.1",
+ "chrono",
+ "chrono-tz",
+ "clap",
+ "figment",
+ "hex",
+ "homeostat-common",
+ "hyper",
+ "hyper-util",
+ "ldap3",
+ "mime_guess",
+ "rand 0.8.8",
+ "rcgen",
+ "reqwest",
+ "rust-embed",
+ "rustls 0.23.49",
+ "rustls-pemfile 2.2.0",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "thiserror 2.0.21",
+ "time",
+ "tokio",
+ "tokio-rustls 0.26.6",
+ "toml",
+ "tower",
+ "tower-http",
+ "tracing",
+ "tracing-appender",
+ "tracing-subscriber",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "http"
 version = "1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1758,87 +1839,6 @@ dependencies = [
  "base64ct",
  "rand_core 0.6.4",
  "subtle",
-]
-
-[[package]]
-name = "patchwarden-agent"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "chrono",
- "clap",
- "gethostname",
- "hex",
- "if-addrs",
- "patchwarden-common",
- "rcgen",
- "reqwest",
- "rustls 0.23.49",
- "rustls-pemfile 2.2.0",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tokio",
- "toml",
- "tracing",
- "tracing-appender",
- "tracing-subscriber",
- "windows-service",
- "winreg",
-]
-
-[[package]]
-name = "patchwarden-common"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "hex",
- "serde",
- "serde_json",
- "sha2 0.10.9",
-]
-
-[[package]]
-name = "patchwarden-server"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "argon2",
- "axum",
- "axum-extra",
- "base64 0.22.1",
- "chrono",
- "chrono-tz",
- "clap",
- "figment",
- "hex",
- "hyper",
- "hyper-util",
- "ldap3",
- "mime_guess",
- "patchwarden-common",
- "rand 0.8.8",
- "rcgen",
- "reqwest",
- "rust-embed",
- "rustls 0.23.49",
- "rustls-pemfile 2.2.0",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "sqlx",
- "thiserror 2.0.21",
- "time",
- "tokio",
- "tokio-rustls 0.26.6",
- "toml",
- "tower",
- "tower-http",
- "tracing",
- "tracing-appender",
- "tracing-subscriber",
- "url",
- "uuid",
 ]
 
 [[package]]

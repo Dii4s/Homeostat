@@ -3,7 +3,7 @@
 use crate::sysinfo::{natural_cmp, run};
 use crate::Collected;
 use anyhow::{bail, Result};
-use patchwarden_common::*;
+use homeostat_common::*;
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -206,7 +206,7 @@ pub async fn upgrade(eligible: &[AvailableUpdate], full: bool, log: &mut String)
 }
 
 pub async fn schedule_reboot(log: &mut String) -> Result<()> {
-    let out = run("shutdown", &["-r", "+1", "Patchwarden : redémarrage après mises à jour"], APT_ENV, Duration::from_secs(30)).await?;
+    let out = run("shutdown", &["-r", "+1", "Homeostat : redémarrage après mises à jour"], APT_ENV, Duration::from_secs(30)).await?;
     log.push_str(&out.combined());
     if !out.ok() {
         let out = run("systemctl", &["reboot", "--when=+60"], APT_ENV, Duration::from_secs(30)).await?;
