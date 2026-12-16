@@ -131,6 +131,12 @@ pub struct AvailableUpdate {
     pub kb: Option<String>,
     #[serde(default)]
     pub severity: Option<String>,
+    /// Provenance apt (`Debian:13.2/stable`, `Debian Backports:trixie-backports`…).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    /// Nature Windows Update : `driver`, `preview` (facultative/préversion), `upgrade` (fonctionnalité).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -194,6 +200,9 @@ pub enum JobKind {
         /// Restreint aux identifiants listés (vide = toutes les MAJ éligibles).
         #[serde(default)]
         only: Vec<String>,
+        /// Catégories bannies : jamais installées, même si sélectionnées.
+        #[serde(default)]
+        blocked: Vec<BlockCategory>,
     },
     /// Redémarre l'hôte.
     Reboot,
@@ -261,6 +270,135 @@ pub fn normalize_fingerprint(fp: &str) -> String {
 }
 
 /// Vérifie si `name` correspond à un des motifs d'exclusion (`*` = joker de fin).
+// ---------------------------------------------------------------------------
+// Catégories de mises à jour bannissables
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlockCategory {
+    /// Versions alpha / bêta / RC / preview / nightly (version ou identifiant).
+    Prerelease,
+    /// Windows Update : mises à jour facultatives / préversions (« Preview »).
+    WindowsPreview,
+    /// Windows Update : pilotes.
+    Drivers,
+    /// Montée de version majeure (1er numéro de version) ou mise à niveau de fonctionnalité Windows.
+    Major,
+    /// Noyau Linux (linux-image, linux-headers, linux-modules…).
+    Kernel,
+    /// Paquets Debian provenant de *-backports, testing, unstable ou experimental.
+    Backports,
+}
+
+impl BlockCategory {
+    pub const ALL: [BlockCategory; 6] = [
+        BlockCategory::Prerelease,
+        BlockCategory::WindowsPreview,
+        BlockCategory::Drivers,
+        BlockCategory::Major,
+        BlockCategory::Kernel,
+        BlockCategory::Backports,
+    ];
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            BlockCategory::Prerelease => "prerelease",
+            BlockCategory::WindowsPreview => "windows_preview",
+            BlockCategory::Drivers => "drivers",
+            BlockCategory::Major => "major",
+            BlockCategory::Kernel => "kernel",
+            BlockCategory::Backports => "backports",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|c| c.as_str() == s.trim())
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            BlockCategory::Prerelease => "bêta / pré-version",
+            BlockCategory::WindowsPreview => "préversion Windows",
+            BlockCategory::Drivers => "pilote",
+            BlockCategory::Major => "version majeure",
+            BlockCategory::Kernel => "noyau",
+            BlockCategory::Backports => "backports / testing",
+        }
+    }
+
+    /// Liste séparée par des virgules → catégories (valeurs inconnues ignorées).
+    pub fn parse_list(s: &str) -> Vec<Self> {
+        let mut v: Vec<Self> = s.split(',').filter_map(Self::parse).collect();
+        v.dedup();
+        v
+    }
+}
+
+const PRERELEASE_WORDS: &[&str] =
+    &["alpha", "beta", "rc", "pre", "preview", "nightly", "dev", "canary", "insider", "insiders", "snapshot", "unstable"];
+
+/// Mots alphabétiques d'une chaîne, en minuscules.
+fn words(s: &str) -> impl Iterator<Item = String> + '_ {
+    s.split(|c: char| !c.is_ascii_alphabetic()).filter(|w| !w.is_empty()).map(|w| w.to_ascii_lowercase())
+}
+
+/// Premier numéro de version (époque Debian retirée). `None` pour les versions-dates (≥ 1990).
+fn major_of(v: &str) -> Option<u64> {
+    let v = v.split_once(':').map(|(e, rest)| if e.chars().all(|c| c.is_ascii_digit()) { rest } else { v }).unwrap_or(v);
+    let digits: String = v.trim_start_matches(['v', 'V']).chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().ok().filter(|m| *m < 1990)
+}
+
+/// Catégories auxquelles appartient une mise à jour.
+pub fn update_categories(u: &AvailableUpdate) -> Vec<BlockCategory> {
+    let mut c = Vec::new();
+    let new_v = u.new_version.as_deref().unwrap_or("");
+    let id_words: Vec<String> = if u.source == PackageSource::Winget { words(&u.id).collect() } else { vec![] };
+    // « 134.0b3 », « 135.0a1 » : lettre a/b encadrée de chiffres (tzdata « 2025b » n'est pas concerné).
+    let short_tag = new_v.as_bytes().windows(3).any(|w| w[0].is_ascii_digit() && matches!(w[1], b'a' | b'b') && w[2].is_ascii_digit());
+    if short_tag || words(new_v).chain(id_words).any(|w| PRERELEASE_WORDS.contains(&w.as_str())) {
+        c.push(BlockCategory::Prerelease);
+    }
+    match u.category.as_deref() {
+        Some("preview") => c.push(BlockCategory::WindowsPreview),
+        Some("driver") => c.push(BlockCategory::Drivers),
+        Some("upgrade") => c.push(BlockCategory::Major),
+        _ => {}
+    }
+    if let (Some(cur), Some(new)) = (u.current_version.as_deref().and_then(major_of), major_of(new_v)) {
+        if new > cur && !c.contains(&BlockCategory::Major) {
+            c.push(BlockCategory::Major);
+        }
+    }
+    if u.source == PackageSource::Apt {
+        let n = u.id.to_ascii_lowercase();
+        if ["linux-image-", "linux-headers-", "linux-modules-", "linux-kbuild-", "linux-signed-"].iter().any(|p| n.starts_with(p)) {
+            c.push(BlockCategory::Kernel);
+        }
+        let origin = u.origin.as_deref().unwrap_or("").to_ascii_lowercase();
+        let suites = ["backports", "testing", "unstable", "experimental", "sid", "forky"];
+        if new_v.contains("~bpo") || words(&origin).any(|w| suites.contains(&w.as_str())) {
+            c.push(BlockCategory::Backports);
+        }
+    }
+    c
+}
+
+/// Première catégorie bannie à laquelle appartient la mise à jour.
+pub fn blocked_category(u: &AvailableUpdate, blocked: &[BlockCategory]) -> Option<BlockCategory> {
+    if blocked.is_empty() {
+        return None;
+    }
+    update_categories(u).into_iter().find(|c| blocked.contains(c))
+}
+
+/// La mise à jour correspond-elle à un motif d'exclusion (identifiant, nom ou KB) ?
+pub fn update_excluded(u: &AvailableUpdate, exclusions: &[String]) -> Option<String> {
+    let hit = |s: &str| exclusions.iter().find(|p| is_excluded(s, std::slice::from_ref(*p))).cloned();
+    hit(&u.id).or_else(|| hit(&u.name)).or_else(|| u.kb.as_deref().and_then(|k| k.split(',').find_map(|kb| hit(kb.trim()))))
+}
+
 pub fn is_excluded(name: &str, exclusions: &[String]) -> bool {
     let n = name.to_ascii_lowercase();
     exclusions.iter().any(|raw| {
@@ -304,6 +442,55 @@ mod tests {
         assert_eq!(normalize_fingerprint("SHA256:AB:cd"), "sha256:abcd");
     }
 
+    fn upd(id: &str, cur: &str, new: &str, source: PackageSource) -> AvailableUpdate {
+        AvailableUpdate {
+            id: id.into(),
+            name: id.into(),
+            current_version: Some(cur.into()),
+            new_version: Some(new.into()),
+            source,
+            security: false,
+            kb: None,
+            severity: None,
+            origin: None,
+            category: None,
+        }
+    }
+
+    #[test]
+    fn categories() {
+        use BlockCategory::*;
+        let cats = |u: &AvailableUpdate| update_categories(u);
+        assert_eq!(cats(&upd("Mozilla.Firefox", "133.0", "134.0b3", PackageSource::Winget)), vec![Prerelease, Major]);
+        assert_eq!(cats(&upd("Mozilla.Firefox.Nightly", "135.0a1", "135.0a1", PackageSource::Winget)), vec![Prerelease]);
+        assert!(cats(&upd("7zip.7zip", "24.08", "24.09", PackageSource::Winget)).is_empty());
+        assert_eq!(cats(&upd("7zip.7zip", "23.01", "24.09", PackageSource::Winget)), vec![Major]);
+        // Correctif de sécurité Debian : ni bêta ni majeure
+        assert!(cats(&upd("openssl", "3.5.1-1", "3.5.1-1+deb13u1", PackageSource::Apt)).is_empty());
+        // Versions-dates (tzdata, ca-certificates) : jamais « majeures »
+        assert!(cats(&upd("tzdata", "2024a-4", "2025b-0+deb13u1", PackageSource::Apt)).is_empty());
+        assert!(cats(&upd("ca-certificates", "20240203", "20250419", PackageSource::Apt)).is_empty());
+        // Époque Debian
+        assert!(cats(&upd("foo", "1:2.3-1", "1:2.4-1", PackageSource::Apt)).is_empty());
+        assert_eq!(cats(&upd("bar", "2.9-1", "3.0~rc2-1", PackageSource::Apt)), vec![Prerelease, Major]);
+        assert_eq!(cats(&upd("linux-image-amd64", "6.12.41-1", "6.12.48-1", PackageSource::Apt)), vec![Kernel]);
+        let mut b = upd("nginx", "1.26.3-3", "1.28.0-1~bpo13+1", PackageSource::Apt);
+        assert_eq!(cats(&b), vec![Backports]);
+        b.new_version = Some("1.26.4-1".into());
+        b.origin = Some("Debian Backports:trixie-backports".into());
+        assert_eq!(cats(&b), vec![Backports]);
+        b.origin = Some("Debian:13.2/stable".into());
+        assert!(cats(&b).is_empty());
+        let mut w = upd("guid", "", "", PackageSource::WindowsUpdate);
+        w.current_version = None;
+        w.new_version = None;
+        w.category = Some("driver".into());
+        assert_eq!(cats(&w), vec![Drivers]);
+        assert_eq!(blocked_category(&w, &[Kernel, Drivers]), Some(Drivers));
+        assert_eq!(blocked_category(&w, &[Kernel]), None);
+        assert_eq!(BlockCategory::parse_list("drivers, major,nope"), vec![Drivers, Major]);
+    }
+
     #[test]
     fn job_serde() {
         let j = JobKind::Upgrade {
@@ -312,6 +499,7 @@ mod tests {
             exclusions: vec![],
             sources: vec![],
             only: vec![],
+            blocked: vec![BlockCategory::Prerelease],
         };
         let s = serde_json::to_string(&j).unwrap();
         assert!(s.contains("\"type\":\"upgrade\""));

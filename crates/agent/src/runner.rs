@@ -197,9 +197,9 @@ impl Agent {
                 }
                 return;
             }
-            JobKind::Upgrade { scope, reboot, exclusions, sources, only } => {
+            JobKind::Upgrade { scope, reboot, exclusions, sources, only, blocked } => {
                 let _g = self.work.lock().await;
-                self.upgrade(*scope, *reboot, exclusions, sources, only, &mut log).await
+                self.upgrade(*scope, *reboot, exclusions, sources, only, blocked, &mut log).await
             }
         };
         res.output = truncate_log(&res.output, 1_500_000);
@@ -220,6 +220,7 @@ impl Agent {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn upgrade(
         &self,
         scope: UpdateScope,
@@ -227,15 +228,17 @@ impl Agent {
         exclusions: &[String],
         sources: &[PackageSource],
         only: &[String],
+        blocked: &[BlockCategory],
         log: &mut String,
     ) -> JobResult {
         log.push_str(&format!(
-            "Patch démarré {} — portée={:?} redémarrage={:?} exclusions={:?} sources={:?}{}\n",
+            "Patch démarré {} — portée={:?} redémarrage={:?} exclusions={:?} sources={:?} bannies={:?}{}\n",
             Utc::now().format("%Y-%m-%d %H:%M:%S UTC"),
             scope,
             reboot,
             exclusions,
             sources,
+            blocked.iter().map(|c| c.as_str()).collect::<Vec<_>>(),
             if only.is_empty() { String::new() } else { format!(" sélection={only:?}") }
         ));
         // 1. Liste fraîche des MAJ.
@@ -246,24 +249,19 @@ impl Agent {
         for w in &collected.warnings {
             log.push_str(&format!("AVERTISSEMENT : {w}\n"));
         }
-        // 2. Filtrage.
-        let eligible: Vec<AvailableUpdate> = collected
-            .updates
-            .iter()
-            .filter(|u| {
-                if !only.is_empty() {
-                    return only.iter().any(|o| o == &u.id || Some(o) == u.kb.as_ref());
-                }
-                (scope == UpdateScope::All || u.security)
-                    && (sources.is_empty() || sources.contains(&u.source))
-                    && !is_excluded(&u.id, exclusions)
-                    && !is_excluded(&u.name, exclusions)
-                    && !u.kb.as_deref().map(|k| k.split(',').any(|kb| is_excluded(kb, exclusions))).unwrap_or(false)
-            })
-            .cloned()
-            .collect();
+        // 2. Filtrage. Les bannissements (catégories + exclusions) s'appliquent toujours,
+        //    même à une sélection manuelle : une MAJ bannie n'est jamais installée.
+        let (eligible, banned) = select_updates(&collected.updates, scope, exclusions, sources, only, blocked);
         let skipped = collected.updates.len() - eligible.len();
-        log.push_str(&format!("{} mise(s) à jour éligible(s), {} ignorée(s) (portée/exclusions)\n", eligible.len(), skipped));
+        log.push_str(&format!(
+            "{} mise(s) à jour éligible(s), {} ignorée(s) dont {} bannie(s)\n",
+            eligible.len(),
+            skipped,
+            banned.len()
+        ));
+        for b in &banned {
+            log.push_str(&format!("  ✗ bannie : {b}\n"));
+        }
         for u in &eligible {
             log.push_str(&format!(
                 "  - [{}] {} {} → {}{}\n",
@@ -311,4 +309,74 @@ impl Agent {
 fn fail(msg: String) -> JobResult {
     tracing::error!("{msg}");
     JobResult { outcome: JobOutcome::Failed, output: msg, applied: vec![], failed: vec![], reboot_required: false, rebooting: false }
+}
+
+/// Tri des MAJ d'un job : (éligibles, bannies avec raison). Les bannissements
+/// (catégories puis exclusions/motifs) priment toujours, même sur une sélection.
+fn select_updates(
+    updates: &[AvailableUpdate],
+    scope: UpdateScope,
+    exclusions: &[String],
+    sources: &[PackageSource],
+    only: &[String],
+    blocked: &[BlockCategory],
+) -> (Vec<AvailableUpdate>, Vec<String>) {
+    let mut eligible = Vec::new();
+    let mut banned = Vec::new();
+    for u in updates {
+        if let Some(c) = blocked_category(u, blocked) {
+            banned.push(format!("{} ({})", u.name, c.label()));
+            continue;
+        }
+        if let Some(p) = update_excluded(u, exclusions) {
+            banned.push(format!("{} (exclusion « {p} »)", u.name));
+            continue;
+        }
+        let wanted = if only.is_empty() {
+            (scope == UpdateScope::All || u.security) && (sources.is_empty() || sources.contains(&u.source))
+        } else {
+            only.iter().any(|o| o == &u.id || Some(o) == u.kb.as_ref())
+        };
+        if wanted {
+            eligible.push(u.clone());
+        }
+    }
+    (eligible, banned)
+}
+
+#[cfg(test)]
+mod select_tests {
+    use super::*;
+
+    fn up(id: &str, new: &str, security: bool) -> AvailableUpdate {
+        AvailableUpdate {
+            id: id.into(),
+            name: id.into(),
+            current_version: Some("1.0".into()),
+            new_version: Some(new.into()),
+            source: PackageSource::Apt,
+            security,
+            kb: None,
+            severity: None,
+            origin: None,
+            category: None,
+        }
+    }
+
+    #[test]
+    fn bans_win_over_selection() {
+        let ups = vec![up("curl", "1.1", false), up("openssl", "1.2", true), up("app", "2.0~rc1", false), up("pg", "2.0", false)];
+        let ex = vec!["curl".to_string()];
+        let blk = [BlockCategory::Prerelease, BlockCategory::Major];
+        // Sélection explicite : curl (motif) et app (bêta) restent exclus.
+        let only = vec!["curl".into(), "openssl".into(), "app".into()];
+        let (e, b) = select_updates(&ups, UpdateScope::All, &ex, &[], &only, &blk);
+        assert_eq!(e.iter().map(|u| u.id.as_str()).collect::<Vec<_>>(), ["openssl"]);
+        assert_eq!(b.len(), 3);
+        assert!(b.iter().any(|x| x.starts_with("app (bêta")));
+        // Portée sécurité, sans bannissement.
+        let (e, b) = select_updates(&ups, UpdateScope::Security, &[], &[], &[], &[]);
+        assert_eq!(e.len(), 1);
+        assert!(b.is_empty());
+    }
 }

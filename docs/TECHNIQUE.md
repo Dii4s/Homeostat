@@ -41,6 +41,7 @@ Homeostat centralise l'**inventaire logiciel** et l'**application des mises à j
 | Détection des MAJ | `apt` (Debian, distinction sécurité), Windows Update (API WUA, KB, sévérité MSRC), `winget` (applications tierces Windows) |
 | Application | Immédiate (« instantanée »), planifiée (jours + heure + fuseau) ou manuelle, par **host** ou **groupe de hosts** |
 | Ciblage | Portée *toutes* / *sécurité uniquement*, filtre par source, exclusions avec joker, sélection manuelle de MAJ |
+| Bannissement | Catégories bannies héritées global > groupe > host (bêta, préversions Windows, pilotes, versions majeures, noyau, backports) + bannissement d'une MAJ précise par host, réversible |
 | Redémarrage | Jamais / si nécessaire / toujours, après patch |
 | Interface | Dashboard, Hosts (ajout Debian/Windows, applications installées, MAJ, historique), Groupes, Planification, Logiciels (inventaire transverse), Jobs, Journaux, Utilisateurs, Paramètres |
 | Sécurité | mTLS agent ↔ serveur avec CA interne, jetons d'enrôlement à usage unique, empreinte épinglée, RBAC 3 rôles, CSRF, audit |
@@ -308,14 +309,19 @@ Types de jobs (`JobKind`, sérialisé avec `"type"`) :
 {"type":"scan"}
 {"type":"reboot"}
 {"type":"upgrade","scope":"security","reboot":"if_required",
- "exclusions":["linux-image*","KB5034441"],"sources":["apt"],"only":[]}
+ "exclusions":["linux-image*","KB5034441"],"sources":["apt"],"only":[],
+ "blocked":["prerelease","major"]}
 ```
 
 * `scope` : `all` | `security`
 * `reboot` : `never` | `if_required` | `always`
-* `exclusions` : correspondance insensible à la casse sur l'id, le nom ou le KB ; `*` final = préfixe
+* `exclusions` : exclusions de la politique **+ bannissements du host** ; correspondance insensible
+  à la casse sur l'id, le nom ou un des KB ; `*` final = préfixe
 * `sources` : `apt`, `windows_update`, `winget` (vide = toutes)
-* `only` : liste explicite d'identifiants (prioritaire, ignore exclusions et sources)
+* `only` : liste explicite d'identifiants (ignore portée et sources, **pas** les bannissements)
+* `blocked` : catégories bannies (voir 8.4), réévaluées par l'agent sur sa liste fraîche ; une MAJ
+  bannie n'est jamais installée, même présente dans `only`. Le journal du job liste les MAJ écartées
+  (`✗ bannie : nom (raison)`).
 
 Robustesse : l'agent relance le long-poll avec backoff exponentiel (5 s → 120 s) ; l'envoi d'un
 résultat est réessayé 30 fois (backoff jusqu'à 5 min). Un job « envoyé » mais jamais démarré
@@ -411,6 +417,7 @@ onglet **Politique** d'un host. « Revenir à l'héritage » supprime la politiq
 | `reboot` | `never` / `if_required` / `always` | Redémarrage après patch |
 | `sources` | `apt`, `windows_update`, `winget` | Sources concernées (vide = toutes) |
 | `exclusions` | motifs (virgule / ligne) | Ex. `linux-image*`, `KB5034441`, `Mozilla.Firefox` |
+| `blocked` | catégories (voir 8.4) | Jamais installées ; défaut : `drivers` |
 | `scan_interval` | 5 … 10080 min | Fréquence de scan des agents (transmise à chaque long-poll) |
 
 ### 8.3 Modes
@@ -427,6 +434,37 @@ onglet **Politique** d'un host. « Revenir à l'héritage » supprime la politiq
   à l'heure pile. Chaque créneau n'est déclenché qu'une fois par host (`last_schedule_slot`).
   L'agent rafraîchit les sources avant d'appliquer : les MAJ apparues après le dernier scan sont prises.
   Les jobs planifiés/instantanés restés en file plus de 24 h (host éteint) sont annulés.
+
+### 8.4 Bannissement de mises à jour
+
+Deux mécanismes cumulés, appliqués **à la fois** par le serveur (affichage, compteurs, éligibilité
+des modes instantané/planifié) et par l'agent (au moment d'installer, sur la liste fraîche) :
+
+1. **Catégories bannies** (`blocked`), portées par la politique et donc héritées
+   host > groupe > global (la politique la plus précise remplace entièrement les autres) :
+
+| Catégorie | Détection |
+|---|---|
+| `prerelease` | `alpha`, `beta`, `rc`, `pre`, `preview`, `nightly`, `dev`, `canary`, `insider`, `snapshot`, `unstable` dans la nouvelle version ou l'Id winget, ou forme courte `134.0b3` |
+| `windows_preview` | WU : titre « Preview » / « Préversion », ou MAJ facultative non sécurité (`BrowseOnly`) |
+| `drivers` | WU : `Type = 2` (pilote). Bannie par défaut |
+| `major` | premier composant numérique de la version qui augmente (époque Debian ignorée ; versions-dates ≥ 1990 ignorées). WU : mises à niveau de fonctionnalité |
+| `kernel` | APT : `linux-image-*`, `linux-headers-*`, `linux-modules-*`, `linux-kbuild-*`, `linux-signed-*` |
+| `backports` | APT : `~bpo` dans la version, ou origine `backports` / `testing` / `unstable` / `experimental` / `sid` |
+
+   Une MAJ peut porter plusieurs catégories (ex. `140.0b3` : bêta + majeure) ; la première bannie
+   donne la raison affichée.
+
+2. **Bannissements par host** (table `host_bans`) : motif sur l'Id, le nom ou un KB (`*` final =
+   préfixe), avec note, auteur et date. Bouton **Bannir** sur chaque ligne de l'onglet *Mises à jour*
+   (Id winget / nom APT / premier KB), **Autoriser** pour revenir en arrière, ou saisie libre dans
+   *Bannissements propres à ce host*. `*` seul est refusé (utiliser le mode manuel).
+
+Les MAJ bannies restent visibles (badge **bannie** + raison), ne sont pas sélectionnables, et ne
+comptent ni dans « MAJ en attente » ni dans le déclenchement instantané/planifié. La colonne
+`updates.banned` est recalculée à chaque inventaire, modification de politique (global → tous les
+hosts, groupe → ses membres, host → lui seul), changement de groupe, suppression de groupe et
+ajout/retrait d'un bannissement.
 
 ---
 
@@ -459,7 +497,7 @@ queued ──(long-poll)──▶ sent ──(/start)──▶ running ──(/r
 | Menu | Contenu |
 |---|---|
 | **Dashboard** | Hosts total / en ligne / hors ligne / en attente, **hosts en erreur**, **MAJ en attente** (dont sécurité), **MAJ effectuées** (30 j / total), redémarrages requis, graphe 14 jours, derniers jobs, hosts en erreur, top hosts à patcher. Rafraîchi toutes les 15 s. |
-| **Hosts** | Liste filtrable (recherche nom/hostname/IP, OS, groupe, état), sélection multiple + actions groupées, **Ajouter un host** (choix **Debian / Windows**, groupe, notes → commande d'installation). Fiche host : infos système, groupe, notes, politique effective et prochaine exécution, onglets **Mises à jour** (sélection et installation ciblée), **Applications installées** (recherche, source), **Historique** des jobs, **Politique**. Actions : Scanner, Patcher maintenant (portée/redémarrage ajustables), Redémarrer, Réenrôler, Supprimer. |
+| **Hosts** | Liste filtrable (recherche nom/hostname/IP, OS, groupe, état), sélection multiple + actions groupées, **Ajouter un host** (choix **Debian / Windows**, groupe, notes → commande d'installation). Fiche host : infos système, groupe, notes, politique effective et prochaine exécution, onglets **Mises à jour** (sélection et installation ciblée, catégories, badge *bannie*, boutons **Bannir** / **Autoriser**, bannissements du host), **Applications installées** (recherche, source), **Historique** des jobs, **Politique**. Actions : Scanner, Patcher maintenant (portée/redémarrage ajustables), Redémarrer, Réenrôler, Supprimer. |
 | **Groupes** | CRUD, membres, politique de groupe, *Scanner tout* / *Patcher tout* |
 | **Planification** | Politique globale + tableau des politiques spécifiques avec prochaine exécution |
 | **Logiciels** | Inventaire transverse : un logiciel/paquet → versions présentes → hosts concernés |
@@ -485,6 +523,8 @@ Préfixe `/api`, JSON, cookie de session ; header `X-CSRF-Token` pour POST/PUT/P
 | POST | `/hosts/{id}/token` (nouveau jeton + commandes) | operator |
 | GET | `/hosts/{id}/packages?search&source` · `/hosts/{id}/updates` | viewer |
 | POST | `/hosts/{id}/actions` `{action: scan\|upgrade\|reboot, scope?, reboot?, only?[]}` | operator |
+| GET/POST | `/hosts/{id}/bans` / `{pattern, note?}` | viewer / operator |
+| DELETE | `/hosts/{id}/bans/{ban_id}` | operator |
 | GET/POST | `/groups` · PUT/DELETE `/groups/{id}` | viewer / operator |
 | GET | `/policies` | viewer |
 | GET/PUT/DELETE | `/policies/{global\|group\|host}/{id}` | viewer / operator |
@@ -592,8 +632,9 @@ Fichier `<data_dir>/homeostat.db` (mode WAL, clés étrangères actives). Migrat
 | `groups` | groupes de hosts |
 | `hosts` | id (UUID = CN du certificat), nom, OS déclaré, groupe, statut, jeton d'enrôlement (hash), empreinte du certificat, infos système, dernier contact, dernier créneau planifié |
 | `packages` | inventaire installé (remplacé à chaque inventaire) |
-| `updates` | MAJ disponibles (remplacées à chaque inventaire) |
-| `policies` | politiques (`scope` = global/group/host, `scope_id`) |
+| `updates` | MAJ disponibles (remplacées à chaque inventaire), origine APT/winget, catégorie WU, `banned` = raison ou NULL |
+| `host_bans` | bannissements par host : motif, note, auteur, date |
+| `policies` | politiques (`scope` = global/group/host, `scope_id`), dont `blocked` (catégories bannies) |
 | `jobs` | file + historique : type, paramètres JSON, déclencheur, statut, horodatages, sortie, MAJ appliquées |
 | `audit_log` | piste d'audit |
 | `settings` | clé/valeur (réservé) |

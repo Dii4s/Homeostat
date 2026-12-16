@@ -276,7 +276,7 @@ async fn inventory(State(st): State<Shared>, host: AgentHost, Json(inv): Json<In
     sqlx::query("DELETE FROM updates WHERE host_id = ?").bind(&host.id).execute(&mut *tx).await?;
     for chunk in inv.updates.chunks(500) {
         let mut qb = QueryBuilder::new(
-            "INSERT INTO updates (host_id, update_id, name, current_version, new_version, source, security, kb, severity) ",
+            "INSERT INTO updates (host_id, update_id, name, current_version, new_version, source, security, kb, severity, origin, category) ",
         );
         qb.push_values(chunk, |mut b, u| {
             b.push_bind(&host.id)
@@ -287,11 +287,14 @@ async fn inventory(State(st): State<Shared>, host: AgentHost, Json(inv): Json<In
                 .push_bind(u.source.as_str())
                 .push_bind(u.security as i64)
                 .push_bind(&u.kb)
-                .push_bind(&u.severity);
+                .push_bind(&u.severity)
+                .push_bind(&u.origin)
+                .push_bind(&u.category);
         });
         qb.build().execute(&mut *tx).await?;
     }
     tx.commit().await?;
+    crate::policy::refresh_banned(&st.db, &host.id, host.group_id).await?;
     tracing::info!(
         host = %host.name,
         packages = inv.packages.len(),

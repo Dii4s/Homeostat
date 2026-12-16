@@ -8,7 +8,8 @@ $ids = @($PW.ids)
 $session = New-Object -ComObject Microsoft.Update.Session
 $session.ClientApplicationID = 'Homeostat'
 $searcher = $session.CreateUpdateSearcher()
-$result = $searcher.Search("IsInstalled=0 and IsHidden=0 and Type='Software'")
+# Logiciels ET pilotes : le filtrage (bannissements, sélection) est fait par l'agent via $PW.ids
+$result = $searcher.Search("IsInstalled=0 and IsHidden=0")
 
 $toDownload = New-Object -ComObject Microsoft.Update.UpdateColl
 foreach ($u in $result.Updates) {

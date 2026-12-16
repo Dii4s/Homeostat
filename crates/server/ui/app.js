@@ -127,6 +127,16 @@ const KIND = { scan: 'Scan', upgrade: 'Patch', reboot: 'Redémarrage' };
 const TRIGGER = { manual: 'Manuel', instant: 'Instantané', schedule: 'Planifié', system: 'Système' };
 const MODE = { manual: 'Manuel', instant: 'Instantané', scheduled: 'Planifié' };
 const SOURCE = { apt: 'APT', windows_update: 'Windows Update', winget: 'winget', registry: 'Registre' };
+const BLOCK = [
+  ['prerelease', 'Bêta / pré-versions', 'alpha, beta, rc, preview, nightly, insider… (winget, APT)', null],
+  ['windows_preview', 'Préversions Windows', 'mises à jour cumulatives « Preview » et MAJ facultatives', 'windows'],
+  ['drivers', 'Pilotes', 'pilotes distribués par Windows Update', 'windows'],
+  ['major', 'Versions majeures', 'changement du premier numéro de version (ex. 7.x → 8.0)', null],
+  ['kernel', 'Noyau Linux', 'linux-image, linux-headers, linux-modules…', 'debian'],
+  ['backports', 'Backports / testing', 'paquets issus de backports, testing, unstable, sid', 'debian'],
+];
+const BLOCK_LABEL = Object.fromEntries(BLOCK.map(([k, l]) => [k, l]));
+const blockedList = (b) => (Array.isArray(b) ? b : (b || '').split(',')).filter(Boolean);
 const DAYS = ['Lun', 'Mar', 'Mer', 'Jeu', 'Ven', 'Sam', 'Dim'];
 
 function policySummary(p) {
@@ -440,12 +450,13 @@ async function pageHost(id) {
           <p class="small muted">Source : ${policy_source === 'host' ? 'spécifique à ce host' : policy_source === 'group' ? 'héritée du groupe' : 'politique globale'}
             ${next_run ? `<br>Prochaine exécution : <b>${fmtDate(next_run)}</b>` : ''}
             <br>Redémarrage : ${{ never: 'jamais', if_required: 'si nécessaire', always: 'toujours' }[policy.reboot]}
+            <br>Bannies : ${blockedList(policy.blocked).length ? blockedList(policy.blocked).map((b) => `<span class="pill nodot">${esc(BLOCK_LABEL[b] || b)}</span>`).join(' ') : '<span class="muted">aucune catégorie</span>'}
             ${policy.exclusions ? `<br>Exclusions : <span class="mono">${esc(policy.exclusions)}</span>` : ''}</p>
           <label>Notes<textarea id="notes" ${can('operator') ? '' : 'disabled'}>${esc(h.notes)}</textarea></label>
         </div>
       </div>
       <div class="tabs">
-        <button data-tab="updates">Mises à jour (${h.pending_updates})</button>
+        <button data-tab="updates">Mises à jour (${h.pending_updates}${h.banned_updates ? ` + ${h.banned_updates} bannie${h.banned_updates > 1 ? 's' : ''}` : ''})</button>
         <button data-tab="packages">Applications installées (${h.package_count})</button>
         <button data-tab="jobs">Historique</button>
         <button data-tab="policy">Politique</button>
@@ -475,16 +486,41 @@ async function pageHost(id) {
   const renderTab = async (h) => {
     const el = $('#tab');
     if (tab === 'updates') {
-      const ups = await api('GET', `/hosts/${id}/updates`);
-      el.innerHTML = ups.length ? `
-        ${can('operator') ? '<div class="toolbar"><button class="btn primary small" id="inst-sel" disabled>Installer la sélection</button><span class="small muted">La sélection explicite ignore les exclusions de la politique.</span></div>' : ''}
-        <div class="panel flush"><div class="table-wrap"><table><thead><tr>${can('operator') ? '<th style="width:30px"><input type="checkbox" id="u-all"></th>' : ''}
-        <th>Mise à jour</th><th>Source</th><th>Version actuelle</th><th>Nouvelle version</th><th>Type</th></tr></thead><tbody>
-        ${ups.map((u) => `<tr>${can('operator') ? `<td><input type="checkbox" class="u-sel" value="${esc(u.id)}"></td>` : ''}
-          <td><b>${esc(u.name)}</b>${u.kb ? ` <span class="muted small">${esc(u.kb)}</span>` : ''}</td><td>${SOURCE[u.source] || esc(u.source)}</td>
+      const [ups, bans] = await Promise.all([api('GET', `/hosts/${id}/updates`), api('GET', `/hosts/${id}/bans`)]);
+      const op = can('operator');
+      const banId = (u) => (u.source === 'windows_update' && u.kb ? u.kb.split(',')[0].trim() : u.id);
+      const banOf = (u) => bans.find((b) => [u.id, u.name, ...(u.kb || '').split(',').map((k) => k.trim())].some((x) => x && x.toLowerCase() === b.pattern.toLowerCase()));
+      const cats = (u) => (u.categories || []).map((c) => `<span class="pill nodot small">${esc(c.label)}</span>`).join(' ');
+      el.innerHTML = `
+        ${op && ups.length ? '<div class="toolbar"><button class="btn primary small" id="inst-sel" disabled>Installer la sélection</button><span class="small muted">Les MAJ bannies ne sont jamais installées, même sélectionnées.</span></div>' : ''}
+        ${ups.length ? `<div class="panel flush"><div class="table-wrap"><table><thead><tr>${op ? '<th style="width:30px"><input type="checkbox" id="u-all"></th>' : ''}
+        <th>Mise à jour</th><th>Source</th><th>Version actuelle</th><th>Nouvelle version</th><th>Type</th>${op ? '<th></th>' : ''}</tr></thead><tbody>
+        ${ups.map((u) => { const own = banOf(u); return `<tr class="${u.banned ? 'banned' : ''}">${op ? `<td>${u.banned ? '' : `<input type="checkbox" class="u-sel" value="${esc(u.id)}">`}</td>` : ''}
+          <td><b>${esc(u.name)}</b>${u.kb ? ` <span class="muted small">${esc(u.kb)}</span>` : ''} ${cats(u)}
+            ${u.banned ? `<div class="small"><span class="pill err nodot">bannie</span> <span class="muted">${esc(u.banned)}</span></div>` : ''}</td>
+          <td>${SOURCE[u.source] || esc(u.source)}${u.origin ? `<div class="muted small">${esc(u.origin)}</div>` : ''}</td>
           <td class="mono">${esc(u.current_version || '')}</td><td class="mono">${esc(u.new_version || '')}</td>
-          <td>${u.security ? `<span class="pill err">Sécurité${u.severity && u.source !== 'apt' ? ' · ' + esc(u.severity) : ''}</span>` : '<span class="pill">Standard</span>'}</td></tr>`).join('')}
-        </tbody></table></div></div>` : '<div class="panel empty">Aucune mise à jour en attente ✔</div>';
+          <td>${u.security ? `<span class="pill err">Sécurité${u.severity && u.source !== 'apt' ? ' · ' + esc(u.severity) : ''}</span>` : '<span class="pill">Standard</span>'}</td>
+          ${op ? `<td class="num">${own ? `<button class="btn small" data-unban="${own.id}">Autoriser</button>`
+            : u.banned ? '' : `<button class="btn small" data-ban="${esc(banId(u))}" data-name="${esc(u.name)}">Bannir</button>`}</td>` : ''}</tr>`; }).join('')}
+        </tbody></table></div></div>` : '<div class="panel empty">Aucune mise à jour en attente ✔</div>'}
+        <div class="panel" style="margin-top:16px"><h3>Bannissements propres à ce host</h3>
+          <p class="small muted">Nom ou Id de paquet, Id winget, ou KB ; <code>*</code> en fin = préfixe. S'ajoute aux catégories et exclusions de la politique (onglet Politique).</p>
+          ${bans.length ? `<table><thead><tr><th>Motif</th><th>Note</th><th>Par</th><th>Le</th>${op ? '<th></th>' : ''}</tr></thead><tbody>
+            ${bans.map((b) => `<tr><td class="mono">${esc(b.pattern)}</td><td class="small">${esc(b.note)}</td><td class="small">${esc(b.created_by)}</td>
+              <td class="small">${fmtDate(b.created_at)}</td>${op ? `<td class="num"><button class="btn small" data-unban="${b.id}">Retirer</button></td>` : ''}</tr>`).join('')}</tbody></table>`
+            : '<p class="muted">Aucun.</p>'}
+          ${op ? `<form id="ban-form" class="form-row" style="margin-top:10px"><label>Motif<input name="pattern" required maxlength="200" placeholder="ex : firefox*, Mozilla.Firefox, KB5034441"></label>
+            <label>Note<input name="note" maxlength="300" placeholder="raison (facultatif)"></label>
+            <div style="align-self:end"><button class="btn" type="submit">Bannir</button></div></form>` : ''}
+        </div>`;
+      const ban = async (pattern, note) => { await run(() => api('POST', `/hosts/${id}/bans`, { pattern, note }), `« ${pattern} » banni sur ce host`); render(); };
+      $$('[data-ban]', el).forEach((b) => (b.onclick = async () => {
+        if (!(await confirmBox('Bannir la mise à jour', `Ne plus jamais installer <b>${esc(b.dataset.name)}</b> (<span class="mono">${esc(b.dataset.ban)}</span>) sur ce host ? Réversible à tout moment.`, false))) return;
+        ban(b.dataset.ban, '');
+      }));
+      $$('[data-unban]', el).forEach((b) => (b.onclick = async () => { await run(() => api('DELETE', `/hosts/${id}/bans/${b.dataset.unban}`), 'Bannissement retiré'); render(); }));
+      if ($('#ban-form')) $('#ban-form').onsubmit = (e) => { e.preventDefault(); const f = e.target; ban(f.pattern.value.trim(), f.note.value.trim()); };
       const btn = $('#inst-sel');
       if (btn) {
         const upd = () => { const n = $$('.u-sel:checked').length; btn.disabled = !n; btn.textContent = n ? `Installer la sélection (${n})` : 'Installer la sélection'; };
@@ -558,7 +594,8 @@ async function hostAction(h, act, after) {
 // Éditeur de politique (global / groupe / host)
 // ---------------------------------------------------------------------------
 function policyEditor(el, p, { save, reset, os, after }) {
-  p = p || { mode: 'manual', days: '1,2,3,4,5,6,7', time: '03:00', timezone: 'Europe/Paris', update_scope: 'all', reboot: 'never', exclusions: '', sources: '', scan_interval: 60 };
+  p = p || { mode: 'manual', days: '1,2,3,4,5,6,7', time: '03:00', timezone: 'Europe/Paris', update_scope: 'all', reboot: 'never', exclusions: '', sources: '', scan_interval: 60, blocked: 'drivers' };
+  const blocked = blockedList(p.blocked);
   const days = p.days.split(',').map(Number);
   const srcs = p.sources ? p.sources.split(',') : [];
   const tzs = (S.settings && S.settings.timezones) || ['Europe/Paris', 'UTC'];
@@ -586,6 +623,8 @@ function policyEditor(el, p, { save, reset, os, after }) {
     </div>
     <div style="font-weight:600;margin-bottom:6px">Sources concernées <span class="muted small">(aucune cochée = toutes)</span></div>
     <div class="checks">${srcOpts.map(([k, v]) => `<label class="inline"><input type="checkbox" name="src" value="${k}" ${srcs.includes(k) ? 'checked' : ''}>${v}</label>`).join('')}</div>
+    <div style="font-weight:600;margin-bottom:6px">Catégories bannies <span class="muted small">(jamais installées, même en sélection manuelle)</span></div>
+    <div class="checks block-checks">${BLOCK.filter(([, , , o]) => !os || !o || o === os).map(([k, l, d]) => `<label class="inline"><input type="checkbox" name="blk" value="${k}" ${blocked.includes(k) ? 'checked' : ''}><span>${l}<br><span class="muted small">${esc(d)}</span></span></label>`).join('')}</div>
     <label>Exclusions <span class="muted small" style="font-weight:400">— une par ligne ou séparées par des virgules ; <code>*</code> en fin = préfixe (ex : <code>linux-image*</code>, <code>KB5034441</code>, <code>Mozilla.Firefox</code>)</span>
       <textarea name="exclusions">${esc(p.exclusions)}</textarea></label>
     ${ro ? '' : `<div class="actions"><button class="btn primary" type="submit">Enregistrer</button>${reset ? '<button class="btn" type="button" id="pol-reset">Revenir à l\'héritage</button>' : ''}</div>`}
@@ -615,6 +654,8 @@ function policyEditor(el, p, { save, reset, os, after }) {
       reboot: f.reboot.value,
       exclusions: f.exclusions.value,
       sources: $$('input[name=src]:checked', f).map((c) => c.value),
+      // Les catégories masquées (autre OS) sont conservées telles quelles.
+      blocked: [...$$('input[name=blk]:checked', f).map((c) => c.value), ...blocked.filter((b) => !$(`input[name=blk][value=${b}]`, f))],
       scan_interval: +f.scan_interval.value || 60,
     };
     await run(() => save(body), 'Politique enregistrée');
@@ -790,6 +831,7 @@ async function pageJob(id) {
         ${j.kind === 'upgrade' ? `<dt>Portée</dt><dd>${p.scope === 'security' ? 'Sécurité uniquement' : 'Toutes'}</dd>
           <dt>Redémarrage</dt><dd>${{ never: 'Jamais', if_required: 'Si nécessaire', always: 'Toujours' }[p.reboot] || '—'}</dd>
           ${p.only && p.only.length ? `<dt>Sélection</dt><dd class="mono small">${esc(p.only.join(', '))}</dd>` : ''}
+          ${p.blocked && p.blocked.length ? `<dt>Catégories bannies</dt><dd class="small">${esc(p.blocked.map((b) => BLOCK_LABEL[b] || b).join(', '))}</dd>` : ''}
           ${p.exclusions && p.exclusions.length ? `<dt>Exclusions</dt><dd class="mono small">${esc(p.exclusions.join(', '))}</dd>` : ''}` : ''}
         ${j.error ? `<dt>Erreur</dt><dd class="small" style="color:var(--err)">${esc(j.error)}</dd>` : ''}
       </dl></div>

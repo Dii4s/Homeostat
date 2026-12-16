@@ -122,6 +122,8 @@ La commande vérifie l'empreinte du serveur, installe l'agent en service (`homeo
 
 Réglages associés : sécurité seulement ou tout, redémarrage (jamais / si requis / toujours), sources (apt, Windows Update, winget), exclusions (`linux-image-*`, `Mozilla.Firefox`…).
 
+**Bannir des mises à jour** — dans la même politique (donc héritée global > groupe > host), cochez les catégories à ne jamais installer : bêta / pré-versions, préversions Windows, pilotes (coché par défaut), versions majeures, noyau Linux, backports / testing. Pour une MAJ précise sur un seul host : onglet **Mises à jour** → **Bannir** (réversible avec **Autoriser**). Les MAJ bannies restent affichées avec la raison, ne sont jamais installées (même sélectionnées) et ne comptent pas dans « MAJ en attente ».
+
 ### 5. Vérifier
 
 - **Dashboard** : hosts en ligne / en erreur, MAJ en attente, MAJ effectuées.

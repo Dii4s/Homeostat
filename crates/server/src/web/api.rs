@@ -43,6 +43,7 @@ pub struct HostRow {
     pub enroll_expires_at: Option<String>,
     pub pending_updates: i64,
     pub security_updates: i64,
+    pub banned_updates: i64,
     pub package_count: i64,
     pub last_patch_status: Option<String>,
     pub last_patch_at: Option<String>,
@@ -56,8 +57,9 @@ const HOST_SELECT: &str = "
 SELECT h.id, h.name, h.os, h.group_id, g.name AS group_name, h.status, h.notes, h.hostname, h.os_name, h.os_version,
        h.kernel, h.arch, h.ip_addresses, h.agent_version, h.reboot_required, h.warnings, h.last_seen, h.last_inventory_at,
        h.created_at, h.enroll_expires_at,
-       (SELECT COUNT(*) FROM updates u WHERE u.host_id = h.id) AS pending_updates,
-       (SELECT COUNT(*) FROM updates u WHERE u.host_id = h.id AND u.security = 1) AS security_updates,
+       (SELECT COUNT(*) FROM updates u WHERE u.host_id = h.id AND u.banned IS NULL) AS pending_updates,
+       (SELECT COUNT(*) FROM updates u WHERE u.host_id = h.id AND u.banned IS NULL AND u.security = 1) AS security_updates,
+       (SELECT COUNT(*) FROM updates u WHERE u.host_id = h.id AND u.banned IS NOT NULL) AS banned_updates,
        (SELECT COUNT(*) FROM packages p WHERE p.host_id = h.id) AS package_count,
        (SELECT j.status FROM jobs j WHERE j.host_id = h.id AND j.kind = 'upgrade' AND j.status IN ('success','failed') ORDER BY j.id DESC LIMIT 1) AS last_patch_status,
        (SELECT j.finished_at FROM jobs j WHERE j.host_id = h.id AND j.kind = 'upgrade' AND j.status IN ('success','failed') ORDER BY j.id DESC LIMIT 1) AS last_patch_at,
@@ -214,6 +216,9 @@ pub async fn update_host(State(st): State<Shared>, u: CurrentUser, Path(id): Pat
         sqlx::query("UPDATE hosts SET notes = ? WHERE id = ?").bind(n).bind(&id).execute(&st.db).await?;
     }
     db::audit(&st.db, &u.username, "host.updated", &h.name, "").await;
+    let h = load_host(&st, &id).await?;
+    // Changement de groupe = autre politique héritée.
+    policy::refresh_banned(&st.db, &id, h.group_id).await?;
     Ok(Json(load_host(&st, &id).await?))
 }
 
@@ -258,21 +263,103 @@ pub async fn host_packages(State(st): State<Shared>, _u: CurrentUser, Path(id): 
         .collect::<Vec<_>>())))
 }
 
+type HostUpdateRow =
+    (String, String, Option<String>, Option<String>, String, i64, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>);
+
 pub async fn host_updates(State(st): State<Shared>, _u: CurrentUser, Path(id): Path<String>) -> ApiResult<Json<Value>> {
-    let rows: Vec<(String, String, Option<String>, Option<String>, String, i64, Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT update_id, name, current_version, new_version, source, security, kb, severity FROM updates
-         WHERE host_id = ? ORDER BY security DESC, name",
+    let rows: Vec<HostUpdateRow> = sqlx::query_as(
+        "SELECT update_id, name, current_version, new_version, source, security, kb, severity, origin, category, banned FROM updates
+         WHERE host_id = ? ORDER BY banned IS NOT NULL, security DESC, name",
     )
     .bind(&id)
     .fetch_all(&st.db)
     .await?;
     Ok(Json(json!(rows
         .into_iter()
-        .map(|(uid, name, cur, new, source, sec, kb, sev)| json!({
-            "id": uid, "name": name, "current_version": cur, "new_version": new,
-            "source": source, "security": sec != 0, "kb": kb, "severity": sev
-        }))
+        .map(|(uid, name, cur, new, source, sec, kb, sev, origin, category, banned)| {
+            let u = homeostat_common::AvailableUpdate {
+                id: uid.clone(),
+                name: name.clone(),
+                current_version: cur.clone(),
+                new_version: new.clone(),
+                source: serde_json::from_value(json!(source)).unwrap_or(homeostat_common::PackageSource::Apt),
+                security: sec != 0,
+                kb: kb.clone(),
+                severity: None,
+                origin: origin.clone(),
+                category: category.clone(),
+            };
+            let cats: Vec<Value> = homeostat_common::update_categories(&u)
+                .into_iter()
+                .map(|c| json!({"id": c.as_str(), "label": c.label()}))
+                .collect();
+            json!({
+                "id": uid, "name": name, "current_version": cur, "new_version": new,
+                "source": source, "security": sec != 0, "kb": kb, "severity": sev,
+                "origin": origin, "categories": cats, "banned": banned
+            })
+        })
         .collect::<Vec<_>>())))
+}
+
+// ---------------------------------------------------------------------------
+// Bannissements par host
+// ---------------------------------------------------------------------------
+
+pub async fn list_bans(State(st): State<Shared>, _u: CurrentUser, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+    let rows: Vec<(i64, String, String, String, String)> =
+        sqlx::query_as("SELECT id, pattern, note, created_by, created_at FROM host_bans WHERE host_id = ? ORDER BY pattern")
+            .bind(&id)
+            .fetch_all(&st.db)
+            .await?;
+    Ok(Json(json!(rows
+        .into_iter()
+        .map(|(bid, pattern, note, by, at)| json!({"id": bid, "pattern": pattern, "note": note, "created_by": by, "created_at": at}))
+        .collect::<Vec<_>>())))
+}
+
+#[derive(Deserialize)]
+pub struct BanReq {
+    pattern: String,
+    #[serde(default)]
+    note: String,
+}
+
+pub async fn add_ban(State(st): State<Shared>, u: CurrentUser, Path(id): Path<String>, Json(b): Json<BanReq>) -> ApiResult<StatusCode> {
+    u.require(Role::Operator)?;
+    let h = load_host(&st, &id).await?;
+    let pattern = b.pattern.trim();
+    if pattern.is_empty() || pattern.chars().count() > 200 || pattern.contains([',', ';', '\n']) {
+        return Err(ApiError::bad("motif invalide (nom, Id ou KB ; « * » en fin accepté ; 200 caractères max.)"));
+    }
+    if pattern == "*" {
+        return Err(ApiError::bad("« * » bannirait tout : passez plutôt la politique du host en mode manuel"));
+    }
+    sqlx::query("INSERT INTO host_bans (host_id, pattern, note, created_by, created_at) VALUES (?,?,?,?,?) ON CONFLICT DO NOTHING")
+        .bind(&id)
+        .bind(pattern)
+        .bind(b.note.chars().take(300).collect::<String>())
+        .bind(&u.username)
+        .bind(db::now())
+        .execute(&st.db)
+        .await?;
+    policy::refresh_banned(&st.db, &id, h.group_id).await?;
+    db::audit(&st.db, &u.username, "host.ban", &h.name, format!("motif={pattern}")).await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn delete_ban(State(st): State<Shared>, u: CurrentUser, Path((id, ban)): Path<(String, i64)>) -> ApiResult<StatusCode> {
+    u.require(Role::Operator)?;
+    let h = load_host(&st, &id).await?;
+    let pattern: Option<String> = sqlx::query_scalar("DELETE FROM host_bans WHERE id = ? AND host_id = ? RETURNING pattern")
+        .bind(ban)
+        .bind(&id)
+        .fetch_optional(&st.db)
+        .await?;
+    let pattern = pattern.ok_or_else(ApiError::not_found)?;
+    policy::refresh_banned(&st.db, &id, h.group_id).await?;
+    db::audit(&st.db, &u.username, "host.unban", &h.name, format!("motif={pattern}")).await;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize)]
@@ -290,7 +377,8 @@ async fn build_kind(st: &AppState, host_id: &str, group_id: Option<i64>, a: &Act
         "reboot" => JobKind::Reboot,
         "upgrade" => {
             let p = policy::effective(&st.db, host_id, group_id).await?;
-            let JobKind::Upgrade { scope, reboot, exclusions, sources, .. } = p.job_kind() else { unreachable!() };
+            let bans = policy::host_bans(&st.db, host_id).await?;
+            let JobKind::Upgrade { scope, reboot, exclusions, sources, blocked, .. } = p.job_kind(&bans) else { unreachable!() };
             JobKind::Upgrade {
                 scope: match a.scope.as_deref() {
                     Some("security") => UpdateScope::Security,
@@ -303,10 +391,12 @@ async fn build_kind(st: &AppState, host_id: &str, group_id: Option<i64>, a: &Act
                     Some("always") => RebootPolicy::Always,
                     _ => reboot,
                 },
-                // Une sélection explicite passe outre les exclusions.
-                exclusions: if a.only.is_empty() { exclusions } else { vec![] },
+                // Une sélection explicite passe outre la portée et les sources, jamais les
+                // bannissements (catégories, exclusions, bans du host).
+                exclusions,
                 sources: if a.only.is_empty() { sources } else { vec![] },
                 only: a.only.clone(),
+                blocked,
             }
         }
         _ => return Err(ApiError::bad("action inconnue (scan, upgrade, reboot)")),
@@ -383,8 +473,34 @@ pub async fn put_policy(
     check_scope(&scope)?;
     let id = if scope == "global" { "0".into() } else { id };
     let saved = policy::upsert(&st.db, &scope, &id, &p).await?;
-    db::audit(&st.db, &u.username, "policy.updated", &format!("{scope}:{id}"), format!("mode={} jours={} heure={} portée={} reboot={}", saved.mode, saved.days, saved.time, saved.update_scope, saved.reboot)).await;
+    db::audit(
+        &st.db,
+        &u.username,
+        "policy.updated",
+        &format!("{scope}:{id}"),
+        format!(
+            "mode={} jours={} heure={} portée={} reboot={} bannies={}",
+            saved.mode, saved.days, saved.time, saved.update_scope, saved.reboot, saved.blocked
+        ),
+    )
+    .await;
+    refresh_for_scope(&st, &scope, &id).await?;
     Ok(Json(saved))
+}
+
+/// Recalcule les MAJ bannies des hôtes concernés par une politique.
+async fn refresh_for_scope(st: &AppState, scope: &str, id: &str) -> ApiResult<()> {
+    match scope {
+        "host" => {
+            let g: Option<Option<i64>> = sqlx::query_scalar("SELECT group_id FROM hosts WHERE id = ?").bind(id).fetch_optional(&st.db).await?;
+            if let Some(g) = g {
+                policy::refresh_banned(&st.db, id, g).await?;
+            }
+        }
+        "group" => policy::refresh_banned_many(&st.db, id.parse().ok()).await?,
+        _ => policy::refresh_banned_many(&st.db, None).await?,
+    }
+    Ok(())
 }
 
 pub async fn delete_policy(State(st): State<Shared>, u: CurrentUser, Path((scope, id)): Path<(String, String)>) -> ApiResult<StatusCode> {
@@ -395,6 +511,7 @@ pub async fn delete_policy(State(st): State<Shared>, u: CurrentUser, Path((scope
     }
     policy::delete(&st.db, &scope, &id).await?;
     db::audit(&st.db, &u.username, "policy.deleted", &format!("{scope}:{id}"), "retour à l'héritage").await;
+    refresh_for_scope(&st, &scope, &id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -475,6 +592,7 @@ pub async fn delete_group(State(st): State<Shared>, u: CurrentUser, Path(id): Pa
     sqlx::query("DELETE FROM policies WHERE scope = 'group' AND scope_id = ?").bind(id.to_string()).execute(&st.db).await?;
     sqlx::query("DELETE FROM groups WHERE id = ?").bind(id).execute(&st.db).await?;
     db::audit(&st.db, &u.username, "group.deleted", &name, "").await;
+    policy::refresh_banned_many(&st.db, None).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

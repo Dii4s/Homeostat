@@ -148,6 +148,9 @@ struct WuUpdate {
     severity: String,
     #[serde(default)]
     security: bool,
+    /// driver | preview | upgrade | ""
+    #[serde(default)]
+    category: String,
 }
 
 async fn wu_scan(paths: &Paths) -> Result<(Vec<AvailableUpdate>, bool)> {
@@ -165,6 +168,8 @@ async fn wu_scan(paths: &Paths) -> Result<(Vec<AvailableUpdate>, bool)> {
             security: u.security,
             kb: Some(u.kb).filter(|k| !k.is_empty()),
             severity: Some(u.severity).filter(|s| !s.is_empty()),
+            origin: None,
+            category: Some(u.category).filter(|c| !c.is_empty()),
         })
         .collect();
     Ok((ups, s.reboot_required))
@@ -213,6 +218,8 @@ async fn winget_scan() -> Result<Vec<AvailableUpdate>> {
             security: false,
             kb: None,
             severity: None,
+            origin: Some(r.source).filter(|s| !s.is_empty()),
+            category: None,
         })
         .collect())
 }

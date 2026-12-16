@@ -110,7 +110,7 @@ async fn evaluate_policies(st: &Shared) -> anyhow::Result<()> {
                 if recent_fail > 0 || recent_ok > 0 {
                     continue;
                 }
-                if policy::create_job(st, &h.id, &p.job_kind(), "instant", "system").await.is_ok() {
+                if policy::create_job(st, &h.id, &p.job_kind(&policy::host_bans(&st.db, &h.id).await?), "instant", "system").await.is_ok() {
                     db::audit(&st.db, "system", "patch.instant", &h.name, format!("{pending} MAJ en attente")).await;
                 }
             }
@@ -124,7 +124,7 @@ async fn evaluate_policies(st: &Shared) -> anyhow::Result<()> {
                     .bind(&h.id)
                     .execute(&st.db)
                     .await?;
-                match policy::create_job(st, &h.id, &p.job_kind(), "schedule", "system").await {
+                match policy::create_job(st, &h.id, &p.job_kind(&policy::host_bans(&st.db, &h.id).await?), "schedule", "system").await {
                     Ok(id) => {
                         db::audit(&st.db, "system", "patch.schedule", &h.name, format!("créneau {slot} → job #{id}")).await
                     }

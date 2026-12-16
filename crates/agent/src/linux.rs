@@ -97,6 +97,8 @@ pub fn parse_inst(line: &str) -> Option<AvailableUpdate> {
         security,
         kb: None,
         severity: if security { Some(origin.to_string()) } else { None },
+        origin: Some(origin.to_string()).filter(|o| !o.is_empty()),
+        category: None,
     })
 }
 

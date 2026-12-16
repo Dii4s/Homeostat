@@ -4,7 +4,7 @@ use crate::db::{self, Db};
 use crate::state::{ApiError, ApiResult, AppState};
 use chrono::{Datelike, NaiveTime, TimeZone, Utc};
 use chrono_tz::Tz;
-use homeostat_common::{is_excluded, JobKind, PackageSource, RebootPolicy, UpdateScope};
+use homeostat_common::{blocked_category, update_excluded, AvailableUpdate, BlockCategory, JobKind, PackageSource, RebootPolicy, UpdateScope};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
@@ -29,6 +29,8 @@ pub struct Policy {
     /// Intervalle de scan des agents (minutes).
     pub scan_interval: i64,
     pub updated_at: String,
+    /// Catégories bannies (`prerelease,drivers,…`).
+    pub blocked: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -50,6 +52,9 @@ pub struct PolicyInput {
     pub sources: Vec<String>,
     #[serde(default)]
     pub scan_interval: Option<i64>,
+    /// Catégories bannies ; absent = « drivers » (valeur par défaut).
+    #[serde(default)]
+    pub blocked: Option<Vec<String>>,
 }
 
 impl PolicyInput {
@@ -82,6 +87,11 @@ impl PolicyInput {
         for s in &self.sources {
             if !["apt", "windows_update", "winget"].contains(&s.as_str()) {
                 return Err(ApiError::bad(format!("source inconnue: {s}")));
+            }
+        }
+        for b in self.blocked.iter().flatten() {
+            if BlockCategory::parse(b).is_none() {
+                return Err(ApiError::bad(format!("catégorie inconnue: {b}")));
             }
         }
         if let Some(i) = self.scan_interval {
@@ -118,7 +128,14 @@ impl Policy {
         self.days.split(',').filter_map(|d| d.trim().parse().ok()).collect()
     }
 
-    pub fn job_kind(&self) -> JobKind {
+    pub fn blocked_list(&self) -> Vec<BlockCategory> {
+        BlockCategory::parse_list(&self.blocked)
+    }
+
+    /// Job de patch selon la politique ; `host_bans` = motifs bannis sur l'hôte.
+    pub fn job_kind(&self, host_bans: &[String]) -> JobKind {
+        let mut exclusions = self.exclusion_list();
+        exclusions.extend(host_bans.iter().cloned());
         JobKind::Upgrade {
             scope: if self.update_scope == "security" { UpdateScope::Security } else { UpdateScope::All },
             reboot: match self.reboot.as_str() {
@@ -126,9 +143,10 @@ impl Policy {
                 "if_required" => RebootPolicy::IfRequired,
                 _ => RebootPolicy::Never,
             },
-            exclusions: self.exclusion_list(),
+            exclusions,
             sources: self.source_list(),
             only: vec![],
+            blocked: self.blocked_list(),
         }
     }
 
@@ -192,12 +210,12 @@ pub async fn upsert(db: &Db, scope: &str, scope_id: &str, p: &PolicyInput) -> Ap
     days.dedup();
     let days = if days.is_empty() { "1,2,3,4,5,6,7".to_string() } else { days.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(",") };
     sqlx::query(
-        "INSERT INTO policies (scope, scope_id, mode, days, time, timezone, update_scope, reboot, exclusions, sources, scan_interval, updated_at)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+        "INSERT INTO policies (scope, scope_id, mode, days, time, timezone, update_scope, reboot, exclusions, sources, scan_interval, updated_at, blocked)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
          ON CONFLICT(scope, scope_id) DO UPDATE SET mode=excluded.mode, days=excluded.days, time=excluded.time,
            timezone=excluded.timezone, update_scope=excluded.update_scope, reboot=excluded.reboot,
            exclusions=excluded.exclusions, sources=excluded.sources, scan_interval=excluded.scan_interval,
-           updated_at=excluded.updated_at",
+           updated_at=excluded.updated_at, blocked=excluded.blocked",
     )
     .bind(scope)
     .bind(scope_id)
@@ -211,6 +229,15 @@ pub async fn upsert(db: &Db, scope: &str, scope_id: &str, p: &PolicyInput) -> Ap
     .bind(p.sources.join(","))
     .bind(p.scan_interval.unwrap_or(60))
     .bind(db::now())
+    .bind(match &p.blocked {
+        Some(v) => {
+            let mut v: Vec<&str> = v.iter().filter_map(|b| BlockCategory::parse(b)).map(|c| c.as_str()).collect();
+            v.sort();
+            v.dedup();
+            v.join(",")
+        }
+        None => "drivers".to_string(),
+    })
     .execute(db)
     .await?;
     get(db, scope, scope_id).await?.ok_or_else(ApiError::not_found)
@@ -238,25 +265,88 @@ pub async fn effective(db: &Db, host_id: &str, group_id: Option<i64>) -> sqlx::R
     Ok(get(db, "global", "0").await?.expect("politique globale absente"))
 }
 
-/// Nombre de MAJ en attente pertinentes pour la politique (portée + exclusions + sources).
+/// Nombre de MAJ en attente pertinentes pour la politique (non bannies, portée, sources).
 pub async fn relevant_pending(db: &Db, host_id: &str, p: &Policy) -> sqlx::Result<i64> {
-    let rows: Vec<(String, String, String, i64, Option<String>)> =
-        sqlx::query_as("SELECT update_id, name, source, security, kb FROM updates WHERE host_id = ?")
-            .bind(host_id)
-            .fetch_all(db)
-            .await?;
-    let ex = p.exclusion_list();
+    let rows: Vec<(String, i64)> = sqlx::query_as("SELECT source, security FROM updates WHERE host_id = ? AND banned IS NULL")
+        .bind(host_id)
+        .fetch_all(db)
+        .await?;
     let sources = p.source_list();
     Ok(rows
         .iter()
-        .filter(|(id, name, source, security, kb)| {
-            (p.update_scope != "security" || *security != 0)
-                && (sources.is_empty() || sources.iter().any(|s| s.as_str() == source))
-                && !is_excluded(id, &ex)
-                && !is_excluded(name, &ex)
-                && !kb.as_deref().map(|k| is_excluded(k, &ex)).unwrap_or(false)
+        .filter(|(source, security)| {
+            (p.update_scope != "security" || *security != 0) && (sources.is_empty() || sources.iter().any(|s| s.as_str() == source))
         })
         .count() as i64)
+}
+
+// ---------------------------------------------------------------------------
+// Bannissements
+// ---------------------------------------------------------------------------
+
+/// Motifs bannis sur un hôte (en plus des exclusions de sa politique).
+pub async fn host_bans(db: &Db, host_id: &str) -> sqlx::Result<Vec<String>> {
+    sqlx::query_scalar("SELECT pattern FROM host_bans WHERE host_id = ? ORDER BY pattern").bind(host_id).fetch_all(db).await
+}
+
+/// Raison du bannissement d'une MAJ, ou `None` si elle est autorisée.
+pub fn ban_reason(u: &AvailableUpdate, blocked: &[BlockCategory], exclusions: &[String], host_bans: &[String]) -> Option<String> {
+    if let Some(c) = blocked_category(u, blocked) {
+        return Some(format!("catégorie : {}", c.label()));
+    }
+    if let Some(p) = update_excluded(u, host_bans) {
+        return Some(format!("bannie sur ce host : {p}"));
+    }
+    update_excluded(u, exclusions).map(|p| format!("exclusion de la politique : {p}"))
+}
+
+type UpdateRow = (i64, String, String, Option<String>, Option<String>, String, i64, Option<String>, Option<String>, Option<String>);
+
+/// Recalcule la colonne `updates.banned` d'un hôte (après inventaire, changement de
+/// politique, de groupe ou de bannissement).
+pub async fn refresh_banned(db: &Db, host_id: &str, group_id: Option<i64>) -> sqlx::Result<()> {
+    let p = effective(db, host_id, group_id).await?;
+    let (blocked, exclusions, bans) = (p.blocked_list(), p.exclusion_list(), host_bans(db, host_id).await?);
+    let rows: Vec<UpdateRow> = sqlx::query_as(
+        "SELECT rowid, update_id, name, current_version, new_version, source, security, kb, origin, category
+         FROM updates WHERE host_id = ?",
+    )
+    .bind(host_id)
+    .fetch_all(db)
+    .await?;
+    let mut tx = db.begin().await?;
+    for (rowid, id, name, cur, new, source, security, kb, origin, category) in rows {
+        let u = AvailableUpdate {
+            id,
+            name,
+            current_version: cur,
+            new_version: new,
+            source: serde_json::from_value(serde_json::Value::String(source)).unwrap_or(PackageSource::Apt),
+            security: security != 0,
+            kb,
+            severity: None,
+            origin,
+            category,
+        };
+        sqlx::query("UPDATE updates SET banned = ? WHERE rowid = ?")
+            .bind(ban_reason(&u, &blocked, &exclusions, &bans))
+            .bind(rowid)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await
+}
+
+/// Recalcule les bannissements de plusieurs hôtes : tous (`None`), ou ceux d'un groupe.
+pub async fn refresh_banned_many(db: &Db, group: Option<i64>) -> sqlx::Result<()> {
+    let hosts: Vec<(String, Option<i64>)> = match group {
+        Some(g) => sqlx::query_as("SELECT id, group_id FROM hosts WHERE group_id = ?").bind(g).fetch_all(db).await?,
+        None => sqlx::query_as("SELECT id, group_id FROM hosts").fetch_all(db).await?,
+    };
+    for (id, gid) in hosts {
+        refresh_banned(db, &id, gid).await?;
+    }
+    Ok(())
 }
 
 /// Crée un job et réveille l'agent. Refuse un doublon actif du même type.
@@ -310,6 +400,7 @@ mod tests {
             sources: "".into(),
             scan_interval: 60,
             updated_at: String::new(),
+            blocked: "drivers,prerelease".into(),
         }
     }
 
@@ -331,6 +422,38 @@ mod tests {
         let now = Utc.with_ymd_and_hms(2026, 12, 15, 12, 0, 0).unwrap();
         let n = p.next_run(now).unwrap();
         assert_eq!(n, Utc.with_ymd_and_hms(2026, 12, 16, 2, 0, 0).unwrap());
+    }
+
+    #[test]
+    fn bans() {
+        let p = pol("1", "03:00");
+        assert_eq!(p.blocked_list(), vec![BlockCategory::Drivers, BlockCategory::Prerelease]);
+        let mut u = AvailableUpdate {
+            id: "Mozilla.Firefox".into(),
+            name: "Firefox".into(),
+            current_version: Some("133.0".into()),
+            new_version: Some("133.0.3".into()),
+            source: PackageSource::Winget,
+            security: false,
+            kb: None,
+            severity: None,
+            origin: None,
+            category: None,
+        };
+        let (b, ex) = (p.blocked_list(), p.exclusion_list());
+        assert_eq!(ban_reason(&u, &b, &ex, &[]), None);
+        assert_eq!(ban_reason(&u, &b, &ex, &["mozilla.*".into()]).as_deref(), Some("bannie sur ce host : mozilla.*"));
+        u.new_version = Some("134.0b2".into());
+        assert_eq!(ban_reason(&u, &b, &ex, &[]).as_deref(), Some("catégorie : bêta / pré-version"));
+        u.id = "linux-image-amd64".into();
+        u.source = PackageSource::Apt;
+        u.new_version = Some("6.12.48-1".into());
+        u.current_version = Some("6.12.41-1".into());
+        assert_eq!(ban_reason(&u, &b, &ex, &[]).as_deref(), Some("exclusion de la politique : linux-image*"));
+        if let JobKind::Upgrade { exclusions, blocked, .. } = p.job_kind(&["KB1".into()]) {
+            assert!(exclusions.contains(&"KB1".to_string()) && exclusions.contains(&"linux-image*".to_string()));
+            assert_eq!(blocked.len(), 2);
+        }
     }
 
     #[test]

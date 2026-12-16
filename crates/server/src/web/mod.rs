@@ -32,6 +32,8 @@ pub fn router(st: Shared) -> Router {
         .route("/hosts/{id}/packages", get(api::host_packages))
         .route("/hosts/{id}/updates", get(api::host_updates))
         .route("/hosts/{id}/actions", post(api::host_action))
+        .route("/hosts/{id}/bans", get(api::list_bans).post(api::add_ban))
+        .route("/hosts/{id}/bans/{ban}", axum::routing::delete(api::delete_ban))
         .route("/groups", get(api::list_groups).post(api::create_group))
         .route("/groups/{id}", put(api::update_group).delete(api::delete_group))
         .route("/policies", get(api::list_policies))
