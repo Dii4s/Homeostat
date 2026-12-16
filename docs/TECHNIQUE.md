@@ -146,7 +146,7 @@ homeostat/
 │   ├── scripts/                  # install-agent.sh / install-agent.ps1 (servis par le serveur)
 │   └── build-release.sh          # construit dist/ (debs + agents)
 ├── Dockerfile, docker-compose.yml
-├── .github/workflows/            # ci.yml (tests, clippy, cross Windows), release.yml (debs, GitHub Release, GHCR)
+├── .github/workflows/            # ci.yml (tests, clippy, cross Windows), release.yml (debs, GitHub Release)
 └── docs/TECHNIQUE.md             # ce document
 ```
 
@@ -689,8 +689,9 @@ GitHub Actions :
 
 * **ci.yml** (push/PR) : tests, clippy `-D warnings` (Linux et cible Windows), contrôle syntaxique des scripts.
 * **release.yml** (tag `v*`) : `build-release.sh`, publication d'une **GitHub Release** (debs,
-  exe Windows, binaire Linux, `install-agent.ps1`, sommes SHA-256) et de l'image
-  **`ghcr.io/dii4s/auto-patch`** (`latest` + version).
+  exe Windows, binaire Linux, `install-agent.ps1`, sommes SHA-256). Visibilité de la Release =
+  celle du dépôt (privé). **Aucune image n'est publiée sur un registre** : l'image Docker est
+  construite localement (`docker compose up -d --build`, tag `homeostat:local`).
 
 Publier une version :
 
@@ -707,12 +708,12 @@ git tag v0.2.0 && git push origin v0.2.0
 
 Sauvegarder `data_dir` (`/var/lib/homeostat` ou le volume `/data`) :
 `homeostat.db*` **et surtout `pki/`** — perdre la CA impose de réenrôler tous les agents.
-Sauvegarde à chaud cohérente : `sqlite3 homeostat.db ".backup /sauvegarde/pw.db"` + copie de `pki/`.
+Sauvegarde à chaud cohérente : `sqlite3 homeostat.db ".backup /sauvegarde/homeostat.db"` + copie de `pki/`.
 
 ### Mise à jour du serveur
 
 `apt install ./homeostat-server_<nouvelle>.deb` (migrations automatiques, service redémarré) ou
-`docker compose pull && docker compose up -d`.
+`git pull && docker compose up -d --build` (image reconstruite localement, volume `/data` conservé).
 
 ### Dépannage
 

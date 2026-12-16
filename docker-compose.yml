@@ -4,7 +4,7 @@
 services:
   homeostat:
     build: .
-    image: ghcr.io/dii4s/auto-patch:latest
+    image: homeostat:local   # construite localement, jamais publiée
     container_name: homeostat
     restart: unless-stopped
     ports:
