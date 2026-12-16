@@ -32,11 +32,11 @@ Gestion centralisée des mises à jour pour parcs **Debian 13** et **Windows**, 
 Récupérer le projet (dépôt privé : `gh auth login` ou un token GitHub au préalable) :
 
 ```bash
-git clone https://github.com/Dii4s/Auto-Patch.git
+git clone https://github.com/Dii4s/Homeostat.git
 ```
 
 ```bash
-cd Auto-Patch
+cd Homeostat
 ```
 
 ### 1. Installer le serveur — choisir **A** ou **B**
