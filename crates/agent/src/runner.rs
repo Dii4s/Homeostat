@@ -14,17 +14,53 @@ use tokio::sync::{mpsc, Mutex};
 pub struct Agent {
     pub cfg: AgentConfig,
     pub paths: Paths,
-    api: Api,
+    /// Client mTLS ; remplacé à chaud après un renouvellement de certificat.
+    api: std::sync::RwLock<Arc<Api>>,
     /// Sérialise scans et jobs (verrou apt / WUA).
     work: Mutex<()>,
     scan_interval: AtomicU32,
+    /// Dernière tentative de renouvellement (au plus une par heure).
+    last_renewal: std::sync::Mutex<Option<std::time::Instant>>,
 }
 
 impl Agent {
     pub fn new(cfg: AgentConfig, paths: Paths) -> Result<Arc<Self>> {
-        let api = Api::new(&cfg, &paths)?;
+        let api = Arc::new(Api::new(&cfg, &paths)?);
         let interval = cfg.scan_interval_minutes.max(5);
-        Ok(Arc::new(Agent { cfg, paths, api, work: Mutex::new(()), scan_interval: AtomicU32::new(interval) }))
+        Ok(Arc::new(Agent {
+            cfg,
+            paths,
+            api: std::sync::RwLock::new(api),
+            work: Mutex::new(()),
+            scan_interval: AtomicU32::new(interval),
+            last_renewal: std::sync::Mutex::new(None),
+        }))
+    }
+
+    fn api(&self) -> Arc<Api> {
+        self.api.read().unwrap().clone()
+    }
+
+    /// Renouvelle le certificat client à la demande du serveur.
+    async fn renew_certificate(&self) {
+        {
+            let mut last = self.last_renewal.lock().unwrap();
+            if last.map(|t| t.elapsed() < Duration::from_secs(3600)).unwrap_or(false) {
+                return;
+            }
+            *last = Some(std::time::Instant::now());
+        }
+        tracing::info!("renouvellement du certificat client demandé par le serveur");
+        match self.api().renew_certificate(&self.paths).await {
+            Ok(()) => match Api::new(&self.cfg, &self.paths) {
+                Ok(api) => {
+                    *self.api.write().unwrap() = Arc::new(api);
+                    tracing::info!("certificat client renouvelé");
+                }
+                Err(e) => tracing::error!("nouveau certificat inutilisable : {e:#}"),
+            },
+            Err(e) => tracing::warn!("renouvellement du certificat : {e:#} (nouvel essai dans 1 h)"),
+        }
     }
 
     pub async fn run(self: Arc<Self>) -> Result<()> {
@@ -56,9 +92,12 @@ impl Agent {
         // Long-poll.
         let mut backoff = 5u64;
         loop {
-            match self.api.poll(50).await {
+            match self.api().poll(50).await {
                 Ok(resp) => {
                     backoff = 5;
+                    if resp.settings.renew_cert {
+                        self.renew_certificate().await;
+                    }
                     if resp.settings.scan_interval_minutes > 0 {
                         self.scan_interval.store(resp.settings.scan_interval_minutes, Ordering::Relaxed);
                     }
@@ -79,7 +118,7 @@ impl Agent {
     async fn scan_and_report(&self, refresh: bool) -> Result<Inventory> {
         let _g = self.work.lock().await;
         let inv = self.inventory(refresh).await?;
-        self.api.inventory(&inv).await?;
+        self.api().inventory(&inv).await?;
         tracing::info!(packages = inv.packages.len(), updates = inv.updates.len(), reboot = inv.reboot_required, "inventaire envoyé");
         Ok(inv)
     }
@@ -103,8 +142,13 @@ impl Agent {
     async fn send_result(&self, id: i64, res: &JobResult) {
         let mut delay = 5;
         for _ in 0..30 {
-            match self.api.job_result(id, res).await {
+            match self.api().job_result(id, res).await {
                 Ok(()) => return,
+                // Job annulé/clôturé ou inconnu côté serveur : inutile d'insister.
+                Err(e) if matches!(crate::client::http_status(&e), Some(404) | Some(409)) => {
+                    tracing::info!(job = id, "résultat refusé par le serveur : {e:#}");
+                    return;
+                }
                 Err(e) => {
                     tracing::warn!(job = id, "envoi du résultat: {e:#} (nouvel essai dans {delay}s)");
                     tokio::time::sleep(Duration::from_secs(delay)).await;
@@ -116,7 +160,7 @@ impl Agent {
     }
 
     async fn execute(&self, job: Job) {
-        match self.api.job_start(job.id).await {
+        match self.api().job_start(job.id).await {
             Ok(true) => {}
             Ok(false) => {
                 tracing::info!(job = job.id, "job annulé côté serveur");

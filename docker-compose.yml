@@ -17,6 +17,16 @@ services:
       # HOMEOSTAT_WEB__TLS: "off"            # derrière un reverse proxy TLS
       # HOMEOSTAT_NOTIFY__WEBHOOK_URL: "https://hooks.example/..."
       TZ: "Europe/Paris"
+    # Durcissement : utilisateur non-root (image), aucune capacité Linux, pas
+    # d'élévation de privilèges, système de fichiers en lecture seule hors /data.
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    pids_limit: 256
     volumes:
       - homeostat-data:/data
       # Configuration complète optionnelle (LDAP, OIDC…) :

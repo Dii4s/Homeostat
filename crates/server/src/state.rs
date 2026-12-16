@@ -17,6 +17,10 @@ pub struct AppState {
     pub wakeups: Wakeups,
     pub http: reqwest::Client,
     pub started_at: chrono::DateTime<chrono::Utc>,
+    /// Anti-bruteforce (connexion, enrôlement).
+    pub guards: crate::security::Guards,
+    /// Reverse proxies autorisés à fournir X-Forwarded-*.
+    pub proxies: crate::security::TrustedProxies,
 }
 
 /// Réveil des long-polls agents quand un job est créé.

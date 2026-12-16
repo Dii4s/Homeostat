@@ -184,7 +184,7 @@ d'installation : `homeostat-server info` l'affiche aussi en CLI.
 
 1. Un opérateur crée le host dans l'UI (**Hosts → Ajouter**, nom + **Debian/Windows** + groupe).
    Le serveur génère un **jeton aléatoire 192 bits**, n'en stocke que le **SHA-256**, valable
-   `enroll_token_hours` (72 h par défaut), **à usage unique**.
+   `enroll_token_hours` (24 h par défaut), **à usage unique**.
 2. L'UI affiche une commande prête à copier :
    * **Debian** : `curl -k --pinnedpubkey 'sha256//<clé publique 7171>' https://srv:7171/install.sh | sudo bash -s -- …`
      → `curl` refuse la connexion si la clé publique du serveur ne correspond pas (anti-MITM
@@ -198,14 +198,40 @@ d'installation : `homeostat-server info` l'affiche aussi en CLI.
    3. envoie une **CSR** + le jeton + son OS à `POST /api/v1/enroll` en TLS vérifié contre la CA épinglée ;
 4. Le serveur vérifie le jeton (hash, expiration) et que **l'OS déclaré dans l'UI correspond**,
    signe la CSR (CN = **UUID du host**, EKU `clientAuth`, validité `cert_days`), enregistre
-   l'**empreinte du certificat** et invalide le jeton. Un premier **scan** est mis en file.
+   l'**empreinte du certificat** et invalide le jeton **de façon atomique** (`UPDATE … WHERE
+   enroll_token_hash = ?` : deux enrôlements simultanés avec le même jeton ne peuvent pas réussir).
+   Un premier **scan** est mis en file.
+5. L'agent vérifie que la CA renvoyée est **identique à la CA épinglée**, puis écrit clé,
+   certificat, CA et config **directement en 0600** (fichier temporaire + renommage atomique).
+
+Protections de l'enrôlement (route non authentifiée) :
+
+* corps limité à **64 Kio** (le reste de l'API agents : 64 Mio, après authentification mTLS) ;
+* **10 jetons invalides / 15 min par IP** → blocage `429` pendant `lockout_minutes` (audit `enroll.locked`) ;
+* le jeton est passé à l'agent par la variable **`HOMEOSTAT_ENROLL_TOKEN`** (scripts d'installation),
+  donc absent de la liste des processus de l'agent.
+
+### 5.2 bis Renouvellement des certificats agents
+
+* Validité par défaut **365 jours** (`agents.cert_days`, avertissement au démarrage au-delà de 825).
+* Au **dernier tiers** de la validité, la réponse de long-poll porte `settings.renew_cert = true`.
+  L'agent génère une **nouvelle clé** localement et appelle `POST /api/v1/renew` (authentifié par
+  son certificat actuel).
+* Le serveur enregistre le nouveau certificat et garde l'ancien dans `cert_fingerprint_prev` :
+  les deux sont acceptés **jusqu'à la première requête avec le nouveau**, qui révoque l'ancien.
+  Si la réponse est perdue, l'agent continue avec l'ancien et le serveur redemande le renouvellement.
+* Côté agent, la nouvelle paire est écrite en `agent.key.new` puis `agent.crt.new` (marqueur de
+  paire complète) avant renommage ; un arrêt à n'importe quel moment est rattrapé au démarrage.
+  Le client mTLS est remplacé à chaud, sans redémarrage du service.
 
 ### 5.3 Authentification des requêtes agents
 
 * Le port 7171 demande un certificat client (`WebPkiClientVerifier` avec
   `allow_unauthenticated` pour que `/enroll`, `/ca`, `/install.*` restent accessibles).
 * Chaque requête de l'API agents exige un certificat client dont l'**empreinte SHA-256** correspond
-  à un host `active` en base. **Supprimer un host révoque donc instantanément son agent** (403),
+  à un host `active` en base (certificat courant, ou précédent pendant un renouvellement).
+  Un job ne peut être démarré/clôturé que par **son** host, et un résultat n'est accepté que pour
+  un job encore `sent`/`running` (sinon `409`, que l'agent ne retente pas). **Supprimer un host révoque donc instantanément son agent** (403),
   sans CRL. Réenrôler (`Réenrôler` dans l'UI + `--force`) remplace l'empreinte.
 * Côté agent, le vérificateur valide la chaîne vers la **seule CA épinglée** (pas les CA système).
   Par défaut (`relaxed_hostname_check = true`) un nom ne figurant pas dans les SAN est toléré,
@@ -214,14 +240,40 @@ d'installation : `homeostat-server info` l'affiche aussi en CLI.
 
 ### 5.4 Interface web
 
-* Mots de passe locaux : **argon2id** (sel aléatoire), longueur minimale 10.
-* Session : jeton aléatoire 256 bits en cookie `HttpOnly`, `SameSite=Lax`, `Secure` (si TLS) ;
-  seul son SHA-256 est stocké. Durée `session_hours`.
+* Mots de passe locaux : **argon2id** (sel aléatoire). Politique : **≥ 12 caractères**, ne contient
+  pas l'identifiant, ≥ 5 caractères distincts, liste de mots de passe courants refusée.
+  Changer son mot de passe **déconnecte ses autres sessions** ; pour `admin`, supprime le fichier
+  `initial-admin-password`.
+* Session : jeton aléatoire 256 bits en cookie `__Host-homeostat_session` (`HttpOnly`, `Secure`,
+  `SameSite=Lax`, `Path=/`, préfixe `__Host-` = non posable par un sous-domaine) ; seul son SHA-256
+  est stocké. Durée maximale `session_hours`, **déconnexion après `session_idle_minutes`
+  d'inactivité** (60 min). Les rafraîchissements automatiques de l'UI sans action de l'utilisateur
+  depuis 1 min portent `X-Homeostat-Background: 1` et ne prolongent pas la session.
 * **CSRF** : jeton de session renvoyé à la connexion, exigé dans `X-CSRF-Token` pour toute
-  requête non-GET.
-* En-têtes : CSP stricte (aucun script inline), `X-Frame-Options: DENY`, `nosniff`,
-  `Referrer-Policy: same-origin`. Toutes les valeurs dynamiques de l'UI sont échappées.
-* Échec de connexion : délai de 700 ms + entrée d'audit `login.failed` (avec IP).
+  requête non-GET (comparaison en temps constant).
+* **Anti-bruteforce** (en mémoire, fenêtre de 15 min, blocage `lockout_minutes`, réponse `429`) :
+  `login_max_failures` (5) échecs par **compte + IP**, ×4 par **IP**, ×10 par **compte** toutes IP
+  confondues (attaque distribuée). Audit `login.failed` / `login.locked`.
+* **Anti-énumération** : un Argon2 factice est calculé pour un compte inexistant, même message et
+  durée comparable ; délai aléatoire 300–700 ms sur échec.
+* **Reverse proxy** : `X-Forwarded-For/-Proto/-Host` ne sont lus **que** si la connexion vient d'une
+  adresse de `web.trusted_proxies` (IP ou CIDR). Sinon l'IP enregistrée est celle de la connexion
+  (un client ne peut pas falsifier son IP dans l'audit ni contourner le blocage).
+* En-têtes : CSP stricte (`script-src 'self'`, `object-src 'none'`, `base-uri 'none'`,
+  `form-action 'self'`, `frame-ancestors 'none'`), **HSTS** (si TLS), `Permissions-Policy`,
+  `Cross-Origin-Opener-Policy` / `-Resource-Policy: same-origin`, `X-Frame-Options: DENY`,
+  `nosniff`, `Referrer-Policy: same-origin`, **`Cache-Control: no-store`** sur toute l'API.
+  Toutes les valeurs dynamiques de l'UI sont échappées. Corps de requête API limité à 1 Mio.
+
+### 5.4 bis Couche réseau (7171 et 7272)
+
+* Poignée de main TLS : 15 s max ; **en-têtes HTTP : 20 s max** (anti-slowloris).
+* Plafond de connexions simultanées : `web.max_connections` (1024) et `agents.max_connections`
+  (20 000, un long-poll par agent) ; au-delà, connexion fermée immédiatement (avertissement journalisé).
+* HTTP/2 : 64 flux simultanés par connexion.
+* **Avertissements au démarrage** pour toute configuration à risque : LDAP sans TLS ou sans
+  vérification de certificat, UI en HTTP sans proxy de confiance, cookies non `Secure`,
+  `initial-admin-password` encore présent, certificats agents > 825 jours.
 
 ### 5.5 RBAC
 
@@ -452,6 +504,12 @@ Hors `/api` : `/auth/oidc/login`, `/auth/oidc/callback`, `/healthz`, `/install.s
 
 Les trois méthodes peuvent être actives simultanément.
 
+### 11.0 OIDC : protections du flux
+
+* `state` (192 bits) **lié au navigateur** par un cookie `homeostat_oidc` (`HttpOnly`, chemin
+  `/auth/oidc`, 10 min) : un lien de callback forgé par un tiers est refusé (« login CSRF »).
+* `state` à usage unique et valable **10 min**, `nonce` vérifié, PKCE S256, `iss`/`aud`/`exp` contrôlés.
+
 ### 11.1 Comptes locaux
 
 * Au **premier démarrage**, le compte `admin` est créé avec `auth.local.initial_admin_password`
@@ -628,9 +686,14 @@ docker compose logs homeostat | grep "mot de passe initial"
 * `HEALTHCHECK` intégré (`homeostat-server healthcheck`).
 * Configuration avancée : monter un `server.toml` en lecture seule sur `/etc/homeostat/server.toml`
   ou utiliser les variables `HOMEOSTAT_*`.
-* Derrière un reverse proxy TLS (Traefik, Caddy, Nginx) : `HOMEOSTAT_WEB__TLS=off` et
-  `HOMEOSTAT_SERVER__PUBLIC_URL=https://patch.corp.lan`. **Le port 7171 ne doit pas être
-  terminé par le proxy** (mTLS de bout en bout) : publiez-le directement ou en TCP passthrough.
+* Conteneur durci dans `docker-compose.yml` : `no-new-privileges`, **toutes les capacités
+  Linux retirées** (`cap_drop: ALL`, ports > 1024), **système de fichiers en lecture seule**
+  hors `/data` et d'un `tmpfs` `/tmp`, `pids_limit`.
+* Derrière un reverse proxy TLS (Traefik, Caddy, Nginx) : `HOMEOSTAT_WEB__TLS=off`,
+  `HOMEOSTAT_SERVER__PUBLIC_URL=https://patch.corp.lan`, `HOMEOSTAT_WEB__SECURE_COOKIES=true`
+  et l'IP du proxy dans `HOMEOSTAT_WEB__TRUSTED_PROXIES='["172.18.0.0/16"]'`. **Le port 7171 ne
+  doit pas être terminé par le proxy** (mTLS de bout en bout) : publiez-le directement ou en TCP
+  passthrough.
 
 ---
 
@@ -721,7 +784,7 @@ Sauvegarde à chaud cohérente : `sqlite3 homeostat.db ".backup /sauvegarde/home
 |---|---|
 | Agent « empreinte de la CA inattendue » | Mauvais serveur, proxy TLS intercepteur, ou CA régénérée : vérifier `homeostat-server info` |
 | Agent `403 agent inconnu ou révoqué` | Host supprimé ou réenrôlé ailleurs : *Réenrôler* et relancer la commande |
-| Agent `jeton d'enrôlement expiré/invalide` | Jeton déjà utilisé ou > 72 h : *Réenrôler* pour en générer un nouveau |
+| Agent `jeton d'enrôlement expiré/invalide` | Jeton déjà utilisé ou > 24 h (`enroll_token_hours`) : *Réenrôler* pour en générer un nouveau |
 | `curl: (90) SSL: public key does not match pinned public key` | La commande vient d'un autre serveur, ou `server.key` a changé : régénérer la commande dans l'UI |
 | Host « Hors ligne » | `systemctl status homeostat-agent` / service Windows ; pare-feu sur 7171 ; `public_host` résolu depuis l'agent ? |
 | Debian : `apt-get update a échoué` (avertissement) | Dépôt injoignable/clé GPG : voir le journal du job, `apt-get update` à la main |
@@ -740,6 +803,11 @@ Diagnostic agent hors serveur : `homeostat-agent inventory --refresh` (JSON comp
 
 Limites actuelles :
 
+* Le blocage anti-bruteforce est **en mémoire** : remis à zéro au redémarrage du serveur.
+* Pas encore d'**authentification à deux facteurs** pour les comptes locaux (utiliser OIDC avec MFA
+  côté fournisseur d'identité pour les comptes à privilèges).
+* La CA interne n'a pas de rotation automatique (validité 20 ans) ; la révocation reste par
+  suppression du host (pas de CRL/OCSP, inutile avec la liste blanche d'empreintes).
 * Agents **amd64** uniquement dans les artefacts (le code compile pour arm64 : ajouter la cible au build).
 * Pas d'auto-mise à jour des agents (redéployer le `.deb` / relancer la commande Windows).
 * Pas de pré/post-scripts (ex. vider un nœud de cluster avant patch).

@@ -37,11 +37,11 @@ pub struct NewUser {
 pub async fn create(State(st): State<Shared>, u: CurrentUser, Json(n): Json<NewUser>) -> ApiResult<Json<Value>> {
     u.require(Role::Admin)?;
     let username = n.username.trim();
-    if username.is_empty() || username.contains(char::is_whitespace) {
-        return Err(ApiError::bad("identifiant invalide"));
+    if username.is_empty() || username.chars().count() > 64 || !username.chars().all(|c| c.is_alphanumeric() || "._-@".contains(c)) {
+        return Err(ApiError::bad("identifiant invalide (lettres, chiffres, . _ - @ ; 64 caractères max.)"));
     }
     Role::parse(&n.role).ok_or_else(|| ApiError::bad("rôle invalide"))?;
-    check_password_strength(&n.password)?;
+    check_password_strength(&n.password, username)?;
     let id: i64 = sqlx::query_scalar(
         "INSERT INTO users (username, display_name, password_hash, source, role) VALUES (?,?,?,'local',?) RETURNING id",
     )
@@ -79,6 +79,7 @@ pub async fn update(State(st): State<Shared>, u: CurrentUser, Path(id): Path<i64
     if let Some(r) = &p.role {
         Role::parse(r).ok_or_else(|| ApiError::bad("rôle invalide"))?;
         sqlx::query("UPDATE users SET role = ? WHERE id = ?").bind(r).bind(id).execute(&st.db).await?;
+        db::audit(&st.db, &u.username, "user.role", &username, format!("rôle={r}")).await;
     }
     if let Some(d) = p.disabled {
         sqlx::query("UPDATE users SET disabled = ? WHERE id = ?").bind(d as i64).bind(id).execute(&st.db).await?;
@@ -90,7 +91,7 @@ pub async fn update(State(st): State<Shared>, u: CurrentUser, Path(id): Path<i64
         if source != "local" {
             return Err(ApiError::bad("le mot de passe d'un compte LDAP/OIDC se gère dans l'annuaire"));
         }
-        check_password_strength(pw)?;
+        check_password_strength(pw, &username)?;
         sqlx::query("UPDATE users SET password_hash = ? WHERE id = ?").bind(hash_password(pw)?).bind(id).execute(&st.db).await?;
         sqlx::query("DELETE FROM sessions WHERE user_id = ? AND user_id <> ?").bind(id).bind(u.id).execute(&st.db).await?;
     }
@@ -127,8 +128,20 @@ pub async fn change_password(State(st): State<Shared>, u: CurrentUser, Json(p): 
     if !hash.map(|h| verify_password(&p.current, &h)).unwrap_or(false) {
         return Err(ApiError::bad("mot de passe actuel incorrect"));
     }
-    check_password_strength(&p.new)?;
+    check_password_strength(&p.new, &u.username)?;
+    if p.new == p.current {
+        return Err(ApiError::bad("le nouveau mot de passe doit être différent de l'actuel"));
+    }
     sqlx::query("UPDATE users SET password_hash = ? WHERE id = ?").bind(hash_password(&p.new)?).bind(u.id).execute(&st.db).await?;
+    // Déconnecte les autres sessions de ce compte (la session courante est identifiée par son jeton CSRF).
+    sqlx::query("DELETE FROM sessions WHERE user_id = ? AND csrf <> ?").bind(u.id).bind(&u.csrf).execute(&st.db).await?;
+    // Le fichier du mot de passe initial n'a plus de raison d'exister.
+    if u.username == "admin" {
+        let f = st.cfg.server.data_dir.join("initial-admin-password");
+        if f.exists() && std::fs::remove_file(&f).is_ok() {
+            tracing::info!("{} supprimé après changement du mot de passe admin", f.display());
+        }
+    }
     db::audit(&st.db, &u.username, "user.password", &u.username, "").await;
     Ok(StatusCode::NO_CONTENT)
 }

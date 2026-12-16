@@ -101,7 +101,7 @@ L'installation crée l'utilisateur système, les répertoires et le service `hom
 
 ### 3. Ajouter les machines
 
-**Hosts → Ajouter un host** → nom, **Debian** ou **Windows**, groupe éventuel. L'interface affiche une commande prête à copier, avec un jeton à usage unique valable 72 h.
+**Hosts → Ajouter un host** → nom, **Debian** ou **Windows**, groupe éventuel. L'interface affiche une commande prête à copier, avec un jeton à usage unique valable 24 h.
 
 | Système | Où lancer la commande |
 |---|---|

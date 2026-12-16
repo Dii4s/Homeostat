@@ -76,6 +76,17 @@ pub struct WebSection {
     pub session_hours: i64,
     /// Ajoute l'attribut Secure aux cookies (auto si TLS actif).
     pub secure_cookies: Option<bool>,
+    /// Déconnexion après N minutes sans action de l'utilisateur (0 = désactivé).
+    pub session_idle_minutes: i64,
+    /// Reverse proxies de confiance (IP ou CIDR) : seuls eux peuvent fournir
+    /// X-Forwarded-For / -Proto / -Host. Vide = en-têtes ignorés.
+    pub trusted_proxies: Vec<String>,
+    /// Échecs de connexion tolérés (par compte + IP) avant blocage temporaire.
+    pub login_max_failures: u32,
+    /// Durée du blocage après trop d'échecs (minutes).
+    pub lockout_minutes: i64,
+    /// Connexions simultanées maximales sur le port web.
+    pub max_connections: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -105,6 +116,8 @@ pub struct AgentsSection {
     pub cert_days: i64,
     /// Délai minimal avant de relancer un patch automatique après un échec (minutes).
     pub retry_after_failure_minutes: i64,
+    /// Connexions simultanées maximales sur le port agents (≈ 1 par agent en long-poll).
+    pub max_connections: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -193,6 +206,11 @@ impl Default for WebSection {
             key_file: None,
             session_hours: 12,
             secure_cookies: None,
+            session_idle_minutes: 60,
+            trusted_proxies: vec![],
+            login_max_failures: 5,
+            lockout_minutes: 15,
+            max_connections: 1024,
         }
     }
 }
@@ -212,11 +230,12 @@ impl Default for LogSection {
 impl Default for AgentsSection {
     fn default() -> Self {
         Self {
-            enroll_token_hours: 72,
+            enroll_token_hours: 24,
             offline_after_secs: 180,
             job_timeout_minutes: 240,
-            cert_days: 3650,
+            cert_days: 365,
             retry_after_failure_minutes: 60,
+            max_connections: 20000,
         }
     }
 }

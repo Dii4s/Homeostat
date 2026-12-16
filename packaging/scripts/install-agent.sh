@@ -69,7 +69,8 @@ UNIT
 fi
 
 log "enrôlement auprès du serveur"
-/usr/bin/homeostat-agent enroll --force --server "$SERVER" --token "$TOKEN" --ca-fingerprint "$CAFP"
+# Jeton passé par variable d'environnement : absent de la liste des processus.
+HOMEOSTAT_ENROLL_TOKEN="$TOKEN" /usr/bin/homeostat-agent enroll --force --server "$SERVER" --ca-fingerprint "$CAFP"
 
 systemctl enable homeostat-agent >/dev/null 2>&1 || true
 systemctl restart homeostat-agent

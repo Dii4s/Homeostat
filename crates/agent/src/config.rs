@@ -91,22 +91,64 @@ impl AgentConfig {
             std::fs::create_dir_all(p)?;
         }
         let body = format!("# Homeostat agent — généré automatiquement\n{}", toml::to_string_pretty(self)?);
-        std::fs::write(path, body)?;
-        restrict(path);
-        Ok(())
+        write_private(path, body.as_bytes())
     }
 }
 
-/// Restreint les droits d'un fichier sensible (0600 sous Unix ; héritage
-/// de C:\ProgramData\Homeostat, verrouillé par l'installeur, sous Windows).
-pub fn restrict(path: &Path) {
+/// Écrit un fichier sensible de façon atomique (fichier temporaire + renommage),
+/// créé d'emblée en 0600 sous Unix : jamais lisible par un autre compte, même brièvement.
+pub fn write_private(path: &Path, data: &[u8]) -> anyhow::Result<()> {
+    use std::io::Write;
+    let tmp = path.with_extension(format!("{}.tmp", path.extension().and_then(|e| e.to_str()).unwrap_or("f")));
+    let _ = std::fs::remove_file(&tmp);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(&tmp).with_context(|| format!("création de {}", tmp.display()))?;
+    f.write_all(data)?;
+    f.sync_all()?;
+    drop(f);
+    std::fs::rename(&tmp, path).with_context(|| format!("remplacement de {}", path.display()))?;
+    Ok(())
+}
+
+/// Verrouille les droits des répertoires et fichiers de l'agent (à chaque démarrage :
+/// corrige une installation manuelle ou des droits modifiés depuis).
+pub fn lock_down(paths: &Paths) {
+    let _ = std::fs::create_dir_all(&paths.data);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        let set = |p: &Path, mode: u32| {
+            if p.exists() {
+                if let Err(e) = std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)) {
+                    tracing::warn!("droits de {} : {e}", p.display());
+                }
+            }
+        };
+        set(&paths.data, 0o700);
+        set(&paths.logs, 0o750);
+        set(&paths.config, 0o600);
+        set(&paths.key(), 0o600);
+        set(&paths.tmp(), 0o700);
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        let _ = path;
+        // C:\ProgramData\Homeostat : SYSTEM et Administrateurs uniquement, sans héritage
+        // (le dossier contient la clé privée, la config et les scripts exécutés en SYSTEM).
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        let out = std::process::Command::new(format!(r"{root}\System32\icacls.exe"))
+            .arg(&paths.data)
+            .args(["/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F", "/Q"])
+            .output();
+        match out {
+            Ok(o) if o.status.success() => {}
+            Ok(o) => tracing::warn!("icacls {} : code {:?}", paths.data.display(), o.status.code()),
+            Err(e) => tracing::warn!("icacls {} : {e}", paths.data.display()),
+        }
     }
 }

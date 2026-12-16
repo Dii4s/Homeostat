@@ -140,6 +140,13 @@ async fn evaluate_policies(st: &Shared) -> anyhow::Result<()> {
 async fn cleanup(st: &Shared) -> anyhow::Result<()> {
     let now = Utc::now();
     sqlx::query("DELETE FROM sessions WHERE expires_at < ?").bind(db::now()).execute(&st.db).await?;
+    if st.cfg.web.session_idle_minutes > 0 {
+        sqlx::query("DELETE FROM sessions WHERE last_used < ?")
+            .bind(db::fmt(now - Duration::minutes(st.cfg.web.session_idle_minutes)))
+            .execute(&st.db)
+            .await?;
+    }
+    st.guards.purge();
     sqlx::query("DELETE FROM oidc_states WHERE created_at < ?")
         .bind(db::fmt(now - Duration::minutes(15)))
         .execute(&st.db)

@@ -19,7 +19,27 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-pub const SESSION_COOKIE: &str = "pw_session";
+/// Cookie de session. Préfixe `__Host-` quand il est Secure : le navigateur refuse alors
+/// qu'il soit posé par un sous-domaine ou sur un autre chemin.
+pub fn session_cookie_name(st: &AppState) -> &'static str {
+    if st.cfg.secure_cookies() {
+        "__Host-homeostat_session"
+    } else {
+        "homeostat_session"
+    }
+}
+
+/// Cookie liant le flux OIDC au navigateur qui l'a lancé (anti « login CSRF »).
+const OIDC_COOKIE: &str = "homeostat_oidc";
+
+/// En-tête posé par l'interface pour les rafraîchissements automatiques :
+/// ils ne comptent pas comme une activité de l'utilisateur.
+const BACKGROUND_HEADER: &str = "x-homeostat-background";
+
+/// Empreinte Argon2 factice : vérifiée quand le compte n'existe pas, pour que la
+/// durée de réponse ne révèle pas l'existence d'un identifiant.
+static DUMMY_HASH: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| hash_password("homeostat-dummy-password").unwrap_or_default());
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Role {
@@ -79,6 +99,14 @@ fn sha256_hex(s: &str) -> String {
     hex::encode(Sha256::digest(s.as_bytes()))
 }
 
+/// Comparaison en temps constant (jetons CSRF / state).
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
 pub fn hash_password(pw: &str) -> anyhow::Result<String> {
     let salt = SaltString::generate(&mut OsRng);
     Ok(Argon2::default().hash_password(pw.as_bytes(), &salt).map_err(|e| anyhow::anyhow!("{e}"))?.to_string())
@@ -88,11 +116,11 @@ pub fn verify_password(pw: &str, hash: &str) -> bool {
     PasswordHash::new(hash).map(|h| Argon2::default().verify_password(pw.as_bytes(), &h).is_ok()).unwrap_or(false)
 }
 
-pub fn check_password_strength(pw: &str) -> ApiResult<()> {
-    if pw.chars().count() < 10 {
-        return Err(ApiError::bad("le mot de passe doit contenir au moins 10 caractères"));
+pub fn check_password_strength(pw: &str, username: &str) -> ApiResult<()> {
+    match crate::security::password_problem(pw, username) {
+        Some(p) => Err(ApiError::bad(p)),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 impl FromRequestParts<Shared> for CurrentUser {
@@ -100,25 +128,36 @@ impl FromRequestParts<Shared> for CurrentUser {
 
     async fn from_request_parts(parts: &mut Parts, st: &Shared) -> Result<Self, Self::Rejection> {
         let jar = CookieJar::from_headers(&parts.headers);
-        let token = jar.get(SESSION_COOKIE).map(|c| c.value().to_string()).ok_or_else(ApiError::unauthorized)?;
-        let row: Option<(i64, String, String, String, String, String, String, i64)> = sqlx::query_as(
-            "SELECT u.id, u.username, u.display_name, u.source, u.role, s.csrf, s.expires_at, u.disabled
+        let token = jar.get(session_cookie_name(st)).map(|c| c.value().to_string()).ok_or_else(ApiError::unauthorized)?;
+        let token_hash = sha256_hex(&token);
+        let row: Option<(i64, String, String, String, String, String, String, Option<String>, i64)> = sqlx::query_as(
+            "SELECT u.id, u.username, u.display_name, u.source, u.role, s.csrf, s.expires_at, s.last_used, u.disabled
              FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?",
         )
-        .bind(sha256_hex(&token))
+        .bind(&token_hash)
         .fetch_optional(&st.db)
         .await?;
-        let Some((id, username, display_name, source, role, csrf, expires, disabled)) = row else {
+        let Some((id, username, display_name, source, role, csrf, expires, last_used, disabled)) = row else {
             return Err(ApiError::unauthorized());
         };
-        if disabled != 0 || db::parse(&expires).map(|e| e < Utc::now()).unwrap_or(true) {
+        let now = Utc::now();
+        let last = last_used.as_deref().and_then(db::parse);
+        let idle = st.cfg.web.session_idle_minutes;
+        let idle_expired = idle > 0 && last.map(|l| now - l > Duration::minutes(idle)).unwrap_or(false);
+        if disabled != 0 || idle_expired || db::parse(&expires).map(|e| e < now).unwrap_or(true) {
+            sqlx::query("DELETE FROM sessions WHERE token_hash = ?").bind(&token_hash).execute(&st.db).await?;
             return Err(ApiError::unauthorized());
         }
         if parts.method != Method::GET && parts.method != Method::HEAD {
             let sent = parts.headers.get("x-csrf-token").and_then(|v| v.to_str().ok()).unwrap_or("");
-            if sent != csrf {
+            if !constant_time_eq(sent.as_bytes(), csrf.as_bytes()) {
                 return Err(ApiError(StatusCode::FORBIDDEN, "jeton CSRF invalide".into()));
             }
+        }
+        // Activité réelle : prolonge la session (écriture au plus toutes les 30 s).
+        let background = parts.headers.contains_key(BACKGROUND_HEADER);
+        if !background && last.map(|l| now - l > Duration::seconds(30)).unwrap_or(true) {
+            sqlx::query("UPDATE sessions SET last_used = ? WHERE token_hash = ?").bind(db::fmt(now)).bind(&token_hash).execute(&st.db).await?;
         }
         Ok(CurrentUser { id, username, display_name, source, role, csrf })
     }
@@ -128,12 +167,13 @@ async fn create_session(st: &AppState, user_id: i64) -> ApiResult<(String, Strin
     let token = random_token(32);
     let csrf = random_token(24);
     let now = Utc::now();
-    sqlx::query("INSERT INTO sessions (token_hash, user_id, csrf, created_at, expires_at) VALUES (?,?,?,?,?)")
+    sqlx::query("INSERT INTO sessions (token_hash, user_id, csrf, created_at, expires_at, last_used) VALUES (?,?,?,?,?,?)")
         .bind(sha256_hex(&token))
         .bind(user_id)
         .bind(&csrf)
         .bind(db::fmt(now))
         .bind(db::fmt(now + Duration::hours(st.cfg.web.session_hours)))
+        .bind(db::fmt(now))
         .execute(&st.db)
         .await?;
     sqlx::query("UPDATE users SET last_login = ? WHERE id = ?").bind(db::now()).bind(user_id).execute(&st.db).await?;
@@ -141,7 +181,7 @@ async fn create_session(st: &AppState, user_id: i64) -> ApiResult<(String, Strin
 }
 
 fn session_cookie(st: &AppState, token: String) -> Cookie<'static> {
-    Cookie::build((SESSION_COOKIE, token))
+    Cookie::build((session_cookie_name(st), token))
         .http_only(true)
         .same_site(SameSite::Lax)
         .secure(st.cfg.secure_cookies())
@@ -176,12 +216,31 @@ pub struct LoginReq {
 pub async fn login(
     State(st): State<Shared>,
     jar: CookieJar,
+    headers: HeaderMap,
     axum::Extension(addr): axum::Extension<ClientAddr>,
     Json(req): Json<LoginReq>,
 ) -> ApiResult<(CookieJar, Json<CurrentUser>)> {
     let username = req.username.trim().to_string();
     if username.is_empty() || req.password.is_empty() {
         return Err(ApiError::bad("identifiant et mot de passe requis"));
+    }
+    if username.chars().count() > 128 || req.password.chars().count() > 256 {
+        return Err(ApiError::bad("identifiant ou mot de passe trop long"));
+    }
+    let ip = st.proxies.client_ip(addr.0, &headers);
+    let user_key = username.to_lowercase();
+    let user_ip_key = format!("{user_key}|{ip}");
+    let g = &st.guards;
+    let wait = [g.login_user_ip.blocked(&user_ip_key), g.login_ip.blocked(&ip.to_string()), g.login_user.blocked(&user_key)]
+        .into_iter()
+        .flatten()
+        .max();
+    if let Some(secs) = wait {
+        tracing::warn!(user = %username, %ip, "connexion refusée : trop de tentatives");
+        return Err(ApiError(
+            StatusCode::TOO_MANY_REQUESTS,
+            format!("trop de tentatives échouées, réessayez dans {} min", secs.div_ceil(60)),
+        ));
     }
     let existing: Option<(i64, Option<String>, String, i64)> =
         sqlx::query_as("SELECT id, password_hash, source, disabled FROM users WHERE username = ?")
@@ -191,13 +250,16 @@ pub async fn login(
 
     let mut user_id: Option<i64> = None;
     let mut method = "local";
-    if let Some((id, hash, source, disabled)) = &existing {
-        if source == "local"
-            && st.cfg.auth.local.enabled
-            && *disabled == 0
-            && hash.as_deref().map(|h| verify_password(&req.password, h)).unwrap_or(false)
-        {
-            user_id = Some(*id);
+    match &existing {
+        Some((id, Some(hash), source, disabled)) if source == "local" && st.cfg.auth.local.enabled => {
+            // Vérification toujours effectuée (même compte désactivé) : durée constante.
+            if verify_password(&req.password, hash) && *disabled == 0 {
+                user_id = Some(*id);
+            }
+        }
+        // Compte inconnu ou non local : calcul Argon2 factice pour ne pas révéler son existence.
+        _ => {
+            let _ = verify_password(&req.password, &DUMMY_HASH);
         }
     }
     let local_owned = matches!(&existing, Some((_, _, s, _)) if s == "local");
@@ -212,13 +274,19 @@ pub async fn login(
         }
     }
     let Some(uid) = user_id else {
-        tracing::warn!(user = %username, ip = %addr.0.ip(), "échec de connexion");
-        db::audit(&st.db, &username, "login.failed", "", format!("ip={}", addr.0.ip())).await;
-        tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+        tracing::warn!(user = %username, %ip, "échec de connexion");
+        db::audit(&st.db, &username, "login.failed", "", format!("ip={ip}")).await;
+        let locked = [g.login_user_ip.fail(&user_ip_key), g.login_ip.fail(&ip.to_string()), g.login_user.fail(&user_key)];
+        if locked.iter().any(|l| *l) {
+            tracing::warn!(user = %username, %ip, "SÉCURITÉ : blocage temporaire après échecs de connexion répétés");
+            db::audit(&st.db, "system", "login.locked", &username, format!("ip={ip}")).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(300 + (rand::random::<u64>() % 400))).await;
         return Err(ApiError(StatusCode::UNAUTHORIZED, "identifiants invalides".into()));
     };
+    g.login_user_ip.reset(&user_ip_key);
     let (token, csrf) = create_session(&st, uid).await?;
-    db::audit(&st.db, &username, "login", "", format!("méthode={method} ip={}", addr.0.ip())).await;
+    db::audit(&st.db, &username, "login", "", format!("méthode={method} ip={ip}")).await;
     let user = load_user(&st, uid, csrf).await?;
     Ok((jar.add(session_cookie(&st, token)), Json(user)))
 }
@@ -230,11 +298,12 @@ async fn load_user(st: &AppState, id: i64, csrf: String) -> ApiResult<CurrentUse
 }
 
 pub async fn logout(State(st): State<Shared>, jar: CookieJar, user: CurrentUser) -> ApiResult<(CookieJar, StatusCode)> {
-    if let Some(c) = jar.get(SESSION_COOKIE) {
+    let name = session_cookie_name(&st);
+    if let Some(c) = jar.get(name) {
         sqlx::query("DELETE FROM sessions WHERE token_hash = ?").bind(sha256_hex(c.value())).execute(&st.db).await?;
     }
     db::audit(&st.db, &user.username, "logout", "", "").await;
-    Ok((jar.remove(Cookie::build(SESSION_COOKIE).path("/").build()), StatusCode::NO_CONTENT))
+    Ok((jar.remove(Cookie::build(name).path("/").build()), StatusCode::NO_CONTENT))
 }
 
 pub async fn me(user: CurrentUser) -> Json<CurrentUser> {
@@ -357,30 +426,38 @@ async fn discover(st: &AppState, cfg: &OidcAuth) -> anyhow::Result<Discovery> {
     Ok(st.http.get(url).send().await?.error_for_status()?.json().await?)
 }
 
-fn redirect_url(st: &AppState, headers: &HeaderMap) -> String {
+fn redirect_url(st: &AppState, peer: std::net::SocketAddr, headers: &HeaderMap) -> String {
     let o = &st.cfg.auth.oidc;
     if !o.redirect_url.is_empty() {
         return o.redirect_url.clone();
     }
-    format!("{}/auth/oidc/callback", public_base(st, headers))
+    format!("{}/auth/oidc/callback", public_base(st, peer, headers))
 }
 
-pub fn public_base(st: &AppState, headers: &HeaderMap) -> String {
+/// URL publique de l'interface. X-Forwarded-Host/-Proto ne sont pris en compte
+/// que s'ils viennent d'un reverse proxy de confiance (`web.trusted_proxies`).
+pub fn public_base(st: &AppState, peer: std::net::SocketAddr, headers: &HeaderMap) -> String {
     if !st.cfg.server.public_url.is_empty() {
         return st.cfg.server.public_url.trim_end_matches('/').to_string();
     }
-    let host = headers
-        .get("x-forwarded-host")
-        .or_else(|| headers.get("host"))
-        .and_then(|v| v.to_str().ok())
+    let host = st
+        .proxies
+        .forwarded(peer, headers, "x-forwarded-host")
+        .or_else(|| headers.get("host").and_then(|v| v.to_str().ok()))
+        .filter(|h| h.chars().all(|c| c.is_ascii_alphanumeric() || "-.:[]".contains(c)))
         .unwrap_or("localhost:7272");
-    let proto = headers.get("x-forwarded-proto").and_then(|v| v.to_str().ok()).unwrap_or(
+    let proto = st.proxies.forwarded(peer, headers, "x-forwarded-proto").filter(|p| *p == "http" || *p == "https").unwrap_or(
         if st.cfg.web.tls == crate::config::WebTls::Off { "http" } else { "https" },
     );
     format!("{proto}://{host}")
 }
 
-pub async fn oidc_login(State(st): State<Shared>, headers: HeaderMap) -> ApiResult<Redirect> {
+pub async fn oidc_login(
+    State(st): State<Shared>,
+    jar: CookieJar,
+    headers: HeaderMap,
+    axum::Extension(addr): axum::Extension<ClientAddr>,
+) -> ApiResult<(CookieJar, Redirect)> {
     let o = &st.cfg.auth.oidc;
     if !o.enabled {
         return Err(ApiError::not_found());
@@ -401,13 +478,22 @@ pub async fn oidc_login(State(st): State<Shared>, headers: HeaderMap) -> ApiResu
     url.query_pairs_mut()
         .append_pair("response_type", "code")
         .append_pair("client_id", &o.client_id)
-        .append_pair("redirect_uri", &redirect_url(&st, &headers))
+        .append_pair("redirect_uri", &redirect_url(&st, addr.0, &headers))
         .append_pair("scope", &o.scopes.join(" "))
         .append_pair("state", &state)
         .append_pair("nonce", &nonce)
         .append_pair("code_challenge", &challenge)
         .append_pair("code_challenge_method", "S256");
-    Ok(Redirect::to(url.as_str()))
+    // Le state est aussi posé dans un cookie du navigateur : un lien de callback
+    // forgé par un tiers (avec son propre code) sera refusé.
+    let c = Cookie::build((OIDC_COOKIE, state))
+        .http_only(true)
+        .same_site(SameSite::Lax)
+        .secure(st.cfg.secure_cookies())
+        .path("/auth/oidc")
+        .max_age(time::Duration::minutes(10))
+        .build();
+    Ok((jar.add(c), Redirect::to(url.as_str())))
 }
 
 #[derive(Deserialize)]
@@ -428,9 +514,12 @@ pub async fn oidc_callback(
     State(st): State<Shared>,
     jar: CookieJar,
     headers: HeaderMap,
+    axum::Extension(addr): axum::Extension<ClientAddr>,
     Query(q): Query<CallbackQuery>,
 ) -> Response {
-    match oidc_callback_inner(&st, &headers, q).await {
+    let browser_state = jar.get(OIDC_COOKIE).map(|c| c.value().to_string());
+    let jar = jar.remove(Cookie::build(OIDC_COOKIE).path("/auth/oidc").build());
+    match oidc_callback_inner(&st, addr.0, &headers, browser_state, q).await {
         Ok(uid) => match create_session(&st, uid).await {
             Ok((token, _)) => (jar.add(session_cookie(&st, token)), Redirect::to("/")).into_response(),
             Err(e) => e.into_response(),
@@ -446,7 +535,13 @@ fn urlencode(s: &str) -> String {
     url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
 }
 
-async fn oidc_callback_inner(st: &AppState, headers: &HeaderMap, q: CallbackQuery) -> anyhow::Result<i64> {
+async fn oidc_callback_inner(
+    st: &AppState,
+    peer: std::net::SocketAddr,
+    headers: &HeaderMap,
+    browser_state: Option<String>,
+    q: CallbackQuery,
+) -> anyhow::Result<i64> {
     let o = &st.cfg.auth.oidc;
     anyhow::ensure!(o.enabled, "OIDC désactivé");
     if let Some(e) = q.error {
@@ -454,11 +549,20 @@ async fn oidc_callback_inner(st: &AppState, headers: &HeaderMap, q: CallbackQuer
     }
     let state = q.state.ok_or_else(|| anyhow::anyhow!("state manquant"))?;
     let code = q.code.ok_or_else(|| anyhow::anyhow!("code manquant"))?;
-    let row: Option<(String, String)> = sqlx::query_as("DELETE FROM oidc_states WHERE state = ? RETURNING nonce, verifier")
-        .bind(&state)
-        .fetch_optional(&st.db)
-        .await?;
-    let (nonce, verifier) = row.ok_or_else(|| anyhow::anyhow!("state inconnu ou expiré"))?;
+    anyhow::ensure!(
+        browser_state.map(|b| constant_time_eq(b.as_bytes(), state.as_bytes())).unwrap_or(false),
+        "session de connexion SSO absente ou différente : relancez la connexion depuis la page d'accueil"
+    );
+    let row: Option<(String, String, String)> =
+        sqlx::query_as("DELETE FROM oidc_states WHERE state = ? RETURNING nonce, verifier, created_at")
+            .bind(&state)
+            .fetch_optional(&st.db)
+            .await?;
+    let (nonce, verifier, created) = row.ok_or_else(|| anyhow::anyhow!("state inconnu ou expiré"))?;
+    anyhow::ensure!(
+        db::parse(&created).map(|c| Utc::now() - c < Duration::minutes(10)).unwrap_or(false),
+        "connexion SSO expirée, recommencez"
+    );
 
     let d = discover(st, o).await?;
     let tok: TokenResponse = st
@@ -467,7 +571,7 @@ async fn oidc_callback_inner(st: &AppState, headers: &HeaderMap, q: CallbackQuer
         .form(&[
             ("grant_type", "authorization_code"),
             ("code", code.as_str()),
-            ("redirect_uri", redirect_url(st, headers).as_str()),
+            ("redirect_uri", redirect_url(st, peer, headers).as_str()),
             ("client_id", o.client_id.as_str()),
             ("client_secret", o.client_secret.as_str()),
             ("code_verifier", verifier.as_str()),

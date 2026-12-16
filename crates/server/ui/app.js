@@ -32,9 +32,15 @@ function fmtSize(n) {
   return `${(n / 1048576).toFixed(1)} Mo`;
 }
 
+// Dernière action réelle de l'utilisateur : les rafraîchissements automatiques
+// sans interaction récente ne prolongent pas la session (déconnexion après inactivité).
+let lastInput = Date.now();
+['pointerdown', 'keydown', 'wheel'].forEach(ev => addEventListener(ev, () => { lastInput = Date.now(); }, { passive: true, capture: true }));
+
 async function api(method, path, body) {
   const opts = { method, headers: {}, credentials: 'same-origin' };
   if (S.user && method !== 'GET') opts.headers['X-CSRF-Token'] = S.user.csrf;
+  if (method === 'GET' && (document.hidden || Date.now() - lastInput > 60000)) opts.headers['X-Homeostat-Background'] = '1';
   if (body !== undefined) {
     opts.headers['Content-Type'] = 'application/json';
     opts.body = JSON.stringify(body);
@@ -847,7 +853,7 @@ async function pageUsers() {
   $('#u-add').onclick = () => {
     const m = modal('Nouveau compte local', `
       <label>Identifiant<input id="n-user"></label><label>Nom affiché<input id="n-name"></label>
-      <label>Mot de passe (10 caractères min.)<input id="n-pw" type="password" autocomplete="new-password"></label>
+      <label>Mot de passe (12 caractères min.)<input id="n-pw" type="password" autocomplete="new-password"></label>
       <label>Rôle<select id="n-role">${Object.entries(ROLES).map(([k, v]) => `<option value="${k}" ${k === 'viewer' ? 'selected' : ''}>${v}</option>`).join('')}</select></label>`,
     { foot: '<button class="btn" data-close>Annuler</button><button class="btn primary" id="n-ok">Créer</button>' });
     $('#n-ok', m.root).onclick = async () => {
@@ -907,7 +913,7 @@ async function pageSettings() {
         : `<div class="alert warn">Aucun binaire agent dans ${esc(s.paths?.downloads_dir || 'downloads_dir')}. Les scripts d'installation en ont besoin (voir docs/TECHNIQUE.md).</div>`}</div>
       <div class="panel"><h2>Mon mot de passe</h2>${S.user.source === 'local' ? `
         <form id="pw-form"><label>Mot de passe actuel<input type="password" name="current" autocomplete="current-password" required></label>
-        <label>Nouveau mot de passe<input type="password" name="new" autocomplete="new-password" minlength="10" required></label>
+        <label>Nouveau mot de passe<input type="password" name="new" autocomplete="new-password" minlength="12" required></label>
         <button class="btn primary">Changer</button></form>` : '<p class="muted">Compte annuaire : mot de passe géré par LDAP / le fournisseur SSO.</p>'}</div>
     </div>
     ${s.paths ? `<div class="panel"><h2>Chemins</h2><dl class="dl"><dt>Données</dt><dd class="mono">${esc(s.paths.data_dir)}</dd>

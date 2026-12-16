@@ -22,7 +22,8 @@ use std::time::Duration as StdDuration;
 pub fn router(st: Shared) -> Router {
     Router::new()
         .route("/api/v1/ca", get(ca))
-        .route("/api/v1/enroll", post(enroll))
+        .route("/api/v1/enroll", post(enroll).layer(axum::extract::DefaultBodyLimit::max(64 * 1024)))
+        .route("/api/v1/renew", post(renew).layer(axum::extract::DefaultBodyLimit::max(64 * 1024)))
         .route("/api/v1/poll", get(poll))
         .route("/api/v1/inventory", post(inventory))
         .route("/api/v1/jobs/{id}/start", post(job_start))
@@ -41,6 +42,11 @@ pub struct AgentHost {
     pub id: String,
     pub name: String,
     pub group_id: Option<i64>,
+    /// Empreinte du certificat présenté pour cette requête.
+    pub fingerprint: String,
+    pub cert_expires_at: Option<String>,
+    /// `false` si l'agent se présente avec son certificat précédent (renouvellement non adopté).
+    pub cert_is_current: bool,
 }
 
 impl FromRequestParts<Shared> for AgentHost {
@@ -53,18 +59,27 @@ impl FromRequestParts<Shared> for AgentHost {
             .and_then(|p| p.0.clone())
             .ok_or_else(|| ApiError(StatusCode::UNAUTHORIZED, "certificat client requis".into()))?;
         let fp = pki::client_fingerprint(&der);
-        let row: Option<(String, String, Option<i64>)> =
-            sqlx::query_as("SELECT id, name, group_id FROM hosts WHERE cert_fingerprint = ? AND status = 'active'")
-                .bind(&fp)
-                .fetch_optional(&st.db)
-                .await?;
-        let Some((id, name, group_id)) = row else {
+        // Certificat courant, ou précédent pendant un renouvellement.
+        let row: Option<(String, String, Option<i64>, Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT id, name, group_id, cert_fingerprint, cert_fingerprint_prev, cert_expires_at FROM hosts
+             WHERE (cert_fingerprint = ?1 OR cert_fingerprint_prev = ?1) AND status = 'active'",
+        )
+        .bind(&fp)
+        .fetch_optional(&st.db)
+        .await?;
+        let Some((id, name, group_id, current, prev, cert_expires_at)) = row else {
             let addr = parts.extensions.get::<ClientAddr>().map(|a| a.0.to_string()).unwrap_or_default();
             tracing::warn!(%addr, fingerprint = %fp, "certificat agent inconnu ou révoqué");
             return Err(ApiError(StatusCode::FORBIDDEN, "agent inconnu ou révoqué".into()));
         };
+        if prev.is_some() && current.as_deref() == Some(fp.as_str()) {
+            // L'agent utilise son nouveau certificat : l'ancien est définitivement retiré.
+            sqlx::query("UPDATE hosts SET cert_fingerprint_prev = NULL WHERE id = ?").bind(&id).execute(&st.db).await?;
+            tracing::info!(host = %name, "certificat renouvelé en service, ancien certificat révoqué");
+        }
         sqlx::query("UPDATE hosts SET last_seen = ? WHERE id = ?").bind(db::now()).bind(&id).execute(&st.db).await?;
-        Ok(AgentHost { id, name, group_id })
+        let cert_is_current = current.as_deref() == Some(fp.as_str());
+        Ok(AgentHost { id, name, group_id, fingerprint: fp, cert_expires_at, cert_is_current })
     }
 }
 
@@ -77,13 +92,28 @@ async fn enroll(
     axum::Extension(addr): axum::Extension<ClientAddr>,
     Json(req): Json<EnrollRequest>,
 ) -> ApiResult<Json<EnrollResponse>> {
+    let ip = addr.0.ip().to_string();
+    if let Some(secs) = st.guards.enroll_ip.blocked(&ip) {
+        return Err(ApiError(
+            StatusCode::TOO_MANY_REQUESTS,
+            format!("trop de jetons invalides depuis cette adresse, réessayez dans {} min", secs.div_ceil(60)),
+        ));
+    }
+    if req.token.len() > 256 || req.hostname.len() > 253 || req.agent_version.len() > 64 {
+        return Err(ApiError::bad("requête d'enrôlement invalide"));
+    }
+    let token_hash = hash_token(&req.token);
     let row: Option<(String, String, String, Option<String>)> =
         sqlx::query_as("SELECT id, name, os, enroll_expires_at FROM hosts WHERE enroll_token_hash = ?")
-            .bind(hash_token(&req.token))
+            .bind(&token_hash)
             .fetch_optional(&st.db)
             .await?;
     let Some((id, name, os, expires)) = row else {
         tracing::warn!(addr = %addr.0, hostname = %req.hostname, "enrôlement refusé: jeton inconnu");
+        if st.guards.enroll_ip.fail(&ip) {
+            tracing::warn!(%ip, "SÉCURITÉ : enrôlement bloqué pour cette adresse (jetons invalides répétés)");
+            db::audit(&st.db, "system", "enroll.locked", "", format!("ip={ip}")).await;
+        }
         return Err(ApiError(StatusCode::FORBIDDEN, "jeton d'enrôlement invalide".into()));
     };
     if expires.as_deref().and_then(db::parse).map(|e| e < Utc::now()).unwrap_or(true) {
@@ -95,24 +125,68 @@ async fn enroll(
             req.os.as_str()
         )));
     }
-    let cert_pem = st.pki.sign_agent_csr(&req.csr_pem, &id, st.cfg.agents.cert_days)?;
-    let der = rustls_pemfile::certs(&mut cert_pem.as_bytes()).next().ok_or_else(|| anyhow::anyhow!("PEM"))?.map_err(anyhow::Error::from)?;
-    let fp = pki::client_fingerprint(&der);
-    sqlx::query(
-        "UPDATE hosts SET status = 'active', cert_fingerprint = ?, enroll_token_hash = NULL, enroll_expires_at = NULL,
-         hostname = ?, agent_version = ?, last_seen = ? WHERE id = ?",
+    let (cert_pem, fp, cert_expires) = sign(&st, &req.csr_pem, &id)?;
+    // Consommation atomique du jeton : deux enrôlements simultanés ne peuvent pas réussir.
+    let done = sqlx::query(
+        "UPDATE hosts SET status = 'active', cert_fingerprint = ?, cert_fingerprint_prev = NULL, cert_expires_at = ?,
+         enroll_token_hash = NULL, enroll_expires_at = NULL, hostname = ?, agent_version = ?, last_seen = ?
+         WHERE id = ? AND enroll_token_hash = ?",
     )
     .bind(&fp)
+    .bind(&cert_expires)
     .bind(&req.hostname)
     .bind(&req.agent_version)
     .bind(db::now())
     .bind(&id)
+    .bind(&token_hash)
     .execute(&st.db)
     .await?;
+    if done.rows_affected() != 1 {
+        return Err(ApiError(StatusCode::FORBIDDEN, "jeton d'enrôlement déjà utilisé".into()));
+    }
+    st.guards.enroll_ip.reset(&ip);
     db::audit(&st.db, "agent", "host.enrolled", &name, format!("hostname={} ip={} agent={}", req.hostname, addr.0.ip(), req.agent_version)).await;
     // Premier scan immédiat.
     let _ = policy::create_job(&st, &id, &JobKind::Scan, "system", "system").await;
     Ok(Json(EnrollResponse { host_id: id, cert_pem, ca_pem: st.pki.ca_pem.clone() }))
+}
+
+/// Signe une CSR d'agent : (certificat PEM, empreinte, fin de validité).
+fn sign(st: &Shared, csr_pem: &str, host_id: &str) -> ApiResult<(String, String, String)> {
+    let days = st.cfg.agents.cert_days.clamp(7, 3650);
+    let cert_pem = st.pki.sign_agent_csr(csr_pem, host_id, days).map_err(|e| ApiError::bad(format!("{e:#}")))?;
+    let der = rustls_pemfile::certs(&mut cert_pem.as_bytes()).next().ok_or_else(|| anyhow::anyhow!("PEM"))?.map_err(anyhow::Error::from)?;
+    let expires = db::fmt(Utc::now() + chrono::Duration::days(days));
+    Ok((cert_pem, pki::client_fingerprint(&der), expires))
+}
+
+/// Renouvellement du certificat client. Le certificat utilisé pour la requête reste
+/// accepté jusqu'à ce que l'agent se présente avec le nouveau.
+async fn renew(State(st): State<Shared>, host: AgentHost, Json(req): Json<RenewRequest>) -> ApiResult<Json<RenewResponse>> {
+    let (cert_pem, fp, expires) = sign(&st, &req.csr_pem, &host.id)?;
+    sqlx::query("UPDATE hosts SET cert_fingerprint_prev = ?, cert_fingerprint = ?, cert_expires_at = ? WHERE id = ?")
+        .bind(&host.fingerprint)
+        .bind(&fp)
+        .bind(&expires)
+        .bind(&host.id)
+        .execute(&st.db)
+        .await?;
+    db::audit(&st.db, "agent", "host.cert_renewed", &host.name, format!("expire={expires}")).await;
+    tracing::info!(host = %host.name, %expires, "certificat agent renouvelé");
+    Ok(Json(RenewResponse { cert_pem }))
+}
+
+/// Renouvellement demandé au dernier tiers de la validité, si la date est inconnue, ou si
+/// l'agent utilise encore l'ancien certificat (réponse de renouvellement perdue).
+fn needs_renewal(st: &Shared, host: &AgentHost) -> bool {
+    if !host.cert_is_current {
+        return true;
+    }
+    let window = chrono::Duration::days((st.cfg.agents.cert_days.clamp(7, 3650) / 3).max(2));
+    match host.cert_expires_at.as_deref().and_then(db::parse) {
+        Some(exp) => exp - Utc::now() < window,
+        None => true,
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -162,7 +236,7 @@ async fn poll(State(st): State<Shared>, host: AgentHost, Query(q): Query<PollQue
 
 async fn settings(st: &Shared, host: &AgentHost) -> sqlx::Result<AgentSettings> {
     let p = policy::effective(&st.db, &host.id, host.group_id).await?;
-    Ok(AgentSettings { scan_interval_minutes: p.scan_interval.clamp(5, 10080) as u32 })
+    Ok(AgentSettings { scan_interval_minutes: p.scan_interval.clamp(5, 10080) as u32, renew_cert: needs_renewal(st, host) })
 }
 
 async fn inventory(State(st): State<Shared>, host: AgentHost, Json(inv): Json<Inventory>) -> ApiResult<StatusCode> {
@@ -248,12 +322,16 @@ async fn job_result(
     Path(id): Path<i64>,
     Json(res): Json<JobResult>,
 ) -> ApiResult<StatusCode> {
-    let kind: Option<String> = sqlx::query_scalar("SELECT kind FROM jobs WHERE id = ? AND host_id = ?")
+    // Seul un job encore en cours pour CET hôte peut recevoir un résultat.
+    let kind: Option<String> = sqlx::query_scalar("SELECT kind FROM jobs WHERE id = ? AND host_id = ? AND status IN ('sent','running')")
         .bind(id)
         .bind(&host.id)
         .fetch_optional(&st.db)
         .await?;
-    let Some(kind) = kind else { return Err(ApiError::not_found()) };
+    let Some(kind) = kind else {
+        tracing::info!(host = %host.name, job = id, "résultat ignoré : job inconnu, annulé ou déjà clôturé");
+        return Err(ApiError::conflict("job inconnu, annulé ou déjà clôturé"));
+    };
     let ok = res.outcome == JobOutcome::Success;
     let error = if ok {
         None
@@ -262,7 +340,7 @@ async fn job_result(
     };
     sqlx::query(
         "UPDATE jobs SET status = ?, finished_at = ?, output = ?, applied = ?, applied_count = ?, failed_count = ?, error = ?,
-         started_at = COALESCE(started_at, ?) WHERE id = ?",
+         started_at = COALESCE(started_at, ?) WHERE id = ? AND host_id = ?",
     )
     .bind(if ok { "success" } else { "failed" })
     .bind(db::now())
@@ -273,6 +351,7 @@ async fn job_result(
     .bind(&error)
     .bind(db::now())
     .bind(id)
+    .bind(&host.id)
     .execute(&st.db)
     .await?;
     sqlx::query("UPDATE hosts SET reboot_required = ? WHERE id = ?")

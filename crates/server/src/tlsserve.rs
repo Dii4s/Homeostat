@@ -4,13 +4,14 @@
 use axum::Router;
 use hyper::body::Incoming;
 use hyper::Request;
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder;
 use rustls::ServerConfig;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
 use tokio_rustls::TlsAcceptor;
 use tower::ServiceExt;
 
@@ -22,8 +23,19 @@ pub struct PeerCert(pub Option<Vec<u8>>);
 #[derive(Clone, Copy, Debug)]
 pub struct ClientAddr(pub SocketAddr);
 
-pub async fn serve(listener: TcpListener, tls: Option<Arc<ServerConfig>>, app: Router) -> anyhow::Result<()> {
+/// Délai maximal pour recevoir les en-têtes d'une requête (anti-slowloris).
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(20);
+
+pub async fn serve(
+    listener: TcpListener,
+    tls: Option<Arc<ServerConfig>>,
+    app: Router,
+    max_connections: usize,
+    name: &'static str,
+) -> anyhow::Result<()> {
     let acceptor = tls.map(TlsAcceptor::from);
+    let slots = Arc::new(Semaphore::new(max_connections.max(16)));
+    let mut last_full_warn: Option<std::time::Instant> = None;
     loop {
         let (tcp, addr) = match listener.accept().await {
             Ok(v) => v,
@@ -33,10 +45,20 @@ pub async fn serve(listener: TcpListener, tls: Option<Arc<ServerConfig>>, app: R
                 continue;
             }
         };
+        // Plafond de connexions simultanées : au-delà, la connexion est fermée aussitôt.
+        let Ok(permit) = slots.clone().try_acquire_owned() else {
+            if last_full_warn.map(|t| t.elapsed() > Duration::from_secs(60)).unwrap_or(true) {
+                tracing::warn!(listener = name, max = max_connections, "trop de connexions simultanées, nouvelles connexions refusées");
+                last_full_warn = Some(std::time::Instant::now());
+            }
+            drop(tcp);
+            continue;
+        };
         let _ = tcp.set_nodelay(true);
         let app = app.clone();
         let acceptor = acceptor.clone();
         tokio::spawn(async move {
+            let _permit = permit;
             match acceptor {
                 Some(acc) => {
                     let tls = match tokio::time::timeout(Duration::from_secs(15), acc.accept(tcp)).await {
@@ -65,7 +87,10 @@ where
         req.extensions_mut().insert(ClientAddr(addr));
         app.clone().oneshot(req)
     });
-    if let Err(e) = Builder::new(TokioExecutor::new()).serve_connection_with_upgrades(io, svc).await {
+    let mut builder = Builder::new(TokioExecutor::new());
+    builder.http1().timer(TokioTimer::new()).header_read_timeout(HEADER_READ_TIMEOUT);
+    builder.http2().timer(TokioTimer::new()).max_concurrent_streams(64).keep_alive_interval(Duration::from_secs(60));
+    if let Err(e) = builder.serve_connection_with_upgrades(io, svc).await {
         tracing::debug!(%addr, "connexion: {e}");
     }
 }

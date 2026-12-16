@@ -1159,6 +1159,7 @@ dependencies = [
  "homeostat-common",
  "hyper",
  "hyper-util",
+ "ipnet",
  "ldap3",
  "mime_guess",
  "rand 0.8.8",

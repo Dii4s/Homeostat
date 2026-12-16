@@ -26,7 +26,10 @@ fn powershell() -> String {
 async fn run_ps(paths: &Paths, name: &str, script: &str, params: &serde_json::Value, timeout: Duration) -> Result<(String, serde_json::Value)> {
     let dir = paths.tmp();
     std::fs::create_dir_all(&dir)?;
-    let file = dir.join(format!("{name}-{}.ps1", std::process::id()));
+    // Nom imprévisible + création exclusive : un fichier déposé à l'avance ne peut pas
+    // être exécuté à la place du script (le dossier est de plus réservé à SYSTEM/Admins).
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let file = dir.join(format!("{name}-{}-{nonce:x}.ps1", std::process::id()));
     let body = format!(
         "$PW = ConvertFrom-Json @'\n{}\n'@\n{}",
         serde_json::to_string(params)?,
@@ -35,7 +38,11 @@ async fn run_ps(paths: &Paths, name: &str, script: &str, params: &serde_json::Va
     // BOM UTF-8 : indispensable pour que Windows PowerShell 5.1 lise les accents.
     let mut bytes = vec![0xEF, 0xBB, 0xBF];
     bytes.extend_from_slice(body.as_bytes());
-    std::fs::write(&file, bytes)?;
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&file)?;
+        f.write_all(&bytes)?;
+    }
     let f = file.to_string_lossy().to_string();
     let out = run(&powershell(), &["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", &f], &[], timeout).await;
     let _ = std::fs::remove_file(&file);

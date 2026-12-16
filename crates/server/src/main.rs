@@ -15,6 +15,7 @@ mod pki;
 mod policy;
 mod scheduler;
 mod scripts;
+mod security;
 mod state;
 mod tlsserve;
 mod web;
@@ -185,7 +186,10 @@ async fn run(cfg: Config) -> anyhow::Result<()> {
         wakeups: Default::default(),
         http,
         started_at: chrono::Utc::now(),
+        guards: security::Guards::new(cfg.web.login_max_failures, cfg.web.lockout_minutes),
+        proxies: security::TrustedProxies::parse(&cfg.web.trusted_proxies)?,
     });
+    security_warnings(&st);
     bootstrap_admin(&st).await?;
     scheduler::spawn(st.clone());
 
@@ -202,8 +206,8 @@ async fn run(cfg: Config) -> anyhow::Result<()> {
         cfg.server.agent_listen
     );
 
-    let agents = tlsserve::serve(agent_listener, Some(agent_tls), agent_api::router(st.clone()));
-    let webui = tlsserve::serve(web_listener, web_tls, web::router(st.clone()));
+    let agents = tlsserve::serve(agent_listener, Some(agent_tls), agent_api::router(st.clone()), cfg.agents.max_connections, "agents");
+    let webui = tlsserve::serve(web_listener, web_tls, web::router(st.clone()), cfg.web.max_connections, "web");
 
     tokio::select! {
         r = agents => r?,
@@ -212,6 +216,33 @@ async fn run(cfg: Config) -> anyhow::Result<()> {
     }
     st.db.close().await;
     Ok(())
+}
+
+/// Avertissements de configuration à risque, répétés à chaque démarrage.
+fn security_warnings(st: &AppState) {
+    let c = &st.cfg;
+    let ldap = &c.auth.ldap;
+    if ldap.enabled && ldap.insecure_skip_verify {
+        tracing::warn!("SÉCURITÉ : auth.ldap.insecure_skip_verify = true, le certificat de l'annuaire n'est pas vérifié");
+    }
+    if ldap.enabled && ldap.url.starts_with("ldap://") && !ldap.starttls {
+        tracing::warn!("SÉCURITÉ : LDAP sans TLS (ldap:// sans starttls), les mots de passe circulent en clair");
+    }
+    if c.web.tls == WebTls::Off && st.proxies.is_empty() {
+        tracing::warn!("SÉCURITÉ : interface en HTTP clair (web.tls = \"off\") sans web.trusted_proxies : à réserver à un reverse proxy TLS local");
+    }
+    if c.web.tls == WebTls::Off && c.web.secure_cookies != Some(true) {
+        tracing::warn!("SÉCURITÉ : cookies de session sans attribut Secure ; derrière un proxy HTTPS, mettez web.secure_cookies = true");
+    }
+    if c.server.data_dir.join("initial-admin-password").exists() {
+        tracing::warn!(
+            "SÉCURITÉ : {} existe encore ; changez le mot de passe admin puis supprimez ce fichier",
+            c.server.data_dir.join("initial-admin-password").display()
+        );
+    }
+    if c.agents.cert_days > 825 {
+        tracing::warn!(days = c.agents.cert_days, "SÉCURITÉ : certificats agents de très longue durée (recommandé : 365)");
+    }
 }
 
 async fn shutdown_signal() {

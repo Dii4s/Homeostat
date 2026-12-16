@@ -44,7 +44,16 @@ pub fn router(st: Shared) -> Router {
         .route("/logs", get(api::server_logs))
         .route("/settings", get(api::settings))
         .route("/users", get(users::list).post(users::create))
-        .route("/users/{id}", axum::routing::patch(users::update).delete(users::delete));
+        .route("/users/{id}", axum::routing::patch(users::update).delete(users::delete))
+        // Réponses API jamais mises en cache (données sensibles, jeton CSRF).
+        .layer(SetResponseHeaderLayer::overriding(header::CACHE_CONTROL, HeaderValue::from_static("no-store")))
+        .layer(axum::extract::DefaultBodyLimit::max(1024 * 1024));
+
+    let hsts = if st.cfg.web.tls != crate::config::WebTls::Off || st.cfg.secure_cookies() {
+        Some(HeaderValue::from_static("max-age=31536000"))
+    } else {
+        None
+    };
 
     Router::new()
         .nest("/api", api)
@@ -58,8 +67,24 @@ pub fn router(st: Shared) -> Router {
         .layer(SetResponseHeaderLayer::overriding(header::REFERRER_POLICY, HeaderValue::from_static("same-origin")))
         .layer(SetResponseHeaderLayer::if_not_present(
             header::CONTENT_SECURITY_POLICY,
-            HeaderValue::from_static("default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'"),
+            HeaderValue::from_static(
+                "default-src 'self'; script-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; \
+                 connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+            ),
         ))
+        .layer(SetResponseHeaderLayer::overriding(
+            header::HeaderName::from_static("permissions-policy"),
+            HeaderValue::from_static("camera=(), microphone=(), geolocation=(), usb=(), payment=(), clipboard-read=()"),
+        ))
+        .layer(SetResponseHeaderLayer::overriding(
+            header::HeaderName::from_static("cross-origin-opener-policy"),
+            HeaderValue::from_static("same-origin"),
+        ))
+        .layer(SetResponseHeaderLayer::overriding(
+            header::HeaderName::from_static("cross-origin-resource-policy"),
+            HeaderValue::from_static("same-origin"),
+        ))
+        .layer(SetResponseHeaderLayer::if_not_present(header::STRICT_TRANSPORT_SECURITY, move |_: &axum::response::Response| hsts.clone()))
         .layer(tower_http::compression::CompressionLayer::new())
         .with_state(st)
 }

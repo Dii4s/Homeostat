@@ -1,6 +1,6 @@
 //! Client HTTP du canal agents (7171).
 
-use crate::config::{restrict, AgentConfig, Paths};
+use crate::config::{write_private, AgentConfig, Paths};
 use crate::tls;
 use anyhow::{bail, Context, Result};
 use homeostat_common::*;
@@ -11,6 +11,26 @@ pub const AGENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub struct Api {
     http: reqwest::Client,
     base: String,
+}
+
+/// Réponse HTTP en erreur, avec son code (pour distinguer erreurs définitives et transitoires).
+#[derive(Debug)]
+pub struct HttpError {
+    pub status: u16,
+    pub message: String,
+}
+
+impl std::fmt::Display for HttpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "HTTP {}: {}", self.status, self.message)
+    }
+}
+
+impl std::error::Error for HttpError {}
+
+/// Code HTTP d'une erreur renvoyée par [`Api`], s'il y en a un.
+pub fn http_status(e: &anyhow::Error) -> Option<u16> {
+    e.downcast_ref::<HttpError>().map(|h| h.status)
 }
 
 fn build(cfg: rustls::ClientConfig, timeout: Duration) -> Result<reqwest::Client> {
@@ -40,8 +60,8 @@ impl Api {
         let msg = serde_json::from_str::<serde_json::Value>(&body)
             .ok()
             .and_then(|v| v["error"].as_str().map(String::from))
-            .unwrap_or(body);
-        bail!("HTTP {status}: {msg}")
+            .unwrap_or_else(|| body.chars().take(300).collect());
+        Err(HttpError { status: status.as_u16(), message: msg }.into())
     }
 
     pub async fn poll(&self, wait: u64) -> Result<PollResponse> {
@@ -75,6 +95,51 @@ impl Api {
         Self::check(r).await?;
         Ok(())
     }
+
+    /// Renouvelle le certificat client : nouvelle clé générée localement, CSR signée
+    /// par le serveur, puis remplacement des fichiers sans fenêtre d'incohérence.
+    pub async fn renew_certificate(&self, paths: &Paths) -> Result<()> {
+        let (key, csr_pem) = new_key_and_csr()?;
+        let r = self.http.post(format!("{}/api/v1/renew", self.base)).json(&RenewRequest { csr_pem }).send().await?;
+        let resp: RenewResponse = Self::check(r).await?.json().await?;
+        anyhow::ensure!(!tls::pem_certs(&resp.cert_pem)?.is_empty(), "certificat renouvelé vide");
+        // La clé d'abord, le certificat ensuite : la présence de agent.crt.new
+        // signifie que la paire est complète (cf. finish_pending_renewal).
+        write_private(&pending(&paths.key()), key.serialize_pem().as_bytes())?;
+        write_private(&pending(&paths.cert()), resp.cert_pem.as_bytes())?;
+        finish_pending_renewal(paths)?;
+        Ok(())
+    }
+}
+
+fn pending(p: &std::path::Path) -> std::path::PathBuf {
+    let mut s = p.as_os_str().to_owned();
+    s.push(".new");
+    s.into()
+}
+
+/// Termine un renouvellement interrompu (arrêt pendant le remplacement des fichiers).
+/// Renvoie `true` si une nouvelle paire clé/certificat a été mise en place.
+pub fn finish_pending_renewal(paths: &Paths) -> Result<bool> {
+    let (key_new, cert_new) = (pending(&paths.key()), pending(&paths.cert()));
+    if !cert_new.exists() {
+        // Paire incomplète (arrêt pendant l'écriture) : on la jette, l'ancienne reste valide.
+        let _ = std::fs::remove_file(&key_new);
+        return Ok(false);
+    }
+    if key_new.exists() {
+        std::fs::rename(&key_new, paths.key())?;
+    }
+    std::fs::rename(&cert_new, paths.cert())?;
+    Ok(true)
+}
+
+fn new_key_and_csr() -> Result<(rcgen::KeyPair, String)> {
+    let key = rcgen::KeyPair::generate()?;
+    let mut params = rcgen::CertificateParams::default();
+    params.distinguished_name.push(rcgen::DnType::CommonName, crate::sysinfo::hostname());
+    let csr = params.serialize_request(&key)?;
+    Ok((key, csr.pem()?))
 }
 
 /// Enrôlement : récupère la CA, vérifie son empreinte, envoie la CSR.
@@ -101,35 +166,73 @@ pub async fn enroll(cfg: &mut AgentConfig, paths: &Paths, os: OsKind) -> Result<
         bail!("empreinte de la CA inattendue !\n  attendue : {want}\n  reçue    : {got}\nConnexion interrompue (possible interception).");
     }
 
-    // 2. Clé + CSR générées localement.
-    let key = rcgen::KeyPair::generate()?;
-    let mut params = rcgen::CertificateParams::default();
+    // 2. Clé + CSR générées localement (la clé privée ne quitte jamais la machine).
+    let (key, csr_pem) = new_key_and_csr()?;
     let hostname = crate::sysinfo::hostname();
-    params.distinguished_name.push(rcgen::DnType::CommonName, hostname.clone());
-    let csr = params.serialize_request(&key)?;
 
     let client = build(tls::pinned_config(&ca_pem, cfg.relaxed_hostname_check)?, Duration::from_secs(60))?;
     let r = client
         .post(format!("{base}/api/v1/enroll"))
-        .json(&EnrollRequest { token, hostname, os, csr_pem: csr.pem()?, agent_version: AGENT_VERSION.into() })
+        .json(&EnrollRequest { token, hostname, os, csr_pem, agent_version: AGENT_VERSION.into() })
         .send()
         .await?;
     let resp: EnrollResponse = Api::check(r).await?.json().await?;
+    // La CA renvoyée doit être exactement celle épinglée.
+    let returned = tls::pem_certs(&resp.ca_pem)?.into_iter().next().context("CA absente de la réponse")?;
+    anyhow::ensure!(fingerprint_der(&returned) == want, "la CA renvoyée à l'enrôlement diffère de la CA épinglée");
 
-    std::fs::create_dir_all(&paths.data)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&paths.data, std::fs::Permissions::from_mode(0o700));
-    }
-    std::fs::write(paths.key(), key.serialize_pem())?;
-    restrict(&paths.key());
-    std::fs::write(paths.cert(), &resp.cert_pem)?;
-    std::fs::write(paths.ca(), &resp.ca_pem)?;
-    std::fs::write(paths.host_id(), &resp.host_id)?;
+    crate::config::lock_down(paths);
+    write_private(&paths.key(), key.serialize_pem().as_bytes())?;
+    write_private(&paths.cert(), resp.cert_pem.as_bytes())?;
+    write_private(&paths.ca(), resp.ca_pem.as_bytes())?;
+    write_private(&paths.host_id(), resp.host_id.as_bytes())?;
 
     cfg.enroll_token = None;
     cfg.ca_fingerprint = want;
     cfg.save(&paths.config)?;
     Ok(resp.host_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn paths(name: &str) -> Paths {
+        let base = std::env::temp_dir().join(format!("homeostat-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        Paths { config: base.join("agent.toml"), data: base.clone(), logs: base.join("logs") }
+    }
+
+    #[test]
+    fn pending_renewal_is_completed_or_discarded() {
+        let p = paths("renew");
+        std::fs::write(p.key(), "old-key").unwrap();
+        std::fs::write(p.cert(), "old-cert").unwrap();
+
+        // Clé seule (arrêt avant l'écriture du certificat) : jetée, ancienne paire conservée.
+        write_private(&pending(&p.key()), b"new-key").unwrap();
+        assert!(!finish_pending_renewal(&p).unwrap());
+        assert_eq!(std::fs::read_to_string(p.key()).unwrap(), "old-key");
+        assert!(!pending(&p.key()).exists());
+
+        // Paire complète : mise en place.
+        write_private(&pending(&p.key()), b"new-key").unwrap();
+        write_private(&pending(&p.cert()), b"new-cert").unwrap();
+        assert!(finish_pending_renewal(&p).unwrap());
+        assert_eq!(std::fs::read_to_string(p.key()).unwrap(), "new-key");
+        assert_eq!(std::fs::read_to_string(p.cert()).unwrap(), "new-cert");
+
+        // Arrêt entre les deux renommages : seul le certificat reste à déplacer.
+        write_private(&pending(&p.cert()), b"newer-cert").unwrap();
+        assert!(finish_pending_renewal(&p).unwrap());
+        assert_eq!(std::fs::read_to_string(p.cert()).unwrap(), "newer-cert");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(p.key()).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        let _ = std::fs::remove_dir_all(&p.data);
+    }
 }

@@ -57,6 +57,17 @@ pub struct EnrollResponse {
     pub ca_pem: String,
 }
 
+/// Renouvellement du certificat client (authentifié par le certificat actuel).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RenewRequest {
+    pub csr_pem: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RenewResponse {
+    pub cert_pem: String,
+}
+
 // ---------------------------------------------------------------------------
 // Inventaire
 // ---------------------------------------------------------------------------
@@ -198,6 +209,9 @@ pub struct Job {
 pub struct AgentSettings {
     /// Intervalle entre deux scans automatiques (minutes).
     pub scan_interval_minutes: u32,
+    /// Le serveur demande le renouvellement du certificat client (fin de validité proche).
+    #[serde(default)]
+    pub renew_cert: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

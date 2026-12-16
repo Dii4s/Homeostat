@@ -12,6 +12,13 @@ RestartSec=10
 # apt/dpkg lancés par l'agent ne doivent pas être tués lors d'un redémarrage du service
 KillMode=process
 TimeoutStopSec=30
+# L'agent tourne en root (apt/dpkg) : seuls les durcissements sans effet sur
+# l'installation de paquets sont appliqués (pas d'UMask ni de ProtectSystem, qui
+# casseraient les scripts de maintenance des paquets). Les fichiers de l'agent
+# (clé, config) sont créés en 0600 par l'agent lui-même.
+LimitCORE=0
+RestrictRealtime=true
+LockPersonality=true
 
 [Install]
 WantedBy=multi-user.target

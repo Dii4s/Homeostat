@@ -29,7 +29,14 @@ downloads_dir = "/usr/share/homeostat/agents"
 tls = "self-signed"
 # cert_file = "/etc/homeostat/tls/web.crt"
 # key_file  = "/etc/homeostat/tls/web.key"
-session_hours = 12
+session_hours = 12          # durée de vie maximale d'une session
+session_idle_minutes = 60   # déconnexion après inactivité (0 = jamais)
+# Reverse proxies autorisés à fournir X-Forwarded-For/-Proto/-Host (IP ou CIDR).
+# Vide : ces en-têtes sont ignorés (l'IP vue est celle de la connexion).
+trusted_proxies = []
+login_max_failures = 5      # échecs tolérés par compte + IP avant blocage
+lockout_minutes = 15        # durée du blocage
+max_connections = 1024
 
 [log]
 dir = "/var/log/homeostat"
@@ -40,11 +47,12 @@ history_days = 180         # historique des jobs + audit en base
 json = false               # true = JSON (Loki, ELK…)
 
 [agents]
-enroll_token_hours = 72
+enroll_token_hours = 24     # validité d'un jeton d'enrôlement (usage unique)
 offline_after_secs = 180
 job_timeout_minutes = 240
-cert_days = 3650
+cert_days = 365             # certificats agents, renouvelés automatiquement au dernier tiers
 retry_after_failure_minutes = 60
+max_connections = 20000     # ≈ 1 connexion long-poll par agent
 
 [notify]
 # Webhook POST JSON {text, content, event, host, job_id, kind, applied}

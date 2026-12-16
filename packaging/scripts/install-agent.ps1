@@ -51,7 +51,10 @@ function Install-HomeostatAgent {
     Unblock-File -Path $exe -ErrorAction SilentlyContinue
 
     Write-Host '[homeostat] enrôlement auprès du serveur'
-    & $exe enroll --force --server $Server --token $Token --ca-fingerprint $CaFingerprint
+    # Jeton passé par variable d'environnement : absent de la ligne de commande visible.
+    $env:HOMEOSTAT_ENROLL_TOKEN = $Token
+    try { & $exe enroll --force --server $Server --ca-fingerprint $CaFingerprint }
+    finally { Remove-Item Env:\HOMEOSTAT_ENROLL_TOKEN -ErrorAction SilentlyContinue }
     if ($LASTEXITCODE -ne 0) { throw "Échec de l'enrôlement (code $LASTEXITCODE)" }
 
     if (-not $existing) {

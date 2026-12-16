@@ -108,7 +108,9 @@ enum Cmd {
         /// URL du canal agents, ex : https://patch.corp.lan:7171
         #[arg(long)]
         server: String,
-        #[arg(long)]
+        /// Jeton à usage unique ; peut aussi être passé par la variable
+        /// HOMEOSTAT_ENROLL_TOKEN (évite de l'exposer dans la liste des processus).
+        #[arg(long, env = "HOMEOSTAT_ENROLL_TOKEN", hide_env_values = true)]
         token: String,
         /// Empreinte de la CA (affichée dans l'interface), ex : sha256:ab12…
         #[arg(long)]
@@ -183,6 +185,12 @@ fn paths_with(config: Option<PathBuf>) -> Paths {
 }
 
 pub async fn run_agent(paths: Paths) -> Result<()> {
+    config::lock_down(&paths);
+    match client::finish_pending_renewal(&paths) {
+        Ok(true) => tracing::info!("renouvellement de certificat interrompu terminé au démarrage"),
+        Ok(false) => {}
+        Err(e) => tracing::error!("renouvellement en attente : {e:#}"),
+    }
     let cfg = AgentConfig::load(&paths.config)?;
     if !paths.is_enrolled() {
         anyhow::bail!(
