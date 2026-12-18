@@ -30,6 +30,18 @@ pub struct Collected {
     pub updates: Vec<AvailableUpdate>,
     pub reboot_required: bool,
     pub warnings: Vec<String>,
+    /// Liste des MAJ non rafraîchie ou incomplète (voir `Inventory::update_error`).
+    pub update_error: Option<String>,
+}
+
+/// Bilan d'un patch, connu même quand il échoue en cours de route.
+#[derive(Debug, Default)]
+pub struct ApplyOutcome {
+    pub applied: Vec<String>,
+    pub failed: Vec<String>,
+    pub removed: Vec<String>,
+    pub reboot_required: bool,
+    pub error: Option<String>,
 }
 
 pub fn current_os() -> OsKind {
@@ -52,17 +64,47 @@ pub async fn collect(paths: &Paths, refresh: bool) -> Result<Collected> {
     }
 }
 
-/// Applique les mises à jour : (appliquées, en échec, redémarrage requis).
+/// Applique les mises à jour. `job` nomme l'unité systemd du patch (Debian).
 #[allow(unused_variables)]
-pub async fn apply(paths: &Paths, eligible: &[AvailableUpdate], full: bool, log: &mut String) -> Result<(Vec<String>, Vec<String>, bool)> {
+pub async fn apply(paths: &Paths, eligible: &[AvailableUpdate], full: bool, job: i64, log: &mut String) -> ApplyOutcome {
     #[cfg(windows)]
     {
-        windows::upgrade(paths, eligible, log).await
+        match windows::upgrade(paths, eligible, log).await {
+            Ok((applied, failed, reboot_required)) => ApplyOutcome { applied, failed, removed: vec![], reboot_required, error: None },
+            Err(e) => ApplyOutcome {
+                failed: eligible.iter().map(|u| u.id.clone()).collect(),
+                error: Some(format!("{e:#}")),
+                ..Default::default()
+            },
+        }
     }
     #[cfg(not(windows))]
     {
-        let (a, f) = linux::upgrade(eligible, full, log).await?;
-        Ok((a, f, linux::reboot_required().await))
+        let unit = linux::patch_unit(job, "patch");
+        let mut o = match linux::upgrade(eligible, full, Some(&unit), log).await {
+            Ok(o) => o,
+            Err(e) => ApplyOutcome {
+                failed: eligible.iter().map(|u| u.id.clone()).collect(),
+                error: Some(format!("{e:#}")),
+                ..Default::default()
+            },
+        };
+        o.reboot_required = linux::reboot_required().await;
+        o
+    }
+}
+
+/// Réparation du système de paquets : (paquets supprimés ou à supprimer, erreur).
+#[allow(unused_variables, clippy::ptr_arg)]
+pub async fn repair(apply: bool, allow_remove: &[String], job: i64, log: &mut String) -> (Vec<String>, Option<String>) {
+    #[cfg(windows)]
+    {
+        (vec![], Some("réparation non prise en charge sous Windows".into()))
+    }
+    #[cfg(not(windows))]
+    {
+        let unit = linux::patch_unit(job, "repair");
+        linux::repair(apply, allow_remove, Some(&unit), log).await
     }
 }
 
@@ -75,6 +117,49 @@ pub async fn reboot_required(paths: &Paths) -> bool {
     #[cfg(not(windows))]
     {
         linux::reboot_required().await
+    }
+}
+
+/// Besoin de redémarrage signalé explicitement par le système (et non déduit).
+pub fn reboot_confirmed() -> bool {
+    #[cfg(windows)]
+    {
+        windows::reboot_pending_registry()
+    }
+    #[cfg(not(windows))]
+    {
+        linux::reboot_marker()
+    }
+}
+
+/// Paquets dans un état incohérent (texte vide si tout va bien).
+pub async fn packages_broken() -> String {
+    #[cfg(windows)]
+    {
+        String::new()
+    }
+    #[cfg(not(windows))]
+    {
+        linux::dpkg_audit().await
+    }
+}
+
+/// Unité de patch d'un job encore active (agent redémarré pendant le patch).
+#[allow(unused_variables)]
+pub async fn patch_still_running(job: i64) -> Option<String> {
+    #[cfg(windows)]
+    {
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        for step in ["patch", "repair"] {
+            let u = linux::patch_unit(job, step);
+            if linux::unit_active(&u).await {
+                return Some(u);
+            }
+        }
+        None
     }
 }
 
@@ -255,6 +340,7 @@ fn main() -> Result<()> {
                     agent_version: client::AGENT_VERSION.into(),
                     collected_at: chrono::Utc::now(),
                     warnings: c.warnings,
+                    update_error: c.update_error,
                 };
                 println!("{}", serde_json::to_string_pretty(&inv)?);
                 Ok(())

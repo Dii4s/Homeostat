@@ -361,11 +361,39 @@ résultat est réessayé 30 fois (backoff jusqu'à 5 min). Un job « envoyé » 
   * Options : `DEBIAN_FRONTEND=noninteractive`, `--force-confdef --force-confold` (les fichiers de
     configuration modifiés localement sont conservés), `DPkg::Lock::Timeout=600` (attend
     `unattended-upgrades`), `NEEDRESTART_MODE=l`.
-  * Si dpkg a été interrompu : `dpkg --configure -a` puis nouvelle tentative.
-  * Les paquets réellement mis à jour sont déterminés en **comparant les versions dpkg avant/après**.
+  * Avant chaque patch, si `dpkg --audit` n'est pas vide : `dpkg --configure -a` (installation
+    précédente inachevée), même quand aucune MAJ n'est éligible.
+  * apt et dpkg tournent dans une **unité systemd transitoire** (`systemd-run --unit=homeostat-patch-<job>
+    --wait --pipe --collect`), hors du cgroup de l'agent : un `systemctl restart homeostat-agent`
+    pendant un patch ne tue plus dpkg. Sans systemd (conteneur), exécution directe.
+  * Bilan = **état dpkg réel avant/après** (`dpkg-query`), y compris quand apt échoue en cours de
+    route : un paquet dépaqueté mais non configuré (`iU`, `iF`) n'est pas compté comme appliqué ;
+    dépendances ajoutées et paquets supprimés sont listés dans le journal.
+  * Un job n'est **réussi** que si toutes les MAJ éligibles sont appliquées **et** `dpkg --audit` est vide.
+* **Rafraîchissement** : `apt-get update -o APT::Update::Error-Mode=any`. apt rend 0 même quand des
+  dépôts échouent ; l'agent analyse aussi les messages finaux (`E:`, `W: Failed to fetch`,
+  `W: Some index files failed…`). Les lignes `Err:` seules sont ignorées (essais de variantes
+  d'index suivis d'un succès). En cas d'erreur : `Inventory.update_error` est renseigné, le serveur
+  **garde la dernière liste connue**, affiche « liste non rafraîchie depuis le … » et passe le host
+  en état `error` ; le scan est en échec et **aucun patch ne part** tant que la liste n'est pas fraîche.
+  Même traitement si la simulation `apt-get -s dist-upgrade` échoue (dépendances cassées) : le
+  vrai message d'apt (lignes `E:`) est affiché.
 * **Redémarrage requis** : `/run/reboot-required`, ou noyau plus récent dans `/boot`, ou paquet
-  `linux-image-$(uname -r)` mis à jour depuis le démarrage (comparaison avec `/proc/version`).
+  `linux-image-$(uname -r)` d'une autre version que celle du noyau en cours. Cette dernière est la
+  **dernière** occurrence de `Debian <version>` dans `/proc/version` (la première est celle de gcc).
+* **Décision de redémarrage** après un patch (`reboot_decision`) :
+  * jamais si le patch est en échec ou si `dpkg --audit` n'est pas vide ;
+  * `if_required` avec 0 MAJ appliquée : seulement sur besoin **explicite** (`/run/reboot-required`) ;
+  * sinon selon la politique (`always` : si au moins une MAJ appliquée ou redémarrage requis).
 * **Redémarrage** : `shutdown -r +1` (repli `systemctl reboot --when=+60`).
+* **Réparation** (job `repair`, bouton **Réparer** du host) : d'abord un **aperçu**
+  (`apt-get -s -f install` + `dpkg --audit`) qui liste les paquets installés et **supprimés** ;
+  puis **Appliquer cette réparation** depuis le job d'aperçu : `dpkg --configure -a` puis
+  `apt-get -f install`. Le serveur transmet la liste des suppressions de l'aperçu (lue en base) ;
+  si la réparation réelle devait supprimer d'autres paquets, l'agent refuse.
+* **Agent arrêté pendant un job** : le job en cours est noté dans `<data>/current-job.json`. Au
+  démarrage suivant, l'agent attend la fin de l'unité de patch si elle tourne encore, puis déclare
+  le job **en échec** (« interrompu ») avec l'état `dpkg --audit`, et renvoie un inventaire.
 
 ### 7.3 Windows (10, 11, Server 2016 → 2025)
 
@@ -419,6 +447,7 @@ onglet **Politique** d'un host. « Revenir à l'héritage » supprime la politiq
 | `exclusions` | motifs (virgule / ligne) | Ex. `linux-image*`, `KB5034441`, `Mozilla.Firefox` |
 | `blocked` | catégories (voir 8.4) | Jamais installées ; défaut : `drivers` |
 | `scan_interval` | 5 … 10080 min | Fréquence de scan des agents (transmise à chaque long-poll) |
+| `window_minutes` | 30 … 1440 min (120) | Fenêtre de maintenance d'un créneau planifié (voir 9) |
 
 ### 8.3 Modes
 
@@ -473,9 +502,17 @@ ajout/retrait d'un bannissement.
 ```
 queued ──(long-poll)──▶ sent ──(/start)──▶ running ──(/result)──▶ success | failed
    │                      │                    │
-   └─(annulation UI)──▶ cancelled             └─(> job_timeout_minutes)──▶ failed « délai dépassé »
-                          └─(> 10 min sans /start)──▶ queued
+   ├─(annulation UI)──▶ cancelled             ├─(> job_timeout_minutes)──▶ failed « délai dépassé »
+   └─(not_after dépassé)──▶ cancelled         ├─(« Abandonner » dans l'UI)──▶ failed « abandonné »
+                          └─(> 10 min sans /start)──▶ queued   └─(agent redémarré)──▶ failed « interrompu »
 ```
+
+* **Fenêtre de maintenance** : un job planifié porte une échéance `not_after` = création +
+  `window_minutes` (politique, 120 min par défaut). Non démarré à temps (hôte éteint), il est annulé
+  (« reporté au prochain créneau ») au lieu d'être lancé à son retour, par exemple en pleine journée.
+* Un job `running` bloqué peut être **abandonné** (opérateur) : il passe en échec et un nouveau patch
+  redevient possible. L'agent peut encore être en train de patcher : vérifier l'état (inventaire, Réparer).
+* L'erreur affichée vient du champ dédié `JobResult.error` (et non de la dernière ligne du journal).
 
 * Un seul job **de chaque type** actif par host (doublon refusé : HTTP 409).
 * Déclencheurs : `manual` (utilisateur), `instant`, `schedule`, `system` (scan initial).
@@ -486,7 +523,7 @@ queued ──(long-poll)──▶ sent ──(/start)──▶ running ──(/r
 
 États d'un host : `pending` (pas encore enrôlé) · `online` · `offline` (pas de contact depuis
 `offline_after_secs`, 180 s par défaut ; le long-poll garantit un contact toutes les ~50 s) ·
-`error` (dernier patch en échec).
+`error` (dernier patch en échec, ou liste des MAJ non rafraîchie).
 
 ---
 
@@ -522,14 +559,14 @@ Préfixe `/api`, JSON, cookie de session ; header `X-CSRF-Token` pour POST/PUT/P
 | GET/PATCH/DELETE | `/hosts/{id}` | viewer / operator |
 | POST | `/hosts/{id}/token` (nouveau jeton + commandes) | operator |
 | GET | `/hosts/{id}/packages?search&source` · `/hosts/{id}/updates` | viewer |
-| POST | `/hosts/{id}/actions` `{action: scan\|upgrade\|reboot, scope?, reboot?, only?[]}` | operator |
+| POST | `/hosts/{id}/actions` `{action: scan\|upgrade\|reboot\|repair, scope?, reboot?, only?[], apply?, from_job?}` | operator |
 | GET/POST | `/hosts/{id}/bans` / `{pattern, note?}` | viewer / operator |
 | DELETE | `/hosts/{id}/bans/{ban_id}` | operator |
 | GET/POST | `/groups` · PUT/DELETE `/groups/{id}` | viewer / operator |
 | GET | `/policies` | viewer |
 | GET/PUT/DELETE | `/policies/{global\|group\|host}/{id}` | viewer / operator |
 | GET | `/jobs?host&status&kind&limit` · `/jobs/{id}` | viewer |
-| POST | `/jobs/{id}/cancel` | operator |
+| POST | `/jobs/{id}/cancel` (en attente : annulé ; en cours : abandonné → échec) | operator |
 | GET | `/software?q=` · `/software?name=&source=` | viewer |
 | GET | `/audit?q&limit` | operator |
 | GET | `/logs?limit` | admin |
@@ -553,7 +590,12 @@ Les trois méthodes peuvent être actives simultanément.
 ### 11.1 Comptes locaux
 
 * Au **premier démarrage**, le compte `admin` est créé avec `auth.local.initial_admin_password`
-  ou un mot de passe aléatoire écrit dans `<data_dir>/initial-admin-password` (0600) et dans le journal.
+  ou un mot de passe aléatoire écrit **uniquement** dans `<data_dir>/initial-admin-password` (0600) :
+  jamais dans le journal systemd ni dans `/var/log/homeostat/`, ni dans la sortie du paquet .deb.
+* **Changement obligatoire** (`users.must_change_password`) pour : le compte initial, un compte créé
+  ou un mot de passe fixé par un admin, `reset-password`. Tant qu'il n'est pas fait, l'API ne répond
+  qu'à `/auth/me`, `/auth/logout` et `/me/password` (403 sinon) ; l'UI impose le formulaire.
+  Le fichier `initial-admin-password` est supprimé au changement.
 * Réinitialisation : `homeostat-server reset-password [utilisateur] [--password …]`.
 
 ### 11.2 LDAP / Active Directory
@@ -626,16 +668,16 @@ Fichier `<data_dir>/homeostat.db` (mode WAL, clés étrangères actives). Migrat
 
 | Table | Contenu |
 |---|---|
-| `users` | comptes (local/ldap/oidc), hash argon2, rôle, désactivation |
+| `users` | comptes (local/ldap/oidc), hash argon2, rôle, désactivation, changement de mot de passe obligatoire |
 | `sessions` | hash du jeton, CSRF, expiration |
 | `oidc_states` | state/nonce/verifier transitoires (15 min) |
 | `groups` | groupes de hosts |
-| `hosts` | id (UUID = CN du certificat), nom, OS déclaré, groupe, statut, jeton d'enrôlement (hash), empreinte du certificat, infos système, dernier contact, dernier créneau planifié |
+| `hosts` | id (UUID = CN du certificat), nom, OS déclaré, groupe, statut, jeton d'enrôlement (hash), empreinte du certificat, infos système, dernier contact, dernier créneau planifié, erreur de rafraîchissement des MAJ (et depuis quand) |
 | `packages` | inventaire installé (remplacé à chaque inventaire) |
 | `updates` | MAJ disponibles (remplacées à chaque inventaire), origine APT/winget, catégorie WU, `banned` = raison ou NULL |
 | `host_bans` | bannissements par host : motif, note, auteur, date |
 | `policies` | politiques (`scope` = global/group/host, `scope_id`), dont `blocked` (catégories bannies) |
-| `jobs` | file + historique : type, paramètres JSON, déclencheur, statut, horodatages, sortie, MAJ appliquées |
+| `jobs` | file + historique : type (`scan`, `upgrade`, `reboot`, `repair`), paramètres JSON, déclencheur, statut, horodatages, échéance `not_after`, sortie, erreur, MAJ appliquées, paquets supprimés |
 | `audit_log` | piste d'audit |
 | `settings` | clé/valeur (réservé) |
 
@@ -717,7 +759,7 @@ Désinstallation : `apt remove homeostat-server` (données conservées) ;
 ```bash
 # Éditer HOMEOSTAT_SERVER__PUBLIC_HOST dans docker-compose.yml
 docker compose up -d --build
-docker compose logs homeostat | grep "mot de passe initial"
+docker compose exec homeostat cat /data/initial-admin-password
 ```
 
 * Image multi-étapes : compilation (serveur + agent Linux + agent Windows cross + `.deb` agent)

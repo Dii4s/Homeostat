@@ -123,7 +123,7 @@ const JOB_STATUS = {
   failed: ['err', 'Échec'], cancelled: ['', 'Annulé'],
 };
 const jobPill = (s) => { const [c, l] = JOB_STATUS[s] || ['', s]; return `<span class="pill ${c}">${s === 'running' ? '<span class="spin"></span>' : ''}${l}</span>`; };
-const KIND = { scan: 'Scan', upgrade: 'Patch', reboot: 'Redémarrage' };
+const KIND = { scan: 'Scan', upgrade: 'Patch', reboot: 'Redémarrage', repair: 'Réparation' };
 const TRIGGER = { manual: 'Manuel', instant: 'Instantané', schedule: 'Planifié', system: 'Système' };
 const MODE = { manual: 'Manuel', instant: 'Instantané', scheduled: 'Planifié' };
 const SOURCE = { apt: 'APT', windows_update: 'Windows Update', winget: 'winget', registry: 'Registre' };
@@ -191,8 +191,39 @@ $('#logout').addEventListener('click', async () => {
   showLogin();
 });
 
+// Mot de passe initial ou réinitialisé : rien d'autre n'est accessible avant le changement.
+function forcePasswordChange() {
+  return new Promise((resolve) => {
+    const root = $('#modal-root');
+    root.innerHTML = `<div class="modal-bg"><div class="modal">
+      <div class="modal-head"><h2>Changement de mot de passe obligatoire</h2></div>
+      <form id="fpw" class="modal-body">
+        <p>Ce mot de passe est provisoire (compte initial ou réinitialisé). Choisissez-en un nouveau pour continuer.</p>
+        <label>Mot de passe actuel<input type="password" name="current" autocomplete="current-password" required></label>
+        <label>Nouveau mot de passe <span class="muted small">(12 caractères minimum)</span><input type="password" name="new" autocomplete="new-password" minlength="12" required></label>
+        <label>Confirmation<input type="password" name="confirm" autocomplete="new-password" minlength="12" required></label>
+        <div class="alert error hidden" id="fpw-err"></div>
+        <div class="actions"><button class="btn primary">Changer et continuer</button><button class="btn" type="button" id="fpw-out">Déconnexion</button></div>
+      </form></div></div>`;
+    const f = $('#fpw', root);
+    const err = (m) => { $('#fpw-err', root).textContent = m; $('#fpw-err', root).classList.remove('hidden'); };
+    $('#fpw-out', root).onclick = async () => { try { await api('POST', '/auth/logout'); } catch { /* ignore */ } location.reload(); };
+    f.onsubmit = async (e) => {
+      e.preventDefault();
+      if (f.new.value !== f.confirm.value) return err('Les deux mots de passe ne correspondent pas.');
+      try {
+        await api('POST', '/me/password', { current: f.current.value, new: f.new.value });
+      } catch (x) { return err(x.message); }
+      root.innerHTML = '';
+      S.user.must_change_password = false;
+      resolve();
+    };
+  });
+}
+
 async function enterApp() {
   $('#login').classList.add('hidden');
+  if (S.user.must_change_password) await forcePasswordChange();
   $('#app').classList.remove('hidden');
   const roleLbl = { admin: 'Administrateur', operator: 'Opérateur', viewer: 'Lecture seule' }[S.user.role];
   $('#whoami').innerHTML = `<b>${esc(S.user.display_name || S.user.username)}</b><br>${roleLbl} · ${esc(S.user.source)}`;
@@ -427,10 +458,12 @@ async function pageHost(id) {
         <div class="actions">${can('operator') && h.status === 'active' ? `
           <button class="btn" data-act="scan">Scanner</button>
           <button class="btn primary" data-act="upgrade">Patcher maintenant</button>
-          <button class="btn danger" data-act="reboot">Redémarrer</button>` : ''}
+          <button class="btn danger" data-act="reboot">Redémarrer</button>
+          ${h.os === 'debian' ? '<button class="btn" data-act="repair" title="Aperçu puis réparation d\'un système de paquets cassé (dpkg --configure -a, apt-get -f install)">Réparer</button>' : ''}` : ''}
           ${can('operator') ? `<button class="btn" id="regen">${h.status === 'pending' ? 'Commande d\'installation' : 'Réenrôler'}</button>
           <button class="btn danger" id="del">Supprimer</button>` : ''}</div></div>
       ${h.last_patch_status === 'failed' ? `<div class="alert error"><b>Dernier patch en échec</b> (${fmtDate(h.last_patch_at)}) : ${esc(h.last_patch_error || '')}</div>` : ''}
+      ${h.update_error ? `<div class="alert error"><b>Liste des mises à jour non rafraîchie depuis le ${fmtDate(h.update_error_since)}</b> — dernière liste connue affichée.<br>${esc(h.update_error)}</div>` : ''}
       ${warns.length ? `<div class="alert warn">${warns.map(esc).join('<br>')}</div>` : ''}
       ${h.status === 'pending' ? '<div class="alert warn">Agent pas encore enrôlé : exécutez la commande d\'installation sur la machine.</div>' : ''}
       <div class="grid two">
@@ -570,6 +603,12 @@ async function pageHost(id) {
 }
 
 async function hostAction(h, act, after) {
+  if (act === 'repair') {
+    if (!(await confirmBox('Réparer les paquets', `Lancer un <b>aperçu</b> de réparation sur <b>${esc(h.name)}</b> ? Rien n'est modifié : la réparation ne s'applique qu'après validation de l'aperçu (paquets installés et <b>supprimés</b>).`, false))) return;
+    const r = await run(() => api('POST', `/hosts/${h.id}/actions`, { action: 'repair' }), 'Aperçu de réparation demandé');
+    if (r && r.job_id) location.hash = `#/jobs/${r.job_id}`;
+    return;
+  }
   if (act === 'upgrade') {
     const m = modal(`Patcher ${h.name}`, `
       <p>Les mises à jour seront appliquées immédiatement selon les options ci-dessous (par défaut celles de la politique).</p>
@@ -610,7 +649,9 @@ function policyEditor(el, p, { save, reset, os, after }) {
       <div style="font-weight:600;margin-bottom:6px">Jours</div>
       <div class="checks">${DAYS.map((d, i) => `<label class="inline"><input type="checkbox" name="day" value="${i + 1}" ${days.includes(i + 1) ? 'checked' : ''}>${d}</label>`).join('')}</div>
       <div class="form-row"><label>Heure<input type="time" name="time" value="${esc(p.time)}"></label>
-        <label>Fuseau horaire<input name="timezone" list="tzlist" value="${esc(p.timezone)}"></label></div>
+        <label>Fuseau horaire<input name="timezone" list="tzlist" value="${esc(p.timezone)}"></label>
+        <label>Fenêtre de maintenance (minutes)<input type="number" name="window_minutes" min="30" max="1440" value="${p.window_minutes || 120}"></label></div>
+      <p class="small muted">Un patch qui n'a pas pu démarrer dans la fenêtre (machine éteinte) n'est pas rejoué plus tard : il attend le créneau suivant.</p>
       <datalist id="tzlist">${tzs.map((t) => `<option value="${esc(t)}">`).join('')}</datalist>
     </div>
     <div class="form-row">
@@ -657,6 +698,7 @@ function policyEditor(el, p, { save, reset, os, after }) {
       // Les catégories masquées (autre OS) sont conservées telles quelles.
       blocked: [...$$('input[name=blk]:checked', f).map((c) => c.value), ...blocked.filter((b) => !$(`input[name=blk][value=${b}]`, f))],
       scan_interval: +f.scan_interval.value || 60,
+      window_minutes: +f.window_minutes.value || 120,
     };
     await run(() => save(body), 'Politique enregistrée');
     if (after) after();
@@ -803,7 +845,7 @@ async function pageJobs() {
     <div class="page-head"><div><h1>Jobs</h1><div class="sub muted">Historique des scans, patchs et redémarrages</div></div></div>
     <div class="toolbar">
       <select id="j-status"><option value="">Tous statuts</option>${Object.entries(JOB_STATUS).map(([k, [, l]]) => `<option value="${k}">${l}</option>`).join('')}</select>
-      <select id="j-kind"><option value="">Tous types</option><option value="upgrade">Patch</option><option value="scan">Scan</option><option value="reboot">Redémarrage</option></select>
+      <select id="j-kind"><option value="">Tous types</option><option value="upgrade">Patch</option><option value="scan">Scan</option><option value="reboot">Redémarrage</option><option value="repair">Réparation</option></select>
     </div><div id="j-list"></div>`;
   const load = async () => {
     const q = new URLSearchParams({ status: $('#j-status').value, kind: $('#j-kind').value, limit: 300 });
@@ -823,7 +865,9 @@ async function pageJob(id) {
     main().innerHTML = `
       <div class="page-head"><div><div class="small"><a href="#/jobs">← Jobs</a> · <a href="#/hosts/${esc(j.host_id)}">${esc(j.host_name)}</a></div>
         <h1>Job #${j.id} — ${KIND[j.kind]} ${jobPill(j.status)}</h1></div>
-        <div class="actions">${can('operator') && ['queued', 'sent'].includes(j.status) ? '<button class="btn danger" id="cancel">Annuler</button>' : ''}</div></div>
+        <div class="actions">${can('operator') && ['queued', 'sent'].includes(j.status) ? '<button class="btn danger" id="cancel">Annuler</button>' : ''}
+          ${can('operator') && j.status === 'running' ? '<button class="btn danger" id="abandon">Abandonner</button>' : ''}
+          ${can('operator') && j.kind === 'repair' && !p.apply && j.status === 'success' ? '<button class="btn primary" id="repair-apply">Appliquer cette réparation</button>' : ''}</div></div>
       <div class="grid half"><div class="panel"><dl class="dl">
         <dt>Host</dt><dd><a href="#/hosts/${esc(j.host_id)}">${esc(j.host_name)}</a></dd>
         <dt>Déclencheur</dt><dd>${TRIGGER[j.trigger] || j.trigger} (${esc(j.requested_by)})</dd>
@@ -833,12 +877,27 @@ async function pageJob(id) {
           ${p.only && p.only.length ? `<dt>Sélection</dt><dd class="mono small">${esc(p.only.join(', '))}</dd>` : ''}
           ${p.blocked && p.blocked.length ? `<dt>Catégories bannies</dt><dd class="small">${esc(p.blocked.map((b) => BLOCK_LABEL[b] || b).join(', '))}</dd>` : ''}
           ${p.exclusions && p.exclusions.length ? `<dt>Exclusions</dt><dd class="mono small">${esc(p.exclusions.join(', '))}</dd>` : ''}` : ''}
+        ${j.kind === 'repair' ? `<dt>Mode</dt><dd>${p.apply ? 'Application' : 'Aperçu (aucune modification)'}</dd>
+          <dt>Suppressions</dt><dd class="mono small">${(j.removed || []).length ? `<span style="color:var(--err)">${esc(j.removed.join(', '))}</span>` : 'aucune'}</dd>` : ''}
+        ${j.not_after ? `<dt>Fenêtre jusqu'à</dt><dd>${fmtDate(j.not_after)}</dd>` : ''}
         ${j.error ? `<dt>Erreur</dt><dd class="small" style="color:var(--err)">${esc(j.error)}</dd>` : ''}
       </dl></div>
       <div class="panel"><h3>Mises à jour appliquées (${(j.applied || []).length})</h3>${(j.applied || []).length
         ? `<ul class="list-plain mono small">${j.applied.map((a) => `<li>${esc(a)}</li>`).join('')}</ul>` : '<p class="muted">—</p>'}</div></div>
       <div class="panel" style="margin-top:16px"><h2>Journal d'exécution</h2><pre class="log">${esc(j.output || (['queued', 'sent', 'running'].includes(j.status) ? 'En attente du résultat de l\'agent…' : '(vide)'))}</pre></div>`;
     if ($('#cancel')) $('#cancel').onclick = async () => { await run(() => api('POST', `/jobs/${id}/cancel`), 'Job annulé'); render(); };
+    if ($('#abandon')) $('#abandon').onclick = async () => {
+      if (!(await confirmBox('Abandonner le job', 'Le job passera en échec et un nouveau patch sera possible. <b>L\'agent peut encore être en train de patcher</b> : vérifiez l\'état de la machine (inventaire, « Réparer »).'))) return;
+      await run(() => api('POST', `/jobs/${id}/cancel`), 'Job abandonné'); render();
+    };
+    if ($('#repair-apply')) $('#repair-apply').onclick = async () => {
+      const rm = j.removed || [];
+      if (!(await confirmBox('Appliquer la réparation', `Exécuter <span class="mono">dpkg --configure -a</span> puis <span class="mono">apt-get -f install</span> sur <b>${esc(j.host_name)}</b> ?`
+        + (rm.length ? `<br><br><b style="color:var(--err)">${rm.length} paquet(s) seront SUPPRIMÉS</b> : <span class="mono">${esc(rm.join(', '))}</span>` : '<br><br>Aucun paquet ne sera supprimé.')
+        + '<br>Si la réparation réelle devait supprimer d\'autres paquets, l\'agent refusera.'))) return;
+      const r = await run(() => api('POST', `/hosts/${j.host_id}/actions`, { action: 'repair', apply: true, from_job: j.id }), 'Réparation lancée');
+      if (r && r.job_id) location.hash = `#/jobs/${r.job_id}`;
+    };
     return j;
   };
   const j = await render();

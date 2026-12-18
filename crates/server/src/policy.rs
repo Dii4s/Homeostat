@@ -31,6 +31,9 @@ pub struct Policy {
     pub updated_at: String,
     /// Catégories bannies (`prerelease,drivers,…`).
     pub blocked: String,
+    /// Durée de la fenêtre de maintenance (mode planifié) : un patch qui n'a pas pu
+    /// démarrer dans ce délai (hôte éteint) est reporté au créneau suivant.
+    pub window_minutes: i64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -55,6 +58,8 @@ pub struct PolicyInput {
     /// Catégories bannies ; absent = « drivers » (valeur par défaut).
     #[serde(default)]
     pub blocked: Option<Vec<String>>,
+    #[serde(default)]
+    pub window_minutes: Option<i64>,
 }
 
 impl PolicyInput {
@@ -92,6 +97,11 @@ impl PolicyInput {
         for b in self.blocked.iter().flatten() {
             if BlockCategory::parse(b).is_none() {
                 return Err(ApiError::bad(format!("catégorie inconnue: {b}")));
+            }
+        }
+        if let Some(w) = self.window_minutes {
+            if !(30..=1440).contains(&w) {
+                return Err(ApiError::bad("fenêtre de maintenance entre 30 et 1440 minutes"));
             }
         }
         if let Some(i) = self.scan_interval {
@@ -210,12 +220,12 @@ pub async fn upsert(db: &Db, scope: &str, scope_id: &str, p: &PolicyInput) -> Ap
     days.dedup();
     let days = if days.is_empty() { "1,2,3,4,5,6,7".to_string() } else { days.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(",") };
     sqlx::query(
-        "INSERT INTO policies (scope, scope_id, mode, days, time, timezone, update_scope, reboot, exclusions, sources, scan_interval, updated_at, blocked)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+        "INSERT INTO policies (scope, scope_id, mode, days, time, timezone, update_scope, reboot, exclusions, sources, scan_interval, updated_at, blocked, window_minutes)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
          ON CONFLICT(scope, scope_id) DO UPDATE SET mode=excluded.mode, days=excluded.days, time=excluded.time,
            timezone=excluded.timezone, update_scope=excluded.update_scope, reboot=excluded.reboot,
            exclusions=excluded.exclusions, sources=excluded.sources, scan_interval=excluded.scan_interval,
-           updated_at=excluded.updated_at, blocked=excluded.blocked",
+           updated_at=excluded.updated_at, blocked=excluded.blocked, window_minutes=excluded.window_minutes",
     )
     .bind(scope)
     .bind(scope_id)
@@ -238,6 +248,7 @@ pub async fn upsert(db: &Db, scope: &str, scope_id: &str, p: &PolicyInput) -> Ap
         }
         None => "drivers".to_string(),
     })
+    .bind(p.window_minutes.unwrap_or(120))
     .execute(db)
     .await?;
     get(db, scope, scope_id).await?.ok_or_else(ApiError::not_found)
@@ -351,11 +362,19 @@ pub async fn refresh_banned_many(db: &Db, group: Option<i64>) -> sqlx::Result<()
 
 /// Crée un job et réveille l'agent. Refuse un doublon actif du même type.
 pub async fn create_job(st: &AppState, host_id: &str, kind: &JobKind, trigger: &str, by: &str) -> ApiResult<i64> {
-    let kind_str = match kind {
-        JobKind::Scan => "scan",
-        JobKind::Upgrade { .. } => "upgrade",
-        JobKind::Reboot => "reboot",
-    };
+    create_job_until(st, host_id, kind, trigger, by, None).await
+}
+
+/// Crée un job qui ne sera plus lancé après `not_after` (fenêtre de maintenance).
+pub async fn create_job_until(
+    st: &AppState,
+    host_id: &str,
+    kind: &JobKind,
+    trigger: &str,
+    by: &str,
+    not_after: Option<chrono::DateTime<Utc>>,
+) -> ApiResult<i64> {
+    let kind_str = kind.as_str();
     let active: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM jobs WHERE host_id = ? AND kind = ? AND status IN ('queued','sent','running')",
     )
@@ -367,7 +386,7 @@ pub async fn create_job(st: &AppState, host_id: &str, kind: &JobKind, trigger: &
         return Err(ApiError::conflict("un job de ce type est déjà en attente ou en cours pour cet hôte"));
     }
     let id: i64 = sqlx::query_scalar(
-        "INSERT INTO jobs (host_id, kind, params, trigger, requested_by, created_at) VALUES (?,?,?,?,?,?) RETURNING id",
+        "INSERT INTO jobs (host_id, kind, params, trigger, requested_by, created_at, not_after) VALUES (?,?,?,?,?,?,?) RETURNING id",
     )
     .bind(host_id)
     .bind(kind_str)
@@ -375,11 +394,129 @@ pub async fn create_job(st: &AppState, host_id: &str, kind: &JobKind, trigger: &
     .bind(trigger)
     .bind(by)
     .bind(db::now())
+    .bind(not_after.map(db::fmt))
     .fetch_one(&st.db)
     .await?;
     tracing::info!(job = id, host = host_id, kind = kind_str, trigger, by, "job créé");
     st.wakeups.wake(host_id);
     Ok(id)
+}
+
+/// Jobs dont la fenêtre de maintenance est dépassée sans avoir démarré (hôte
+/// éteint, agent arrêté) : annulés, le créneau suivant prendra le relais.
+pub async fn expire_windows(db: &Db, host_id: Option<&str>, now: chrono::DateTime<Utc>) -> sqlx::Result<u64> {
+    let r = sqlx::query(
+        "UPDATE jobs SET status = 'cancelled', finished_at = ?,
+           error = 'fenêtre de maintenance dépassée avant le démarrage (hôte injoignable) : reporté au prochain créneau'
+         WHERE status IN ('queued','sent') AND started_at IS NULL AND not_after IS NOT NULL AND not_after < ?
+           AND (? IS NULL OR host_id = ?)",
+    )
+    .bind(db::fmt(now))
+    .bind(db::fmt(now))
+    .bind(host_id)
+    .bind(host_id)
+    .execute(db)
+    .await?;
+    Ok(r.rows_affected())
+}
+
+/// Annule un job en attente, ou abandonne un job en cours (agent arrêté, apt bloqué) :
+/// il passe en échec et un nouveau patch redevient possible. Renvoie l'ancien statut.
+pub async fn abandon_job(db: &Db, id: i64, by: &str) -> sqlx::Result<Option<String>> {
+    let status: Option<String> = sqlx::query_scalar("SELECT status FROM jobs WHERE id = ?").bind(id).fetch_optional(db).await?;
+    let Some(status) = status else { return Ok(None) };
+    let (new, error) = match status.as_str() {
+        "queued" | "sent" => ("cancelled", format!("annulé par {by}")),
+        "running" => ("failed", format!("abandonné par {by} pendant l'exécution : état de l'hôte à vérifier")),
+        _ => return Ok(None),
+    };
+    let r = sqlx::query("UPDATE jobs SET status = ?, finished_at = ?, error = ? WHERE id = ? AND status = ?")
+        .bind(new)
+        .bind(db::now())
+        .bind(error)
+        .bind(id)
+        .bind(&status)
+        .execute(db)
+        .await?;
+    Ok((r.rows_affected() == 1).then_some(status))
+}
+
+#[cfg(test)]
+pub mod test_db {
+    use crate::db::{self, Db};
+
+    /// Base SQLite temporaire, migrations appliquées, avec un hôte « h1 ».
+    pub async fn new(name: &str) -> Db {
+        let dir = std::env::temp_dir().join(format!("homeostat-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = db::connect(&dir.join("t.db")).await.unwrap();
+        sqlx::query("INSERT INTO hosts (id, name, os, status, created_at) VALUES ('h1', 'h1', 'debian', 'active', ?)")
+            .bind(db::now())
+            .execute(&db)
+            .await
+            .unwrap();
+        db
+    }
+
+    pub async fn job(db: &Db, status: &str, trigger: &str, not_after: Option<String>) -> i64 {
+        sqlx::query_scalar(
+            "INSERT INTO jobs (host_id, kind, params, trigger, status, created_at, not_after) VALUES ('h1','upgrade','{}',?,?,?,?) RETURNING id",
+        )
+        .bind(trigger)
+        .bind(status)
+        .bind(db::now())
+        .bind(not_after)
+        .fetch_one(db)
+        .await
+        .unwrap()
+    }
+
+    pub async fn status(db: &Db, id: i64) -> (String, Option<String>) {
+        sqlx::query_as("SELECT status, error FROM jobs WHERE id = ?").bind(id).fetch_one(db).await.unwrap()
+    }
+}
+
+#[cfg(test)]
+mod db_tests {
+    use super::*;
+    use chrono::Duration;
+
+    /// Point 6 : un patch planifié non démarré dans sa fenêtre n'est jamais rejoué plus tard.
+    #[tokio::test]
+    async fn maintenance_window_expires() {
+        let db = test_db::new("window").await;
+        let now = Utc::now();
+        let late = test_db::job(&db, "queued", "schedule", Some(db::fmt(now - Duration::minutes(1)))).await;
+        let sent = test_db::job(&db, "sent", "schedule", Some(db::fmt(now - Duration::hours(11)))).await;
+        let open = test_db::job(&db, "queued", "schedule", Some(db::fmt(now + Duration::minutes(30)))).await;
+        let manual = test_db::job(&db, "queued", "manual", None).await;
+        assert_eq!(expire_windows(&db, Some("h1"), now).await.unwrap(), 2);
+        let (st, err) = test_db::status(&db, late).await;
+        assert_eq!(st, "cancelled");
+        assert!(err.unwrap().contains("fenêtre de maintenance"));
+        assert_eq!(test_db::status(&db, sent).await.0, "cancelled");
+        assert_eq!(test_db::status(&db, open).await.0, "queued");
+        assert_eq!(test_db::status(&db, manual).await.0, "queued");
+    }
+
+    /// Bug 4 : un job resté « running » peut être abandonné, puis un nouveau patch créé.
+    #[tokio::test]
+    async fn running_job_can_be_abandoned() {
+        let db = test_db::new("abandon").await;
+        let running = test_db::job(&db, "running", "manual", None).await;
+        assert_eq!(abandon_job(&db, running, "alice").await.unwrap().as_deref(), Some("running"));
+        let (st, err) = test_db::status(&db, running).await;
+        assert_eq!(st, "failed");
+        assert!(err.unwrap().contains("abandonné par alice"));
+        // Déjà clos : rien à faire.
+        assert!(abandon_job(&db, running, "alice").await.unwrap().is_none());
+        let queued = test_db::job(&db, "queued", "manual", None).await;
+        assert_eq!(abandon_job(&db, queued, "bob").await.unwrap().as_deref(), Some("queued"));
+        assert_eq!(test_db::status(&db, queued).await.0, "cancelled");
+        let active: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM jobs WHERE status IN ('queued','sent','running')").fetch_one(&db).await.unwrap();
+        assert_eq!(active, 0);
+    }
 }
 
 #[cfg(test)]
@@ -401,6 +538,7 @@ mod tests {
             scan_interval: 60,
             updated_at: String::new(),
             blocked: "drivers,prerelease".into(),
+            window_minutes: 120,
         }
     }
 

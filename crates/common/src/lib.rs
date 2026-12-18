@@ -154,6 +154,11 @@ pub struct Inventory {
     /// Erreurs non bloquantes rencontrées pendant la collecte (ex : winget absent).
     #[serde(default)]
     pub warnings: Vec<String>,
+    /// La liste des MAJ n'a pas pu être rafraîchie ou calculée (dépôts injoignables,
+    /// apt cassé, Windows Update en erreur…). `updates` est alors incomplète : le
+    /// serveur conserve la dernière liste connue au lieu d'afficher « à jour ».
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_error: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -206,6 +211,27 @@ pub enum JobKind {
     },
     /// Redémarre l'hôte.
     Reboot,
+    /// Répare un système de paquets cassé (Debian : `dpkg --configure -a` puis
+    /// `apt-get -f install`). `apply = false` : simulation seule (aperçu).
+    Repair {
+        #[serde(default)]
+        apply: bool,
+        /// Paquets dont la suppression a été validée sur l'aperçu. Si la réparation
+        /// réelle doit en supprimer d'autres, l'agent refuse.
+        #[serde(default)]
+        allow_remove: Vec<String>,
+    },
+}
+
+impl JobKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            JobKind::Scan => "scan",
+            JobKind::Upgrade { .. } => "upgrade",
+            JobKind::Reboot => "reboot",
+            JobKind::Repair { .. } => "repair",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -250,6 +276,12 @@ pub struct JobResult {
     pub reboot_required: bool,
     #[serde(default)]
     pub rebooting: bool,
+    /// Cause de l'échec, à afficher telle quelle (le journal complet est dans `output`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Paquets supprimés (réparation appliquée) ou qui le seraient (aperçu).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed: Vec<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -504,5 +536,17 @@ mod tests {
         let s = serde_json::to_string(&j).unwrap();
         assert!(s.contains("\"type\":\"upgrade\""));
         let _: JobKind = serde_json::from_str(&s).unwrap();
+        let r: JobKind = serde_json::from_str(r#"{"type":"repair"}"#).unwrap();
+        assert!(matches!(r, JobKind::Repair { apply: false, .. }));
+        assert_eq!(r.as_str(), "repair");
+        // Résultat d'un ancien agent : pas de champ `error`.
+        let res: JobResult = serde_json::from_str(r#"{"outcome":"failed","output":"x"}"#).unwrap();
+        assert!(res.error.is_none() && res.removed.is_empty());
+        let inv: Inventory = serde_json::from_str(
+            r#"{"hostname":"h","os":"debian","os_info":{"name":"","version":"","kernel":"","arch":""},
+                "packages":[],"updates":[],"reboot_required":false,"agent_version":"0","collected_at":"2026-12-16T10:00:00Z"}"#,
+        )
+        .unwrap();
+        assert!(inv.update_error.is_none());
     }
 }

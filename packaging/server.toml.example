@@ -66,8 +66,8 @@ on_success = false
 # ----------------------------------------------------------------------------
 [auth.local]
 enabled = true
-# Mot de passe initial du compte "admin" (sinon aléatoire, écrit dans
-# <data_dir>/initial-admin-password et dans le journal au premier démarrage)
+# Mot de passe initial du compte "admin" (sinon aléatoire, écrit UNIQUEMENT dans
+# <data_dir>/initial-admin-password). À changer obligatoirement à la 1re connexion.
 # initial_admin_password = "ChangeMoi-2026!"
 
 [auth.ldap]

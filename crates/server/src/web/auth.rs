@@ -74,6 +74,9 @@ pub struct CurrentUser {
     pub source: String,
     pub role: String,
     pub csrf: String,
+    /// Mot de passe initial ou réinitialisé : tant qu'il n'est pas changé, seules
+    /// `/auth/me`, `/auth/logout` et `/me/password` répondent.
+    pub must_change_password: bool,
 }
 
 impl CurrentUser {
@@ -130,14 +133,15 @@ impl FromRequestParts<Shared> for CurrentUser {
         let jar = CookieJar::from_headers(&parts.headers);
         let token = jar.get(session_cookie_name(st)).map(|c| c.value().to_string()).ok_or_else(ApiError::unauthorized)?;
         let token_hash = sha256_hex(&token);
-        let row: Option<(i64, String, String, String, String, String, String, Option<String>, i64)> = sqlx::query_as(
-            "SELECT u.id, u.username, u.display_name, u.source, u.role, s.csrf, s.expires_at, s.last_used, u.disabled
+        type Row = (i64, String, String, String, String, String, String, Option<String>, i64, i64);
+        let row: Option<Row> = sqlx::query_as(
+            "SELECT u.id, u.username, u.display_name, u.source, u.role, s.csrf, s.expires_at, s.last_used, u.disabled, u.must_change_password
              FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?",
         )
         .bind(&token_hash)
         .fetch_optional(&st.db)
         .await?;
-        let Some((id, username, display_name, source, role, csrf, expires, last_used, disabled)) = row else {
+        let Some((id, username, display_name, source, role, csrf, expires, last_used, disabled, must_change)) = row else {
             return Err(ApiError::unauthorized());
         };
         let now = Utc::now();
@@ -159,8 +163,17 @@ impl FromRequestParts<Shared> for CurrentUser {
         if !background && last.map(|l| now - l > Duration::seconds(30)).unwrap_or(true) {
             sqlx::query("UPDATE sessions SET last_used = ? WHERE token_hash = ?").bind(db::fmt(now)).bind(&token_hash).execute(&st.db).await?;
         }
-        Ok(CurrentUser { id, username, display_name, source, role, csrf })
+        let must_change_password = must_change != 0;
+        if must_change_password && !password_change_allowed(parts.uri.path()) {
+            return Err(ApiError(StatusCode::FORBIDDEN, "changement de mot de passe obligatoire avant toute autre action".into()));
+        }
+        Ok(CurrentUser { id, username, display_name, source, role, csrf, must_change_password })
     }
+}
+
+/// Routes accessibles tant que le mot de passe initial n'a pas été changé.
+pub fn password_change_allowed(path: &str) -> bool {
+    ["/auth/me", "/auth/logout", "/me/password"].iter().any(|p| path.ends_with(p))
 }
 
 async fn create_session(st: &AppState, user_id: i64) -> ApiResult<(String, String)> {
@@ -292,9 +305,12 @@ pub async fn login(
 }
 
 async fn load_user(st: &AppState, id: i64, csrf: String) -> ApiResult<CurrentUser> {
-    let (username, display_name, source, role): (String, String, String, String) =
-        sqlx::query_as("SELECT username, display_name, source, role FROM users WHERE id = ?").bind(id).fetch_one(&st.db).await?;
-    Ok(CurrentUser { id, username, display_name, source, role, csrf })
+    let (username, display_name, source, role, must_change): (String, String, String, String, i64) =
+        sqlx::query_as("SELECT username, display_name, source, role, must_change_password FROM users WHERE id = ?")
+            .bind(id)
+            .fetch_one(&st.db)
+            .await?;
+    Ok(CurrentUser { id, username, display_name, source, role, csrf, must_change_password: must_change != 0 })
 }
 
 pub async fn logout(State(st): State<Shared>, jar: CookieJar, user: CurrentUser) -> ApiResult<(CookieJar, StatusCode)> {
@@ -630,6 +646,16 @@ async fn oidc_callback_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Point 12 : avant le changement du mot de passe initial, presque tout est refusé.
+    #[test]
+    fn forced_password_change_routes() {
+        assert!(password_change_allowed("/auth/me"));
+        assert!(password_change_allowed("/api/me/password"));
+        assert!(password_change_allowed("/auth/logout"));
+        assert!(!password_change_allowed("/hosts"));
+        assert!(!password_change_allowed("/users/1"));
+    }
 
     #[test]
     fn roles_from_groups() {

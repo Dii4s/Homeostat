@@ -74,8 +74,8 @@ async fn main() -> anyhow::Result<()> {
             let pw = password.unwrap_or_else(|| web::auth::random_token(12));
             let hash = web::auth::hash_password(&pw)?;
             sqlx::query(
-                "INSERT INTO users (username, display_name, password_hash, source, role) VALUES (?, ?, ?, 'local', 'admin')
-                 ON CONFLICT(username) DO UPDATE SET password_hash = excluded.password_hash, disabled = 0",
+                "INSERT INTO users (username, display_name, password_hash, source, role, must_change_password) VALUES (?, ?, ?, 'local', 'admin', 1)
+                 ON CONFLICT(username) DO UPDATE SET password_hash = excluded.password_hash, disabled = 0, must_change_password = 1",
             )
             .bind(&username)
             .bind(&username)
@@ -83,7 +83,7 @@ async fn main() -> anyhow::Result<()> {
             .execute(&db)
             .await?;
             db::audit(&db, "cli", "user.password_reset", &username, "").await;
-            println!("Mot de passe de « {username} » : {pw}");
+            println!("Mot de passe de « {username} » : {pw}\n(à changer obligatoirement à la prochaine connexion)");
             Ok(())
         }
         Cmd::Info => {
@@ -123,13 +123,21 @@ fn sans(cfg: &Config) -> Vec<String> {
 async fn bootstrap_admin(st: &AppState) -> anyhow::Result<()> {
     let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users").fetch_one(&st.db).await?;
     if n > 0 {
+        // Installation existante dont le mot de passe initial n'a jamais été changé.
+        if st.cfg.server.data_dir.join("initial-admin-password").exists() {
+            sqlx::query("UPDATE users SET must_change_password = 1 WHERE username = 'admin' AND source = 'local'").execute(&st.db).await?;
+        }
         return Ok(());
     }
     let (pw, generated) = match &st.cfg.auth.local.initial_admin_password {
         Some(p) if !p.is_empty() => (p.clone(), false),
         _ => (web::auth::random_token(12), true),
     };
-    sqlx::query("INSERT INTO users (username, display_name, password_hash, source, role) VALUES ('admin', 'Administrateur', ?, 'local', 'admin')")
+    // Changement obligatoire à la première connexion, que le mot de passe soit généré ou fourni.
+    sqlx::query(
+        "INSERT INTO users (username, display_name, password_hash, source, role, must_change_password)
+         VALUES ('admin', 'Administrateur', ?, 'local', 'admin', 1)",
+    )
         .bind(web::auth::hash_password(&pw)?)
         .execute(&st.db)
         .await?;
@@ -141,7 +149,8 @@ async fn bootstrap_admin(st: &AppState) -> anyhow::Result<()> {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600))?;
         }
-        tracing::warn!("compte « admin » créé — mot de passe initial : {pw} (aussi dans {})", f.display());
+        // Le mot de passe n'est JAMAIS journalisé (journal systemd, fichiers de log) : seulement ce fichier.
+        tracing::warn!("compte « admin » créé — mot de passe initial dans {} (lisible par root uniquement)", f.display());
     } else {
         tracing::warn!("compte « admin » créé avec le mot de passe fourni par la configuration");
     }

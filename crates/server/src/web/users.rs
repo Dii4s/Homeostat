@@ -43,7 +43,7 @@ pub async fn create(State(st): State<Shared>, u: CurrentUser, Json(n): Json<NewU
     Role::parse(&n.role).ok_or_else(|| ApiError::bad("rôle invalide"))?;
     check_password_strength(&n.password, username)?;
     let id: i64 = sqlx::query_scalar(
-        "INSERT INTO users (username, display_name, password_hash, source, role) VALUES (?,?,?,'local',?) RETURNING id",
+        "INSERT INTO users (username, display_name, password_hash, source, role, must_change_password) VALUES (?,?,?,'local',?,1) RETURNING id",
     )
     .bind(username)
     .bind(if n.display_name.is_empty() { username } else { &n.display_name })
@@ -92,7 +92,13 @@ pub async fn update(State(st): State<Shared>, u: CurrentUser, Path(id): Path<i64
             return Err(ApiError::bad("le mot de passe d'un compte LDAP/OIDC se gère dans l'annuaire"));
         }
         check_password_strength(pw, &username)?;
-        sqlx::query("UPDATE users SET password_hash = ? WHERE id = ?").bind(hash_password(pw)?).bind(id).execute(&st.db).await?;
+        // Mot de passe fixé par un admin pour un autre compte : à changer à la connexion.
+        sqlx::query("UPDATE users SET password_hash = ?, must_change_password = ? WHERE id = ?")
+            .bind(hash_password(pw)?)
+            .bind((id != u.id) as i64)
+            .bind(id)
+            .execute(&st.db)
+            .await?;
         sqlx::query("DELETE FROM sessions WHERE user_id = ? AND user_id <> ?").bind(id).bind(u.id).execute(&st.db).await?;
     }
     db::audit(&st.db, &u.username, "user.updated", &username, "").await;
@@ -132,7 +138,11 @@ pub async fn change_password(State(st): State<Shared>, u: CurrentUser, Json(p): 
     if p.new == p.current {
         return Err(ApiError::bad("le nouveau mot de passe doit être différent de l'actuel"));
     }
-    sqlx::query("UPDATE users SET password_hash = ? WHERE id = ?").bind(hash_password(&p.new)?).bind(u.id).execute(&st.db).await?;
+    sqlx::query("UPDATE users SET password_hash = ?, must_change_password = 0 WHERE id = ?")
+        .bind(hash_password(&p.new)?)
+        .bind(u.id)
+        .execute(&st.db)
+        .await?;
     // Déconnecte les autres sessions de ce compte (la session courante est identifiée par son jeton CSRF).
     sqlx::query("DELETE FROM sessions WHERE user_id = ? AND csrf <> ?").bind(u.id).bind(&u.csrf).execute(&st.db).await?;
     // Le fichier du mot de passe initial n'a plus de raison d'exister.

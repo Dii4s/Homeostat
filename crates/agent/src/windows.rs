@@ -227,6 +227,7 @@ async fn winget_scan() -> Result<Vec<AvailableUpdate>> {
 pub async fn collect(paths: &Paths) -> Result<Collected> {
     let mut warnings = vec![];
     let mut updates = vec![];
+    let mut update_error = None;
     let mut reboot = reboot_pending_registry();
     match wu_scan(paths).await {
         Ok((u, r)) => {
@@ -235,7 +236,7 @@ pub async fn collect(paths: &Paths) -> Result<Collected> {
         }
         Err(e) => {
             tracing::warn!("Windows Update: {e:#}");
-            warnings.push(format!("Windows Update: {e}"));
+            update_error = Some(format!("Windows Update : {e}"));
         }
     }
     match winget_scan().await {
@@ -245,7 +246,7 @@ pub async fn collect(paths: &Paths) -> Result<Collected> {
             warnings.push(format!("winget: {e}"));
         }
     }
-    Ok(Collected { os_info: os_info(), packages: registry_apps(), updates, reboot_required: reboot, warnings })
+    Ok(Collected { os_info: os_info(), packages: registry_apps(), updates, reboot_required: reboot, warnings, update_error })
 }
 
 // ---------------------------------------------------------------------------

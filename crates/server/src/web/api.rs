@@ -37,6 +37,8 @@ pub struct HostRow {
     pub agent_version: Option<String>,
     pub reboot_required: i64,
     pub warnings: String,
+    pub update_error: Option<String>,
+    pub update_error_since: Option<String>,
     pub last_seen: Option<String>,
     pub last_inventory_at: Option<String>,
     pub created_at: String,
@@ -55,7 +57,8 @@ pub struct HostRow {
 
 const HOST_SELECT: &str = "
 SELECT h.id, h.name, h.os, h.group_id, g.name AS group_name, h.status, h.notes, h.hostname, h.os_name, h.os_version,
-       h.kernel, h.arch, h.ip_addresses, h.agent_version, h.reboot_required, h.warnings, h.last_seen, h.last_inventory_at,
+       h.kernel, h.arch, h.ip_addresses, h.agent_version, h.reboot_required, h.warnings, h.update_error, h.update_error_since,
+       h.last_seen, h.last_inventory_at,
        h.created_at, h.enroll_expires_at,
        (SELECT COUNT(*) FROM updates u WHERE u.host_id = h.id AND u.banned IS NULL) AS pending_updates,
        (SELECT COUNT(*) FROM updates u WHERE u.host_id = h.id AND u.banned IS NULL AND u.security = 1) AS security_updates,
@@ -78,7 +81,7 @@ fn compute_state(st: &AppState, h: &mut HostRow) {
         "pending".into()
     } else if !online {
         "offline".into()
-    } else if h.last_patch_status.as_deref() == Some("failed") {
+    } else if h.last_patch_status.as_deref() == Some("failed") || h.update_error.is_some() {
         "error".into()
     } else {
         "online".into()
@@ -369,6 +372,10 @@ pub struct ActionReq {
     reboot: Option<String>,
     #[serde(default)]
     only: Vec<String>,
+    /// Réparation : `false` = aperçu, `true` = application de l'aperçu `from_job`.
+    #[serde(default)]
+    apply: bool,
+    from_job: Option<i64>,
 }
 
 async fn build_kind(st: &AppState, host_id: &str, group_id: Option<i64>, a: &ActionReq) -> ApiResult<JobKind> {
@@ -399,7 +406,25 @@ async fn build_kind(st: &AppState, host_id: &str, group_id: Option<i64>, a: &Act
                 blocked,
             }
         }
-        _ => return Err(ApiError::bad("action inconnue (scan, upgrade, reboot)")),
+        "repair" if !a.apply => JobKind::Repair { apply: false, allow_remove: vec![] },
+        "repair" => {
+            // On n'applique qu'un aperçu réussi de CE host ; les suppressions autorisées
+            // sont celles de l'aperçu, lues en base (jamais fournies par le navigateur).
+            let from = a.from_job.ok_or_else(|| ApiError::bad("from_job requis : appliquez un aperçu de réparation"))?;
+            let row: Option<(String, String, String, String)> =
+                sqlx::query_as("SELECT kind, status, params, removed FROM jobs WHERE id = ? AND host_id = ?")
+                    .bind(from)
+                    .bind(host_id)
+                    .fetch_optional(&st.db)
+                    .await?;
+            let Some((kind, status, params, removed)) = row else { return Err(ApiError::not_found()) };
+            let preview = matches!(serde_json::from_str::<JobKind>(&params), Ok(JobKind::Repair { apply: false, .. }));
+            if kind != "repair" || !preview || status != "success" {
+                return Err(ApiError::bad("ce job n'est pas un aperçu de réparation réussi"));
+            }
+            JobKind::Repair { apply: true, allow_remove: serde_json::from_str(&removed).unwrap_or_default() }
+        }
+        _ => return Err(ApiError::bad("action inconnue (scan, upgrade, reboot, repair)")),
     })
 }
 
@@ -408,6 +433,9 @@ pub async fn host_action(State(st): State<Shared>, u: CurrentUser, Path(id): Pat
     let h = load_host(&st, &id).await?;
     if h.status != "active" {
         return Err(ApiError::bad("l'agent n'est pas encore enrôlé"));
+    }
+    if a.action == "repair" && h.os != "debian" {
+        return Err(ApiError::bad("réparation disponible uniquement sur Debian"));
     }
     let kind = build_kind(&st, &id, h.group_id, &a).await?;
     let job = policy::create_job(&st, &id, &kind, "manual", &u.username).await?;
@@ -434,6 +462,9 @@ pub async fn bulk_action(State(st): State<Shared>, u: CurrentUser, Json(b): Json
         .collect();
     let mut created = vec![];
     let mut skipped = vec![];
+    if b.action.action == "repair" {
+        return Err(ApiError::bad("la réparation se lance host par host, après aperçu"));
+    }
     for h in targets {
         let kind = build_kind(&st, &h.id, h.group_id, &b.action).await?;
         match policy::create_job(&st, &h.id, &kind, "manual", &u.username).await {
@@ -637,37 +668,43 @@ pub async fn list_jobs(State(st): State<Shared>, _u: CurrentUser, Query(f): Quer
 }
 
 pub async fn get_job(State(st): State<Shared>, _u: CurrentUser, Path(id): Path<i64>) -> ApiResult<Json<Value>> {
-    let r: Option<(i64, String, String, String, String, String, String, String, String, Option<String>, Option<String>, String, String, Option<String>)> =
-        sqlx::query_as(
-            "SELECT j.id, j.host_id, h.name, j.kind, j.params, j.trigger, j.requested_by, j.status, j.created_at, j.started_at,
-                    j.finished_at, j.applied, j.output, j.error
-             FROM jobs j JOIN hosts h ON h.id = j.host_id WHERE j.id = ?",
-        )
-        .bind(id)
-        .fetch_optional(&st.db)
-        .await?;
+    type JobDetail = (i64, String, String, String, String, String, String, String, String, Option<String>, Option<String>, String, String, Option<String>);
+    let r: Option<JobDetail> = sqlx::query_as(
+        "SELECT j.id, j.host_id, h.name, j.kind, j.params, j.trigger, j.requested_by, j.status, j.created_at, j.started_at,
+                j.finished_at, j.applied, j.output, j.error
+         FROM jobs j JOIN hosts h ON h.id = j.host_id WHERE j.id = ?",
+    )
+    .bind(id)
+    .fetch_optional(&st.db)
+    .await?;
     let r = r.ok_or_else(ApiError::not_found)?;
+    let (not_after, removed, os): (Option<String>, String, String) =
+        sqlx::query_as("SELECT j.not_after, j.removed, h.os FROM jobs j JOIN hosts h ON h.id = j.host_id WHERE j.id = ?")
+            .bind(id)
+            .fetch_one(&st.db)
+            .await?;
     Ok(Json(json!({
         "id": r.0, "host_id": r.1, "host_name": r.2, "kind": r.3,
         "params": serde_json::from_str::<Value>(&r.4).unwrap_or(Value::Null),
         "trigger": r.5, "requested_by": r.6, "status": r.7, "created_at": r.8, "started_at": r.9, "finished_at": r.10,
-        "applied": serde_json::from_str::<Value>(&r.11).unwrap_or(Value::Null), "output": r.12, "error": r.13
+        "applied": serde_json::from_str::<Value>(&r.11).unwrap_or(Value::Null), "output": r.12, "error": r.13,
+        "not_after": not_after, "removed": serde_json::from_str::<Value>(&removed).unwrap_or(Value::Null), "host_os": os
     })))
 }
 
 pub async fn cancel_job(State(st): State<Shared>, u: CurrentUser, Path(id): Path<i64>) -> ApiResult<StatusCode> {
     u.require(Role::Operator)?;
-    let r = sqlx::query("UPDATE jobs SET status = 'cancelled', finished_at = ?, error = ? WHERE id = ? AND status IN ('queued','sent')")
-        .bind(db::now())
-        .bind(format!("annulé par {}", u.username))
-        .bind(id)
-        .execute(&st.db)
-        .await?;
-    if r.rows_affected() == 0 {
-        return Err(ApiError::conflict("seul un job en attente peut être annulé"));
+    match policy::abandon_job(&st.db, id, &u.username).await?.as_deref() {
+        None => Err(ApiError::conflict("job déjà terminé ou inconnu")),
+        Some("running") => {
+            db::audit(&st.db, &u.username, "job.abandoned", &format!("#{id}"), "job en cours abandonné").await;
+            Ok(StatusCode::NO_CONTENT)
+        }
+        Some(_) => {
+            db::audit(&st.db, &u.username, "job.cancelled", &format!("#{id}"), "").await;
+            Ok(StatusCode::NO_CONTENT)
+        }
     }
-    db::audit(&st.db, &u.username, "job.cancelled", &format!("#{id}"), "").await;
-    Ok(StatusCode::NO_CONTENT)
 }
 
 // ---------------------------------------------------------------------------

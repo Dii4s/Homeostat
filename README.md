@@ -84,7 +84,7 @@ Puis installer le serveur (il embarque les agents à distribuer aux hosts) :
 sudo apt install ./dist/homeostat-server_*_amd64.deb
 ```
 
-L'installation crée l'utilisateur système, les répertoires et le service `homeostat-server` (activé et démarré), puis affiche **l'URL et le mot de passe `admin`**. Pour le retrouver plus tard : `sudo cat /var/lib/homeostat/initial-admin-password`.
+L'installation crée l'utilisateur système, les répertoires et le service `homeostat-server` (activé et démarré), puis affiche l'URL. Le mot de passe `admin` initial n'est écrit que dans un fichier (jamais dans les journaux) : `sudo cat /var/lib/homeostat/initial-admin-password`.
 
 | Élément | Emplacement |
 |---|---|
@@ -96,7 +96,7 @@ L'installation crée l'utilisateur système, les répertoires et le service `hom
 
 1. Ouvrir `https://<serveur>:7272` (certificat auto-signé au départ : accepter l'exception, ou fournir le vôtre dans `server.toml`, section `[web]`).
 2. Se connecter en `admin` avec le mot de passe initial.
-3. **Paramètres → Mon mot de passe** : le changer, puis supprimer le fichier `initial-admin-password`.
+3. Le changement de mot de passe est **imposé** à cette première connexion ; le fichier `initial-admin-password` est alors supprimé automatiquement.
 4. Optionnel : **Utilisateurs** pour créer d'autres comptes ; LDAP/AD et OIDC se configurent dans `server.toml` (voir [`docs/TECHNIQUE.md`](docs/TECHNIQUE.md)).
 
 ### 3. Ajouter les machines

@@ -65,6 +65,11 @@ impl Agent {
 
     pub async fn run(self: Arc<Self>) -> Result<()> {
         tracing::info!(version = AGENT_VERSION, server = %self.cfg.server_url, "agent démarré");
+        if let Some(m) = JobMarker::load(&self.paths) {
+            JobMarker::clear(&self.paths);
+            let me = self.clone();
+            tokio::spawn(async move { me.recover_interrupted_job(m).await });
+        }
         let (tx, mut rx) = mpsc::channel::<Job>(64);
 
         // Exécuteur de jobs (séquentiel).
@@ -136,6 +141,7 @@ impl Agent {
             agent_version: AGENT_VERSION.into(),
             collected_at: Utc::now(),
             warnings: c.warnings,
+            update_error: c.update_error,
         })
     }
 
@@ -169,45 +175,66 @@ impl Agent {
             Err(e) => tracing::warn!(job = job.id, "démarrage: {e:#} (exécution quand même)"),
         }
         let mut log = String::new();
+        if matches!(job.kind, JobKind::Reboot) {
+            log.push_str("Redémarrage demandé depuis la console.\n");
+            let r = JobResult { outcome: JobOutcome::Success, output: log.clone(), rebooting: true, ..empty_result() };
+            self.send_result(job.id, &r).await;
+            let mut l = String::new();
+            if let Err(e) = crate::schedule_reboot(&mut l).await {
+                tracing::error!("redémarrage: {e:#}");
+            }
+            return;
+        }
+        // Si l'agent est arrêté pendant ce job, il le déclarera interrompu au démarrage.
+        let marker = JobMarker { id: job.id, kind: job.kind.as_str().into(), started_at: Utc::now().to_rfc3339() };
+        if let Err(e) = marker.save(&self.paths) {
+            tracing::warn!("marqueur de job: {e:#}");
+        }
         let mut res = match &job.kind {
             JobKind::Scan => match self.scan_and_report(true).await {
                 Ok(inv) => JobResult {
-                    outcome: JobOutcome::Success,
+                    outcome: if inv.update_error.is_some() { JobOutcome::Failed } else { JobOutcome::Success },
                     output: format!(
-                        "Inventaire : {} logiciel(s)/paquet(s), {} mise(s) à jour disponible(s), redémarrage requis : {}\n{}",
+                        "Inventaire : {} logiciel(s)/paquet(s), {} mise(s) à jour disponible(s), redémarrage requis : {}\n{}{}",
                         inv.packages.len(),
                         inv.updates.len(),
                         if inv.reboot_required { "oui" } else { "non" },
+                        inv.update_error.as_ref().map(|e| format!("ERREUR : liste des MAJ non rafraîchie : {e}\n")).unwrap_or_default(),
                         inv.warnings.iter().map(|w| format!("AVERTISSEMENT : {w}\n")).collect::<String>()
                     ),
-                    applied: vec![],
-                    failed: vec![],
                     reboot_required: inv.reboot_required,
-                    rebooting: false,
+                    error: inv.update_error.clone(),
+                    ..empty_result()
                 },
                 Err(e) => fail(format!("scan en échec : {e:#}")),
             },
-            JobKind::Reboot => {
-                log.push_str("Redémarrage demandé depuis la console.\n");
-                let r = JobResult { outcome: JobOutcome::Success, output: log.clone(), applied: vec![], failed: vec![], reboot_required: false, rebooting: true };
-                self.send_result(job.id, &r).await;
-                let mut l = String::new();
-                if let Err(e) = crate::schedule_reboot(&mut l).await {
-                    tracing::error!("redémarrage: {e:#}");
+            JobKind::Repair { apply, allow_remove } => {
+                let _g = self.work.lock().await;
+                let (removed, error) = crate::repair(*apply, allow_remove, job.id, &mut log).await;
+                if let Some(e) = &error {
+                    log.push_str(&format!("ERREUR : {e}\n"));
                 }
-                return;
+                JobResult {
+                    outcome: if error.is_none() { JobOutcome::Success } else { JobOutcome::Failed },
+                    output: log.clone(),
+                    error,
+                    removed,
+                    ..empty_result()
+                }
             }
             JobKind::Upgrade { scope, reboot, exclusions, sources, only, blocked } => {
                 let _g = self.work.lock().await;
-                self.upgrade(*scope, *reboot, exclusions, sources, only, blocked, &mut log).await
+                self.upgrade(job.id, *scope, *reboot, exclusions, sources, only, blocked, &mut log).await
             }
+            JobKind::Reboot => unreachable!(),
         };
         res.output = truncate_log(&res.output, 1_500_000);
         let reboot_after = res.rebooting;
         self.send_result(job.id, &res).await;
+        JobMarker::clear(&self.paths);
 
-        // Inventaire à jour après un patch.
-        if matches!(job.kind, JobKind::Upgrade { .. }) {
+        // Inventaire à jour après un patch ou une réparation.
+        if matches!(job.kind, JobKind::Upgrade { .. } | JobKind::Repair { apply: true, .. }) {
             if let Err(e) = self.scan_and_report(false).await {
                 tracing::warn!("inventaire post-patch: {e:#}");
             }
@@ -220,9 +247,49 @@ impl Agent {
         }
     }
 
+    /// Au démarrage : un job resté marqué « en cours » a été interrompu (service
+    /// redémarré, machine coupée). On le déclare en échec au serveur, qui sinon
+    /// attendrait `job_timeout_minutes`.
+    async fn recover_interrupted_job(&self, m: JobMarker) {
+        // Bloque les autres patchs tant que l'ancien n'est pas terminé.
+        let guard = self.work.lock().await;
+        tracing::warn!(job = m.id, kind = %m.kind, "job interrompu par un arrêt de l'agent");
+        let mut log = format!("L'agent s'est arrêté pendant ce job (démarré le {}).\n", m.started_at);
+        if let Some(unit) = crate::patch_still_running(m.id).await {
+            // apt tourne dans sa propre unité : il n'a pas été tué, on attend sa fin.
+            log.push_str(&format!("Le patch a continué dans l'unité {unit} ; attente de sa fin…\n"));
+            while crate::patch_still_running(m.id).await.is_some() {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            }
+            log.push_str("Unité terminée ; son résultat exact n'est pas connu de l'agent.\n");
+        }
+        let broken = crate::packages_broken().await;
+        if broken.is_empty() {
+            log.push_str("État des paquets : cohérent (dpkg --audit).\n");
+        } else {
+            log.push_str(&format!("État des paquets : INCOHÉRENT — lancez « Réparer » :\n{broken}\n"));
+        }
+        let res = JobResult {
+            outcome: JobOutcome::Failed,
+            output: log,
+            error: Some(format!(
+                "interrompu : l'agent a redémarré pendant le job{}",
+                if broken.is_empty() { "" } else { " ; paquets incohérents, réparation nécessaire" }
+            )),
+            reboot_required: crate::reboot_required(&self.paths).await,
+            ..empty_result()
+        };
+        drop(guard);
+        self.send_result(m.id, &res).await;
+        if let Err(e) = self.scan_and_report(false).await {
+            tracing::warn!("inventaire après interruption: {e:#}");
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn upgrade(
         &self,
+        job: i64,
         scope: UpdateScope,
         reboot: RebootPolicy,
         exclusions: &[String],
@@ -241,13 +308,17 @@ impl Agent {
             blocked.iter().map(|c| c.as_str()).collect::<Vec<_>>(),
             if only.is_empty() { String::new() } else { format!(" sélection={only:?}") }
         ));
-        // 1. Liste fraîche des MAJ.
+        // 1. Liste fraîche des MAJ. Sans elle (dépôts injoignables, apt cassé), on ne patche pas.
         let collected = match collect(&self.paths, true).await {
             Ok(c) => c,
             Err(e) => return fail(format!("{log}rafraîchissement impossible : {e:#}")),
         };
         for w in &collected.warnings {
             log.push_str(&format!("AVERTISSEMENT : {w}\n"));
+        }
+        if let Some(e) = &collected.update_error {
+            log.push_str(&format!("ERREUR : {e}\nPatch annulé : la liste des mises à jour n'a pas pu être rafraîchie.\n"));
+            return JobResult { outcome: JobOutcome::Failed, output: log.clone(), error: Some(e.clone()), ..empty_result() };
         }
         // 2. Filtrage. Les bannissements (catégories + exclusions) s'appliquent toujours,
         //    même à une sélection manuelle : une MAJ bannie n'est jamais installée.
@@ -274,41 +345,120 @@ impl Agent {
         }
         // 3. Application.
         let full = only.is_empty() && scope == UpdateScope::All && exclusions.is_empty() && skipped == 0;
-        let outcome = crate::apply(&self.paths, &eligible, full, log).await;
-        let (applied, failed, mut reboot_req, error) = match outcome {
-            Ok((a, f, r)) => (a, f, r, None),
-            Err(e) => (vec![], eligible.iter().map(|u| u.id.clone()).collect(), false, Some(format!("{e:#}"))),
-        };
-        reboot_req |= crate::reboot_required(&self.paths).await;
-        log.push_str(&format!("\nRésultat : {} appliquée(s), {} en échec, redémarrage requis : {}\n", applied.len(), failed.len(), if reboot_req { "oui" } else { "non" }));
-        let ok = error.is_none() && failed.is_empty();
+        let o = crate::apply(&self.paths, &eligible, full, job, log).await;
+        let reboot_req = o.reboot_required || crate::reboot_required(&self.paths).await;
+        log.push_str(&format!(
+            "\nRésultat : {} appliquée(s), {} en échec, redémarrage requis : {}\n",
+            o.applied.len(),
+            o.failed.len(),
+            if reboot_req { "oui" } else { "non" }
+        ));
+        let broken = crate::packages_broken().await;
+        let error = o
+            .error
+            .clone()
+            .or_else(|| (!o.failed.is_empty()).then(|| format!("non appliquée(s) : {}", o.failed.join(", "))))
+            .or_else(|| (!broken.is_empty()).then(|| "paquets dans un état incohérent après le patch (dpkg --audit) : utilisez « Réparer »".to_string()));
+        let ok = error.is_none();
         if let Some(e) = &error {
             log.push_str(&format!("ERREUR : {e}\n"));
-        } else if !failed.is_empty() {
-            log.push_str(&format!("ERREUR : échec pour {}\n", failed.join(", ")));
         }
-        let rebooting = match reboot {
-            RebootPolicy::Always => !applied.is_empty() || reboot_req,
-            RebootPolicy::IfRequired => reboot_req,
-            RebootPolicy::Never => false,
-        };
+        // 4. Redémarrage : jamais après un échec ni sur des paquets incohérents.
+        let (rebooting, note) = reboot_decision(reboot, ok, !broken.is_empty(), o.applied.len(), reboot_req, crate::reboot_confirmed());
+        if let Some(n) = note {
+            log.push_str(&format!("{n}\n"));
+        }
+        if !broken.is_empty() {
+            log.push_str(&format!("Paquets incohérents (dpkg --audit) :\n{broken}\n"));
+        }
         if rebooting {
             log.push_str("Redémarrage programmé dans 60 secondes.\n");
         }
         JobResult {
             outcome: if ok { JobOutcome::Success } else { JobOutcome::Failed },
             output: log.clone(),
-            applied,
-            failed,
+            applied: o.applied,
+            failed: o.failed,
             reboot_required: reboot_req,
             rebooting,
+            error,
+            removed: o.removed,
         }
+    }
+}
+
+fn empty_result() -> JobResult {
+    JobResult {
+        outcome: JobOutcome::Success,
+        output: String::new(),
+        applied: vec![],
+        failed: vec![],
+        reboot_required: false,
+        rebooting: false,
+        error: None,
+        removed: vec![],
     }
 }
 
 fn fail(msg: String) -> JobResult {
     tracing::error!("{msg}");
-    JobResult { outcome: JobOutcome::Failed, output: msg, applied: vec![], failed: vec![], reboot_required: false, rebooting: false }
+    let error = msg.lines().rev().find(|l| !l.trim().is_empty()).map(String::from);
+    JobResult { outcome: JobOutcome::Failed, output: msg, error, ..empty_result() }
+}
+
+/// Décide du redémarrage après un patch : (redémarrer, explication à journaliser).
+/// - jamais après un échec, ni si des paquets sont dans un état incohérent ;
+/// - `if_required` sans aucune MAJ appliquée : seulement si le système le demande
+///   explicitement (`/run/reboot-required`, registre Windows), pas sur une déduction.
+pub fn reboot_decision(
+    policy: RebootPolicy,
+    ok: bool,
+    broken: bool,
+    applied: usize,
+    required: bool,
+    confirmed: bool,
+) -> (bool, Option<&'static str>) {
+    if policy == RebootPolicy::Never {
+        return (false, None);
+    }
+    if !ok {
+        return (false, Some("Redémarrage annulé : le patch a échoué."));
+    }
+    if broken {
+        return (false, Some("Redémarrage annulé : paquets dans un état incohérent."));
+    }
+    match policy {
+        RebootPolicy::Always => (applied > 0 || required, None),
+        RebootPolicy::IfRequired if required && applied == 0 && !confirmed => {
+            (false, Some("Aucune mise à jour appliquée : pas de redémarrage (à lancer depuis la console si nécessaire)."))
+        }
+        RebootPolicy::IfRequired => (required, None),
+        RebootPolicy::Never => (false, None),
+    }
+}
+
+/// Job en cours d'exécution, écrit sur disque pour survivre à un arrêt de l'agent.
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct JobMarker {
+    pub id: i64,
+    pub kind: String,
+    pub started_at: String,
+}
+
+impl JobMarker {
+    fn path(paths: &Paths) -> std::path::PathBuf {
+        paths.data.join("current-job.json")
+    }
+    pub fn save(&self, paths: &Paths) -> Result<()> {
+        std::fs::write(Self::path(paths), serde_json::to_vec(self)?)?;
+        Ok(())
+    }
+    pub fn load(paths: &Paths) -> Option<JobMarker> {
+        serde_json::from_slice(&std::fs::read(Self::path(paths)).ok()?).ok()
+    }
+    pub fn clear(paths: &Paths) {
+        let _ = std::fs::remove_file(Self::path(paths));
+    }
 }
 
 /// Tri des MAJ d'un job : (éligibles, bannies avec raison). Les bannissements
@@ -378,5 +528,44 @@ mod select_tests {
         let (e, b) = select_updates(&ups, UpdateScope::Security, &[], &[], &[], &[]);
         assert_eq!(e.len(), 1);
         assert!(b.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod reboot_tests {
+    use super::*;
+
+    /// Bugs 1 et 3 : décision de redémarrage.
+    #[test]
+    fn reboot_rules() {
+        use RebootPolicy::*;
+        // Patch en échec : jamais de redémarrage (bug 3), même si requis.
+        assert!(!reboot_decision(IfRequired, false, false, 13, true, true).0);
+        assert!(!reboot_decision(Always, false, false, 13, true, true).0);
+        // Paquets incohérents (dpkg --audit) : non plus.
+        assert!(!reboot_decision(Always, true, true, 5, true, true).0);
+        // 0 MAJ appliquée en if_required : seulement sur besoin confirmé (bug 1).
+        assert!(!reboot_decision(IfRequired, true, false, 0, true, false).0);
+        assert!(reboot_decision(IfRequired, true, false, 0, true, true).0);
+        // Cas nominaux.
+        assert_eq!(reboot_decision(IfRequired, true, false, 3, true, false), (true, None));
+        assert_eq!(reboot_decision(IfRequired, true, false, 3, false, false), (false, None));
+        assert_eq!(reboot_decision(Always, true, false, 1, false, false), (true, None));
+        assert_eq!(reboot_decision(Never, true, false, 9, true, true), (false, None));
+    }
+
+    /// Bug 4 : le job en cours survit sur disque à un arrêt de l'agent.
+    #[test]
+    fn job_marker_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("homeostat-marker-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = Paths { config: dir.join("agent.toml"), data: dir.clone(), logs: dir.join("logs") };
+        assert!(JobMarker::load(&paths).is_none());
+        let m = JobMarker { id: 7, kind: "upgrade".into(), started_at: "2026-12-16T10:00:00Z".into() };
+        m.save(&paths).unwrap();
+        assert_eq!(JobMarker::load(&paths), Some(m));
+        JobMarker::clear(&paths);
+        assert!(JobMarker::load(&paths).is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -55,6 +55,10 @@ async fn expire_jobs(st: &Shared) -> anyhow::Result<()> {
     if r.rows_affected() > 0 {
         tracing::warn!("{} job(s) expiré(s)", r.rows_affected());
     }
+    let n = policy::expire_windows(&st.db, None, now).await?;
+    if n > 0 {
+        tracing::warn!("{n} patch(s) planifié(s) hors fenêtre de maintenance : reportés au prochain créneau");
+    }
     // Patchs automatiques restés en file plus de 24 h (hôte éteint) : annulés.
     sqlx::query(
         "UPDATE jobs SET status = 'cancelled', finished_at = ?, error = 'hôte injoignable pendant 24 h'
@@ -115,7 +119,8 @@ async fn evaluate_policies(st: &Shared) -> anyhow::Result<()> {
                 }
             }
             "scheduled" => {
-                let Some(slot) = p.current_slot(now, SCHEDULE_WINDOW_MIN) else { continue };
+                // Rattrapage limité à la fenêtre de maintenance.
+                let Some(slot) = p.current_slot(now, SCHEDULE_WINDOW_MIN.min(p.window_minutes)) else { continue };
                 if h.last_schedule_slot.as_deref() == Some(slot.as_str()) {
                     continue;
                 }
@@ -124,7 +129,9 @@ async fn evaluate_policies(st: &Shared) -> anyhow::Result<()> {
                     .bind(&h.id)
                     .execute(&st.db)
                     .await?;
-                match policy::create_job(st, &h.id, &p.job_kind(&policy::host_bans(&st.db, &h.id).await?), "schedule", "system").await {
+                let kind = p.job_kind(&policy::host_bans(&st.db, &h.id).await?);
+                let not_after = now + Duration::minutes(p.window_minutes);
+                match policy::create_job_until(st, &h.id, &kind, "schedule", "system", Some(not_after)).await {
                     Ok(id) => {
                         db::audit(&st.db, "system", "patch.schedule", &h.name, format!("créneau {slot} → job #{id}")).await
                     }

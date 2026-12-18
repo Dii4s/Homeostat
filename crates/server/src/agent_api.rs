@@ -199,6 +199,7 @@ async fn poll(State(st): State<Shared>, host: AgentHost, Query(q): Query<PollQue
     let deadline = tokio::time::Instant::now() + wait;
     let notify = st.wakeups.get(&host.id);
     loop {
+        crate::policy::expire_windows(&st.db, Some(&host.id), chrono::Utc::now()).await?;
         let rows: Vec<(i64, String)> =
             sqlx::query_as("SELECT id, params FROM jobs WHERE host_id = ? AND status = 'queued' ORDER BY id")
                 .bind(&host.id)
@@ -240,7 +241,24 @@ async fn settings(st: &Shared, host: &AgentHost) -> sqlx::Result<AgentSettings> 
 }
 
 async fn inventory(State(st): State<Shared>, host: AgentHost, Json(inv): Json<Inventory>) -> ApiResult<StatusCode> {
-    let mut tx = st.db.begin().await?;
+    save_inventory(&st.db, &host.id, &inv).await?;
+    crate::policy::refresh_banned(&st.db, &host.id, host.group_id).await?;
+    tracing::info!(
+        host = %host.name,
+        packages = inv.packages.len(),
+        updates = inv.updates.len(),
+        reboot = inv.reboot_required,
+        update_error = ?inv.update_error,
+        "inventaire reçu"
+    );
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Enregistre un inventaire. Si la liste des MAJ n'a pas pu être rafraîchie
+/// (`update_error`), la dernière liste connue est CONSERVÉE et l'erreur datée :
+/// un hôte aux dépôts injoignables ne doit jamais apparaître « à jour ».
+pub async fn save_inventory(db: &crate::db::Db, host_id: &str, inv: &Inventory) -> sqlx::Result<()> {
+    let mut tx = db.begin().await?;
     sqlx::query(
         "UPDATE hosts SET hostname = ?, os_name = ?, os_version = ?, kernel = ?, arch = ?, ip_addresses = ?,
          agent_version = ?, reboot_required = ?, warnings = ?, last_inventory_at = ? WHERE id = ?",
@@ -255,15 +273,26 @@ async fn inventory(State(st): State<Shared>, host: AgentHost, Json(inv): Json<In
     .bind(inv.reboot_required as i64)
     .bind(serde_json::to_string(&inv.warnings).unwrap())
     .bind(db::now())
-    .bind(&host.id)
+    .bind(host_id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "UPDATE hosts SET update_error = ?,
+           update_error_since = CASE WHEN ? IS NULL THEN NULL ELSE COALESCE(update_error_since, ?) END
+         WHERE id = ?",
+    )
+    .bind(&inv.update_error)
+    .bind(&inv.update_error)
+    .bind(db::now())
+    .bind(host_id)
     .execute(&mut *tx)
     .await?;
 
-    sqlx::query("DELETE FROM packages WHERE host_id = ?").bind(&host.id).execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM packages WHERE host_id = ?").bind(host_id).execute(&mut *tx).await?;
     for chunk in inv.packages.chunks(500) {
         let mut qb = QueryBuilder::new("INSERT INTO packages (host_id, name, version, source, publisher, arch) ");
         qb.push_values(chunk, |mut b, p| {
-            b.push_bind(&host.id)
+            b.push_bind(host_id)
                 .push_bind(&p.name)
                 .push_bind(&p.version)
                 .push_bind(p.source.as_str())
@@ -273,13 +302,16 @@ async fn inventory(State(st): State<Shared>, host: AgentHost, Json(inv): Json<In
         qb.build().execute(&mut *tx).await?;
     }
 
-    sqlx::query("DELETE FROM updates WHERE host_id = ?").bind(&host.id).execute(&mut *tx).await?;
+    if inv.update_error.is_some() {
+        return tx.commit().await;
+    }
+    sqlx::query("DELETE FROM updates WHERE host_id = ?").bind(host_id).execute(&mut *tx).await?;
     for chunk in inv.updates.chunks(500) {
         let mut qb = QueryBuilder::new(
             "INSERT INTO updates (host_id, update_id, name, current_version, new_version, source, security, kb, severity, origin, category) ",
         );
         qb.push_values(chunk, |mut b, u| {
-            b.push_bind(&host.id)
+            b.push_bind(host_id)
                 .push_bind(&u.id)
                 .push_bind(&u.name)
                 .push_bind(&u.current_version)
@@ -293,19 +325,11 @@ async fn inventory(State(st): State<Shared>, host: AgentHost, Json(inv): Json<In
         });
         qb.build().execute(&mut *tx).await?;
     }
-    tx.commit().await?;
-    crate::policy::refresh_banned(&st.db, &host.id, host.group_id).await?;
-    tracing::info!(
-        host = %host.name,
-        packages = inv.packages.len(),
-        updates = inv.updates.len(),
-        reboot = inv.reboot_required,
-        "inventaire reçu"
-    );
-    Ok(StatusCode::NO_CONTENT)
+    tx.commit().await
 }
 
 async fn job_start(State(st): State<Shared>, host: AgentHost, Path(id): Path<i64>) -> ApiResult<StatusCode> {
+    crate::policy::expire_windows(&st.db, Some(&host.id), chrono::Utc::now()).await?;
     let r = sqlx::query("UPDATE jobs SET status = 'running', started_at = ? WHERE id = ? AND host_id = ? AND status IN ('sent','queued')")
         .bind(db::now())
         .bind(id)
@@ -336,14 +360,10 @@ async fn job_result(
         return Err(ApiError::conflict("job inconnu, annulé ou déjà clôturé"));
     };
     let ok = res.outcome == JobOutcome::Success;
-    let error = if ok {
-        None
-    } else {
-        Some(res.output.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("échec").chars().take(500).collect::<String>())
-    };
+    let error = result_error(&res);
     sqlx::query(
         "UPDATE jobs SET status = ?, finished_at = ?, output = ?, applied = ?, applied_count = ?, failed_count = ?, error = ?,
-         started_at = COALESCE(started_at, ?) WHERE id = ? AND host_id = ?",
+         removed = ?, started_at = COALESCE(started_at, ?) WHERE id = ? AND host_id = ?",
     )
     .bind(if ok { "success" } else { "failed" })
     .bind(db::now())
@@ -352,6 +372,7 @@ async fn job_result(
     .bind(res.applied.len() as i64)
     .bind(res.failed.len() as i64)
     .bind(&error)
+    .bind(serde_json::to_string(&res.removed).unwrap())
     .bind(db::now())
     .bind(id)
     .bind(&host.id)
@@ -379,4 +400,113 @@ async fn job_result(
         notify::job_finished(&st, &host.name, id, &kind, ok, res.applied.len(), error.as_deref());
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Message d'erreur d'un job en échec : le champ dédié de l'agent ; pour un ancien
+/// agent, la dernière ligne « ERREUR : » du journal, sinon sa dernière ligne utile
+/// (jamais « Redémarrage programmé… »).
+pub fn result_error(res: &JobResult) -> Option<String> {
+    if res.outcome == JobOutcome::Success {
+        return None;
+    }
+    let from_log = || {
+        let lines: Vec<&str> = res.output.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+        lines
+            .iter()
+            .rev()
+            .find_map(|l| l.strip_prefix("ERREUR : "))
+            .or_else(|| lines.iter().rev().find(|l| !l.starts_with("Redémarrage")).copied())
+            .unwrap_or("échec")
+            .to_string()
+    };
+    let e = res.error.clone().filter(|e| !e.trim().is_empty()).unwrap_or_else(from_log);
+    Some(e.chars().take(1000).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::policy::test_db;
+
+    fn inv(updates: Vec<AvailableUpdate>, update_error: Option<&str>) -> Inventory {
+        Inventory {
+            hostname: "h1".into(),
+            os: OsKind::Debian,
+            os_info: OsInfo { name: "Debian 13".into(), version: "13.6".into(), kernel: "6.12".into(), arch: "x86_64".into() },
+            ip_addresses: vec![],
+            packages: vec![],
+            updates,
+            reboot_required: false,
+            agent_version: "0.1.0".into(),
+            collected_at: chrono::Utc::now(),
+            warnings: vec![],
+            update_error: update_error.map(String::from),
+        }
+    }
+
+    fn up(id: &str) -> AvailableUpdate {
+        AvailableUpdate {
+            id: id.into(),
+            name: id.into(),
+            current_version: Some("1".into()),
+            new_version: Some("2".into()),
+            source: PackageSource::Apt,
+            security: true,
+            kb: None,
+            severity: None,
+            origin: None,
+            category: None,
+        }
+    }
+
+    async fn host_state(db: &crate::db::Db) -> (i64, Option<String>, Option<String>) {
+        sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM updates WHERE host_id = 'h1'), update_error, update_error_since FROM hosts WHERE id = 'h1'",
+        )
+        .fetch_one(db)
+        .await
+        .unwrap()
+    }
+
+    /// Bug 2 : dépôts injoignables → la dernière liste est gardée, l'erreur datée.
+    #[tokio::test]
+    async fn unreachable_repos_keep_last_list() {
+        let db = test_db::new("inventory").await;
+        save_inventory(&db, "h1", &inv((0..32).map(|i| up(&format!("p{i}"))).collect(), None)).await.unwrap();
+        assert_eq!(host_state(&db).await, (32, None, None));
+
+        save_inventory(&db, "h1", &inv(vec![], Some("dépôts injoignables"))).await.unwrap();
+        let (n, err, since) = host_state(&db).await;
+        assert_eq!(n, 32, "la liste ne doit pas être vidée");
+        assert_eq!(err.as_deref(), Some("dépôts injoignables"));
+        let since = since.unwrap();
+
+        // Erreur persistante : la date du début est conservée.
+        save_inventory(&db, "h1", &inv(vec![], Some("toujours injoignables"))).await.unwrap();
+        assert_eq!(host_state(&db).await.2.as_deref(), Some(since.as_str()));
+
+        // Retour à la normale : liste remplacée, erreur effacée.
+        save_inventory(&db, "h1", &inv(vec![up("a")], None)).await.unwrap();
+        assert_eq!(host_state(&db).await, (1, None, None));
+    }
+
+    /// Point 7 : l'erreur affichée est la vraie, pas « Redémarrage programmé… ».
+    #[test]
+    fn error_field() {
+        let base = JobResult {
+            outcome: JobOutcome::Failed,
+            output: "apt...\nERREUR : apt-get a échoué (code 100)\nRedémarrage programmé dans 60 secondes.\n".into(),
+            applied: vec![],
+            failed: vec![],
+            reboot_required: false,
+            rebooting: true,
+            error: None,
+            removed: vec![],
+        };
+        assert_eq!(result_error(&base).as_deref(), Some("apt-get a échoué (code 100)"));
+        let with = JobResult { error: Some("E: Sub-process /usr/bin/dpkg returned an error code (1)".into()), ..base.clone() };
+        assert_eq!(result_error(&with).as_deref(), Some("E: Sub-process /usr/bin/dpkg returned an error code (1)"));
+        let ok = JobResult { outcome: JobOutcome::Success, ..base };
+        assert!(result_error(&ok).is_none());
+    }
 }

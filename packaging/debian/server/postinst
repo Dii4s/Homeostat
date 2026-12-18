@@ -39,9 +39,9 @@ if [ "$1" = "configure" ]; then
     echo "  Interface : https://${FQDN}:7272"
     echo "  Agents    : port 7171 (mTLS)"
     if [ -f /var/lib/homeostat/initial-admin-password ] && [ -z "$2" ]; then
-        echo "  Compte    : admin / $(cat /var/lib/homeostat/initial-admin-password)"
-        echo "              (changez-le dans Paramètres, puis supprimez"
-        echo "               /var/lib/homeostat/initial-admin-password)"
+        # Jamais le mot de passe lui-même : apt recopie cette sortie dans /var/log/apt/term.log.
+        echo "  Compte    : admin — mot de passe : sudo cat /var/lib/homeostat/initial-admin-password"
+        echo "              (changement obligatoire à la première connexion)"
     fi
     echo "  Config    : /etc/homeostat/server.toml"
     echo "  Journaux  : /var/log/homeostat/  +  journalctl -u homeostat-server"
