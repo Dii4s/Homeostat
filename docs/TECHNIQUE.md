@@ -363,9 +363,23 @@ résultat est réessayé 30 fois (backoff jusqu'à 5 min). Un job « envoyé » 
     `unattended-upgrades`), `NEEDRESTART_MODE=l`.
   * Avant chaque patch, si `dpkg --audit` n'est pas vide : `dpkg --configure -a` (installation
     précédente inachevée), même quand aucune MAJ n'est éligible.
-  * apt et dpkg tournent dans une **unité systemd transitoire** (`systemd-run --unit=homeostat-patch-<job>
-    --wait --pipe --collect`), hors du cgroup de l'agent : un `systemctl restart homeostat-agent`
-    pendant un patch ne tue plus dpkg. Sans systemd (conteneur), exécution directe.
+  * apt et dpkg tournent dans une **unité systemd transitoire** `homeostat-patch-<job>`
+    (`homeostat-patch-<job>-configure` pour `dpkg --configure -a`, `homeostat-repair-<job>` pour
+    une réparation), hors du cgroup de l'agent :
+    `systemd-run --unit=… --service-type=exec -p RemainAfterExit=yes
+    -p StandardOutput=append:<data>/tmp/<unité>.log -p StandardError=append:<data>/tmp/<unité>.log`.
+    * **Pas de `--pipe`** : avec un tube vers l'agent, la mort de l'agent fermait le lecteur et
+      la première écriture suivante faisait échouer dpkg (« Sub-process /usr/bin/dpkg exited
+      unexpectedly »). La sortie va dans un fichier, que l'agent lit à la fin (ou après un redémarrage).
+    * **Pas de `--wait` ni de `--collect`** : l'agent suit l'unité par `systemctl show
+      -p ActiveState,SubState,Result,ExecMainCode,ExecMainStatus` toutes les 2 s. `RemainAfterExit`
+      garde l'unité après la fin pour lire son **vrai code de sortie** ; l'agent la retire ensuite
+      (`systemctl stop` + `reset-failed`).
+    * Une réponse illisible de `systemctl` (« Failed to connect to system scope bus », pendant une
+      mise à jour du paquet systemd) ne vaut **pas** « terminée » ; une unité inconnue de systemd
+      doit l'être **3 fois de suite** avant d'être considérée comme disparue (bilan établi alors
+      d'après l'état dpkg seul).
+    * Sans systemd (conteneur), exécution directe.
   * Bilan = **état dpkg réel avant/après** (`dpkg-query`), y compris quand apt échoue en cours de
     route : un paquet dépaqueté mais non configuré (`iU`, `iF`) n'est pas compté comme appliqué ;
     dépendances ajoutées et paquets supprimés sont listés dans le journal.
@@ -376,8 +390,13 @@ résultat est réessayé 30 fois (backoff jusqu'à 5 min). Un job « envoyé » 
   d'index suivis d'un succès). En cas d'erreur : `Inventory.update_error` est renseigné, le serveur
   **garde la dernière liste connue**, affiche « liste non rafraîchie depuis le … » et passe le host
   en état `error` ; le scan est en échec et **aucun patch ne part** tant que la liste n'est pas fraîche.
-  Même traitement si la simulation `apt-get -s dist-upgrade` échoue (dépendances cassées) : le
-  vrai message d'apt (lignes `E:`) est affiché.
+  Même traitement si la simulation `apt-get -s dist-upgrade` échoue (dépendances cassées).
+  L'inventaire envoyé juste après un patch est calculé **sans** `apt-get update`
+  (`Inventory.refreshed = false`) : tant qu'une erreur de dépôts est en cours, il ne l'efface pas et
+  ne remplace pas la liste ; seul un scan rafraîchi sans erreur lève l'alerte.
+* **Message d'erreur** d'apt affiché dans le job et sur le host : les lignes `dpkg: error processing …`
+  suivies de leur ligne de détail (elles **nomment le paquet** en cause), puis les lignes `E:` ;
+  à défaut, les 3 dernières lignes de la sortie.
 * **Redémarrage requis** : `/run/reboot-required`, ou noyau plus récent dans `/boot`, ou paquet
   `linux-image-$(uname -r)` d'une autre version que celle du noyau en cours. Cette dernière est la
   **dernière** occurrence de `Debian <version>` dans `/proc/version` (la première est celle de gcc).
@@ -391,9 +410,15 @@ résultat est réessayé 30 fois (backoff jusqu'à 5 min). Un job « envoyé » 
   puis **Appliquer cette réparation** depuis le job d'aperçu : `dpkg --configure -a` puis
   `apt-get -f install`. Le serveur transmet la liste des suppressions de l'aperçu (lue en base) ;
   si la réparation réelle devait supprimer d'autres paquets, l'agent refuse.
-* **Agent arrêté pendant un job** : le job en cours est noté dans `<data>/current-job.json`. Au
-  démarrage suivant, l'agent attend la fin de l'unité de patch si elle tourne encore, puis déclare
-  le job **en échec** (« interrompu ») avec l'état `dpkg --audit`, et renvoie un inventaire.
+* **Agent arrêté pendant un job** : le job en cours est noté dans `<data>/current-job.json`, et
+  l'état des paquets avant le patch + les MAJ visées dans `<data>/tmp/homeostat-patch-<job>.json`.
+  Au démarrage suivant, avant tout autre job, l'agent **reprend** : il attend la fin des unités
+  encore actives, lit leur journal et leur code de sortie, compare l'état dpkg à celui d'avant et
+  rapporte le **bilan réel** — un patch terminé correctement pendant l'absence de l'agent est
+  **réussi** (sans redémarrage automatique : à lancer depuis la console si nécessaire). Si rien
+  n'avait été lancé (arrêt pendant `apt-get update`) ou sans systemd, le job est **en échec**
+  (« interrompu ») avec l'état `dpkg --audit`. Le marqueur n'est retiré qu'une fois le résultat
+  envoyé : un nouvel arrêt pendant la reprise la relance.
 
 ### 7.3 Windows (10, 11, Server 2016 → 2025)
 
@@ -459,7 +484,7 @@ onglet **Politique** d'un host. « Revenir à l'héritage » supprime la politiq
   Garde-fous : pas de relance pendant `retry_after_failure_minutes` après un échec ; pas de
   nouveau job tant que l'inventaire post-patch n'est pas remonté.
 * **Planifié** : un job est créé quand l'heure locale entre dans `[time, time + 59 min]` un jour
-  sélectionné — la fenêtre de 59 min permet de **rattraper** un créneau si le serveur redémarrait
+  sélectionné (comparaison à la seconde : jamais avant `time`, même de quelques secondes) — la fenêtre de 59 min permet de **rattraper** un créneau si le serveur redémarrait
   à l'heure pile. Chaque créneau n'est déclenché qu'une fois par host (`last_schedule_slot`).
   L'agent rafraîchit les sources avant d'appliquer : les MAJ apparues après le dernier scan sont prises.
   Les jobs planifiés/instantanés restés en file plus de 24 h (host éteint) sont annulés.
@@ -504,7 +529,7 @@ queued ──(long-poll)──▶ sent ──(/start)──▶ running ──(/r
    │                      │                    │
    ├─(annulation UI)──▶ cancelled             ├─(> job_timeout_minutes)──▶ failed « délai dépassé »
    └─(not_after dépassé)──▶ cancelled         ├─(« Abandonner » dans l'UI)──▶ failed « abandonné »
-                          └─(> 10 min sans /start)──▶ queued   └─(agent redémarré)──▶ failed « interrompu »
+                          └─(> 10 min sans /start)──▶ queued   └─(agent redémarré)──▶ bilan réel repris, ou failed « interrompu »
 ```
 
 * **Fenêtre de maintenance** : un job planifié porte une échéance `not_after` = création +
@@ -733,7 +758,7 @@ homeostat-server healthcheck                         # utilisé par Docker
 ## 15. Déploiement : paquet Debian natif
 
 ```bash
-sudo apt install ./homeostat-server_0.1.0-1_amd64.deb
+sudo apt install ./homeostat-server_0.1.1-1_amd64.deb
 ```
 
 Le `postinst` :
@@ -796,7 +821,7 @@ docker compose exec homeostat cat /data/initial-admin-password
 
 ```bash
 # Debian
-apt install ./homeostat-agent_0.1.0-1_amd64.deb
+apt install ./homeostat-agent_0.1.1-1_amd64.deb
 homeostat-agent enroll --server https://patch.corp.lan:7171 --token <JETON> --ca-fingerprint sha256:<…>
 systemctl enable --now homeostat-agent
 ```
@@ -826,6 +851,7 @@ Prérequis : Rust stable (≥ 1.87), `rustup target add x86_64-pc-windows-gnu`, 
 
 ```bash
 cargo test --workspace                     # tests unitaires (parseurs apt/winget, créneaux, rôles…)
+sudo -E cargo test -p homeostat-agent -- --ignored systemd_   # test réel sous systemd (root, modifie dpkg)
 cargo run -p homeostat-server -- --config dev.toml run
 cargo build -p homeostat-agent --target x86_64-pc-windows-gnu
 bash packaging/build-release.sh            # → dist/*.deb, dist/agents/*, SHA256SUMS
@@ -833,7 +859,10 @@ bash packaging/build-release.sh            # → dist/*.deb, dist/agents/*, SHA2
 
 GitHub Actions :
 
-* **ci.yml** (push/PR) : tests, clippy `-D warnings` (Linux et cible Windows), contrôle syntaxique des scripts.
+* **ci.yml** (push/PR) : tests, clippy `-D warnings` (Linux et cible Windows), contrôle syntaxique des
+  scripts, et **test réel sous systemd** (runner Ubuntu, root) : un patch lancé dans son unité,
+  processus « agent » tué en plein postinst, reprise → paquet installé, sortie complète, vrai code
+  de sortie (succès puis échec de postinst).
 * **release.yml** (tag `v*`) : `build-release.sh`, publication d'une **GitHub Release** (debs,
   exe Windows, binaire Linux, `install-agent.ps1`, sommes SHA-256). Visibilité de la Release =
   celle du dépôt (privé). **Aucune image n'est publiée sur un registre** : l'image Docker est

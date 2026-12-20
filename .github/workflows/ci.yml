@@ -22,6 +22,11 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y mingw-w64
       - name: Tests
         run: cargo test --workspace --locked
+      - name: Test réel sous systemd (patch qui survit à l'arrêt de l'agent)
+        run: |
+          sudo systemctl stop apt-daily.service apt-daily-upgrade.service unattended-upgrades.service 2>/dev/null || true
+          BIN=$(cargo test -p homeostat-agent --locked --no-run --message-format=json | jq -r 'select(.executable != null and .target.kind[0] == "bin") | .executable')
+          sudo "$BIN" --ignored --exact linux::tests::systemd_patch_survives_agent_death --nocapture
       - name: Clippy
         run: cargo clippy --workspace --locked -- -D warnings -A clippy::too_many_arguments -A clippy::type_complexity
       - name: Agent Windows (compilation croisée)

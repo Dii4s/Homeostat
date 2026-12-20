@@ -259,6 +259,11 @@ async fn inventory(State(st): State<Shared>, host: AgentHost, Json(inv): Json<In
 /// un hôte aux dépôts injoignables ne doit jamais apparaître « à jour ».
 pub async fn save_inventory(db: &crate::db::Db, host_id: &str, inv: &Inventory) -> sqlx::Result<()> {
     let mut tx = db.begin().await?;
+    // Inventaire non rafraîchi (après un patch) alors qu'une erreur de dépôts est en
+    // cours : il ne prouve rien sur les dépôts. Erreur et dernière liste sont gardées.
+    let current_error: Option<String> =
+        sqlx::query_scalar("SELECT update_error FROM hosts WHERE id = ?").bind(host_id).fetch_optional(&mut *tx).await?.flatten();
+    let keep_error = !inv.refreshed && inv.update_error.is_none() && current_error.is_some();
     sqlx::query(
         "UPDATE hosts SET hostname = ?, os_name = ?, os_version = ?, kernel = ?, arch = ?, ip_addresses = ?,
          agent_version = ?, reboot_required = ?, warnings = ?, last_inventory_at = ? WHERE id = ?",
@@ -276,17 +281,19 @@ pub async fn save_inventory(db: &crate::db::Db, host_id: &str, inv: &Inventory) 
     .bind(host_id)
     .execute(&mut *tx)
     .await?;
-    sqlx::query(
-        "UPDATE hosts SET update_error = ?,
-           update_error_since = CASE WHEN ? IS NULL THEN NULL ELSE COALESCE(update_error_since, ?) END
-         WHERE id = ?",
-    )
-    .bind(&inv.update_error)
-    .bind(&inv.update_error)
-    .bind(db::now())
-    .bind(host_id)
-    .execute(&mut *tx)
-    .await?;
+    if !keep_error {
+        sqlx::query(
+            "UPDATE hosts SET update_error = ?,
+               update_error_since = CASE WHEN ? IS NULL THEN NULL ELSE COALESCE(update_error_since, ?) END
+             WHERE id = ?",
+        )
+        .bind(&inv.update_error)
+        .bind(&inv.update_error)
+        .bind(db::now())
+        .bind(host_id)
+        .execute(&mut *tx)
+        .await?;
+    }
 
     sqlx::query("DELETE FROM packages WHERE host_id = ?").bind(host_id).execute(&mut *tx).await?;
     for chunk in inv.packages.chunks(500) {
@@ -302,7 +309,7 @@ pub async fn save_inventory(db: &crate::db::Db, host_id: &str, inv: &Inventory) 
         qb.build().execute(&mut *tx).await?;
     }
 
-    if inv.update_error.is_some() {
+    if inv.update_error.is_some() || keep_error {
         return tx.commit().await;
     }
     sqlx::query("DELETE FROM updates WHERE host_id = ?").bind(host_id).execute(&mut *tx).await?;
@@ -441,6 +448,7 @@ mod tests {
             collected_at: chrono::Utc::now(),
             warnings: vec![],
             update_error: update_error.map(String::from),
+            refreshed: true,
         }
     }
 
@@ -488,6 +496,33 @@ mod tests {
         // Retour à la normale : liste remplacée, erreur effacée.
         save_inventory(&db, "h1", &inv(vec![up("a")], None)).await.unwrap();
         assert_eq!(host_state(&db).await, (1, None, None));
+    }
+
+    /// Retour 2, point B : l'inventaire non rafraîchi envoyé après un patch refusé
+    /// n'efface pas l'alerte « dépôts injoignables » et ne vide pas la liste.
+    #[tokio::test]
+    async fn unrefreshed_inventory_keeps_error() {
+        let db = test_db::new("inventory-unrefreshed").await;
+        save_inventory(&db, "h1", &inv((0..32).map(|i| up(&format!("p{i}"))).collect(), None)).await.unwrap();
+        save_inventory(&db, "h1", &inv(vec![], Some("dépôts injoignables"))).await.unwrap();
+        let (_, _, since) = host_state(&db).await;
+
+        // URL du dépôt changée : sans `apt-get update`, la liste calculée est vide.
+        let post_patch = Inventory { refreshed: false, ..inv(vec![], None) };
+        save_inventory(&db, "h1", &post_patch).await.unwrap();
+        assert_eq!(host_state(&db).await, (32, Some("dépôts injoignables".into()), since.clone()));
+
+        // Une erreur constatée sans rafraîchir (apt cassé) reste prise en compte.
+        save_inventory(&db, "h1", &Inventory { refreshed: false, ..inv(vec![], Some("simulation échouée")) }).await.unwrap();
+        assert_eq!(host_state(&db).await, (32, Some("simulation échouée".into()), since));
+
+        // Seul un inventaire rafraîchi sans erreur lève l'alerte.
+        save_inventory(&db, "h1", &inv(vec![up("a")], None)).await.unwrap();
+        assert_eq!(host_state(&db).await, (1, None, None));
+
+        // Sans erreur en cours, l'inventaire post-patch met la liste à jour.
+        save_inventory(&db, "h1", &Inventory { refreshed: false, ..inv(vec![], None) }).await.unwrap();
+        assert_eq!(host_state(&db).await, (0, None, None));
     }
 
     /// Point 7 : l'erreur affichée est la vraie, pas « Redémarrage programmé… ».

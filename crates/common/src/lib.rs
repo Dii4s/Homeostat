@@ -159,6 +159,16 @@ pub struct Inventory {
     /// serveur conserve la dernière liste connue au lieu d'afficher « à jour ».
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update_error: Option<String>,
+    /// `false` : liste calculée sans rafraîchir les dépôts (inventaire envoyé juste
+    /// après un patch). Elle ne prouve pas que les dépôts sont de nouveau joignables :
+    /// le serveur garde alors l'erreur en cours et la dernière liste.
+    /// Absent (agents antérieurs) : `true`.
+    #[serde(default = "default_true")]
+    pub refreshed: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 // ---------------------------------------------------------------------------
@@ -548,5 +558,6 @@ mod tests {
         )
         .unwrap();
         assert!(inv.update_error.is_none());
+        assert!(inv.refreshed, "ancien agent : inventaire considéré comme rafraîchi");
     }
 }

@@ -65,16 +65,17 @@ impl Agent {
 
     pub async fn run(self: Arc<Self>) -> Result<()> {
         tracing::info!(version = AGENT_VERSION, server = %self.cfg.server_url, "agent démarré");
-        if let Some(m) = JobMarker::load(&self.paths) {
-            JobMarker::clear(&self.paths);
-            let me = self.clone();
-            tokio::spawn(async move { me.recover_interrupted_job(m).await });
-        }
         let (tx, mut rx) = mpsc::channel::<Job>(64);
 
-        // Exécuteur de jobs (séquentiel).
+        // Exécuteur de jobs (séquentiel). Un job interrompu par l'arrêt précédent est
+        // repris d'abord ; son marqueur n'est retiré qu'une fois le résultat envoyé,
+        // pour qu'un nouvel arrêt pendant la reprise la relance au démarrage suivant.
         let me = self.clone();
+        let interrupted = JobMarker::load(&self.paths);
         tokio::spawn(async move {
+            if let Some(m) = interrupted {
+                me.recover_interrupted_job(m).await;
+            }
             while let Some(job) = rx.recv().await {
                 me.execute(job).await;
             }
@@ -142,6 +143,8 @@ impl Agent {
             collected_at: Utc::now(),
             warnings: c.warnings,
             update_error: c.update_error,
+            // Windows interroge toujours Windows Update : liste fraîche.
+            refreshed: refresh || cfg!(windows),
         })
     }
 
@@ -210,7 +213,7 @@ impl Agent {
             },
             JobKind::Repair { apply, allow_remove } => {
                 let _g = self.work.lock().await;
-                let (removed, error) = crate::repair(*apply, allow_remove, job.id, &mut log).await;
+                let (removed, error) = crate::repair(&self.paths, *apply, allow_remove, job.id, &mut log).await;
                 if let Some(e) = &error {
                     log.push_str(&format!("ERREUR : {e}\n"));
                 }
@@ -231,7 +234,8 @@ impl Agent {
         res.output = truncate_log(&res.output, 1_500_000);
         let reboot_after = res.rebooting;
         self.send_result(job.id, &res).await;
-        JobMarker::clear(&self.paths);
+        JobMarker::clear_if(&self.paths, job.id);
+        crate::clear_job_files(&self.paths, job.id);
 
         // Inventaire à jour après un patch ou une réparation.
         if matches!(job.kind, JobKind::Upgrade { .. } | JobKind::Repair { apply: true, .. }) {
@@ -248,39 +252,72 @@ impl Agent {
     }
 
     /// Au démarrage : un job resté marqué « en cours » a été interrompu (service
-    /// redémarré, machine coupée). On le déclare en échec au serveur, qui sinon
-    /// attendrait `job_timeout_minutes`.
+    /// redémarré, machine coupée). Si apt/dpkg tournaient dans une unité systemd,
+    /// ils ont continué : on attend leur fin et on rapporte le bilan réel. Sinon le
+    /// job est déclaré en échec (le serveur attendrait `job_timeout_minutes`).
     async fn recover_interrupted_job(&self, m: JobMarker) {
-        // Bloque les autres patchs tant que l'ancien n'est pas terminé.
+        // Bloque les autres patchs et les scans tant que l'ancien n'est pas terminé.
         let guard = self.work.lock().await;
         tracing::warn!(job = m.id, kind = %m.kind, "job interrompu par un arrêt de l'agent");
         let mut log = format!("L'agent s'est arrêté pendant ce job (démarré le {}).\n", m.started_at);
-        if let Some(unit) = crate::patch_still_running(m.id).await {
-            // apt tourne dans sa propre unité : il n'a pas été tué, on attend sa fin.
-            log.push_str(&format!("Le patch a continué dans l'unité {unit} ; attente de sa fin…\n"));
-            while crate::patch_still_running(m.id).await.is_some() {
-                tokio::time::sleep(Duration::from_secs(10)).await;
-            }
-            log.push_str("Unité terminée ; son résultat exact n'est pas connu de l'agent.\n");
-        }
+        let resumed = crate::resume_interrupted(&self.paths, m.id, &mut log).await;
         let broken = crate::packages_broken().await;
-        if broken.is_empty() {
-            log.push_str("État des paquets : cohérent (dpkg --audit).\n");
-        } else {
-            log.push_str(&format!("État des paquets : INCOHÉRENT — lancez « Réparer » :\n{broken}\n"));
-        }
-        let res = JobResult {
-            outcome: JobOutcome::Failed,
-            output: log,
-            error: Some(format!(
-                "interrompu : l'agent a redémarré pendant le job{}",
-                if broken.is_empty() { "" } else { " ; paquets incohérents, réparation nécessaire" }
-            )),
-            reboot_required: crate::reboot_required(&self.paths).await,
-            ..empty_result()
+        let reboot_required = crate::reboot_required(&self.paths).await;
+        let res = match resumed {
+            Some(o) => {
+                let error = o
+                    .error
+                    .clone()
+                    .or_else(|| (!o.failed.is_empty()).then(|| format!("non appliquée(s) : {}", o.failed.join(", "))))
+                    .or_else(|| (!broken.is_empty()).then(|| "paquets dans un état incohérent (dpkg --audit) : utilisez « Réparer »".to_string()));
+                log.push_str(&format!(
+                    "\nRésultat (repris après le redémarrage de l'agent) : {} appliquée(s), {} en échec, redémarrage requis : {}\n",
+                    o.applied.len(),
+                    o.failed.len(),
+                    if reboot_required { "oui" } else { "non" }
+                ));
+                if let Some(e) = &error {
+                    log.push_str(&format!("ERREUR : {e}\n"));
+                }
+                if !broken.is_empty() {
+                    log.push_str(&format!("Paquets incohérents (dpkg --audit) :\n{broken}\n"));
+                }
+                if reboot_required {
+                    log.push_str("Pas de redémarrage automatique après une reprise : à lancer depuis la console.\n");
+                }
+                JobResult {
+                    outcome: if error.is_none() { JobOutcome::Success } else { JobOutcome::Failed },
+                    output: log,
+                    applied: o.applied,
+                    failed: o.failed,
+                    reboot_required,
+                    rebooting: false,
+                    error,
+                    removed: o.removed,
+                }
+            }
+            None => {
+                if broken.is_empty() {
+                    log.push_str("État des paquets : cohérent (dpkg --audit).\n");
+                } else {
+                    log.push_str(&format!("État des paquets : INCOHÉRENT — lancez « Réparer » :\n{broken}\n"));
+                }
+                JobResult {
+                    outcome: JobOutcome::Failed,
+                    output: log,
+                    error: Some(format!(
+                        "interrompu : l'agent a redémarré pendant le job{}",
+                        if broken.is_empty() { "" } else { " ; paquets incohérents, réparation nécessaire" }
+                    )),
+                    reboot_required,
+                    ..empty_result()
+                }
+            }
         };
         drop(guard);
         self.send_result(m.id, &res).await;
+        JobMarker::clear_if(&self.paths, m.id);
+        crate::clear_job_files(&self.paths, m.id);
         if let Err(e) = self.scan_and_report(false).await {
             tracing::warn!("inventaire après interruption: {e:#}");
         }
@@ -458,6 +495,12 @@ impl JobMarker {
     }
     pub fn clear(paths: &Paths) {
         let _ = std::fs::remove_file(Self::path(paths));
+    }
+    /// Retire le marqueur s'il désigne encore ce job (un autre a pu démarrer depuis).
+    pub fn clear_if(paths: &Paths, id: i64) {
+        if Self::load(paths).is_some_and(|m| m.id == id) {
+            Self::clear(paths);
+        }
     }
 }
 

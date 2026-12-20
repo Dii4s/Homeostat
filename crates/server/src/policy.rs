@@ -173,8 +173,13 @@ impl Policy {
             return None;
         }
         let start = tz.from_local_datetime(&local.date_naive().and_time(t)).earliest()?;
+        // Comparaison à la seconde : `num_minutes()` arrondit vers zéro, et 45 s
+        // AVANT le créneau donnaient 0 minute, donc un patch lancé en avance.
+        if local < start {
+            return None;
+        }
         let diff = local.signed_duration_since(start).num_minutes();
-        if (0..=window_min).contains(&diff) {
+        if diff <= window_min {
             Some(format!("{} {}", local.date_naive(), self.time))
         } else {
             None
@@ -552,6 +557,19 @@ mod tests {
         assert!(p.current_slot(later, 60).is_none());
         let p2 = pol("1", "03:00");
         assert!(p2.current_slot(now, 60).is_none());
+    }
+
+    /// Retour 2, point D : jamais avant l'heure (créneau 20:31, job créé à 20:30:15).
+    #[test]
+    fn slot_never_early() {
+        let p = pol("2", "20:31");
+        // 19:31 UTC = 20:31 Europe/Paris (hiver).
+        let start = Utc.with_ymd_and_hms(2026, 12, 15, 19, 31, 0).unwrap();
+        assert!(p.current_slot(start - chrono::Duration::seconds(1), 120).is_none());
+        assert!(p.current_slot(start - chrono::Duration::seconds(45), 120).is_none());
+        assert_eq!(p.current_slot(start, 120).as_deref(), Some("2026-12-15 20:31"));
+        assert!(p.current_slot(start + chrono::Duration::minutes(120), 120).is_some());
+        assert!(p.current_slot(start + chrono::Duration::minutes(121), 120).is_none());
     }
 
     #[test]

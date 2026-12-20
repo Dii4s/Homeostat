@@ -80,8 +80,8 @@ pub async fn apply(paths: &Paths, eligible: &[AvailableUpdate], full: bool, job:
     }
     #[cfg(not(windows))]
     {
-        let unit = linux::patch_unit(job, "patch");
-        let mut o = match linux::upgrade(eligible, full, Some(&unit), log).await {
+        let ctx = linux::UnitCtx::new(job, "patch", &paths.tmp());
+        let mut o = match linux::upgrade(eligible, full, Some(&ctx), log).await {
             Ok(o) => o,
             Err(e) => ApplyOutcome {
                 failed: eligible.iter().map(|u| u.id.clone()).collect(),
@@ -96,15 +96,15 @@ pub async fn apply(paths: &Paths, eligible: &[AvailableUpdate], full: bool, job:
 
 /// Réparation du système de paquets : (paquets supprimés ou à supprimer, erreur).
 #[allow(unused_variables, clippy::ptr_arg)]
-pub async fn repair(apply: bool, allow_remove: &[String], job: i64, log: &mut String) -> (Vec<String>, Option<String>) {
+pub async fn repair(paths: &Paths, apply: bool, allow_remove: &[String], job: i64, log: &mut String) -> (Vec<String>, Option<String>) {
     #[cfg(windows)]
     {
         (vec![], Some("réparation non prise en charge sous Windows".into()))
     }
     #[cfg(not(windows))]
     {
-        let unit = linux::patch_unit(job, "repair");
-        linux::repair(apply, allow_remove, Some(&unit), log).await
+        let ctx = linux::UnitCtx::new(job, "repair", &paths.tmp());
+        linux::repair(apply, allow_remove, Some(&ctx), log).await
     }
 }
 
@@ -144,23 +144,25 @@ pub async fn packages_broken() -> String {
     }
 }
 
-/// Unité de patch d'un job encore active (agent redémarré pendant le patch).
-#[allow(unused_variables)]
-pub async fn patch_still_running(job: i64) -> Option<String> {
+/// Reprise d'un patch ou d'une réparation interrompu par un arrêt de l'agent :
+/// attend la fin de l'unité systemd et renvoie le bilan réel (`None` : rien lancé).
+#[allow(unused_variables, clippy::ptr_arg)]
+pub async fn resume_interrupted(paths: &Paths, job: i64, log: &mut String) -> Option<ApplyOutcome> {
     #[cfg(windows)]
     {
         None
     }
     #[cfg(not(windows))]
     {
-        for step in ["patch", "repair"] {
-            let u = linux::patch_unit(job, step);
-            if linux::unit_active(&u).await {
-                return Some(u);
-            }
-        }
-        None
+        linux::resume(job, &paths.tmp(), log).await
     }
+}
+
+/// Fichiers de travail d'un job (état, journaux d'unité), à retirer une fois le résultat envoyé.
+#[allow(unused_variables)]
+pub fn clear_job_files(paths: &Paths, job: i64) {
+    #[cfg(not(windows))]
+    linux::clear_job_files(job, &paths.tmp());
 }
 
 pub async fn schedule_reboot(log: &mut String) -> Result<()> {
@@ -341,6 +343,7 @@ fn main() -> Result<()> {
                     collected_at: chrono::Utc::now(),
                     warnings: c.warnings,
                     update_error: c.update_error,
+                    refreshed: refresh || cfg!(windows),
                 };
                 println!("{}", serde_json::to_string_pretty(&inv)?);
                 Ok(())

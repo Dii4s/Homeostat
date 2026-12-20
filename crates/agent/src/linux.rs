@@ -5,6 +5,7 @@ use crate::{ApplyOutcome, Collected};
 use anyhow::{bail, Result};
 use homeostat_common::*;
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const APT_ENV: &[(&str, &str)] = &[
@@ -120,17 +121,46 @@ pub fn patch_unit(job: i64, step: &str) -> String {
     format!("homeostat-{step}-{job}")
 }
 
-/// Ligne de commande `systemd-run` qui exécute `program args` dans l'unité `unit`,
-/// avec l'environnement apt, en attendant la fin et en relayant la sortie.
-pub fn systemd_run_args(unit: &str, program: &str, args: &[&str]) -> Vec<String> {
+/// Unité transitoire d'une étape d'un job, avec le dossier où vont sa sortie
+/// (`<unité>.log`) et l'état du job (`<unité>.json`).
+#[derive(Clone, Debug)]
+pub struct UnitCtx {
+    pub unit: String,
+    pub dir: PathBuf,
+}
+
+impl UnitCtx {
+    pub fn new(job: i64, step: &str, dir: &Path) -> Self {
+        UnitCtx { unit: patch_unit(job, step), dir: dir.to_path_buf() }
+    }
+    fn sub(&self, suffix: &str) -> UnitCtx {
+        UnitCtx { unit: format!("{}-{suffix}", self.unit), dir: self.dir.clone() }
+    }
+    pub fn log(&self) -> PathBuf {
+        self.dir.join(format!("{}.log", self.unit))
+    }
+    fn state(&self) -> PathBuf {
+        self.dir.join(format!("{}.json", self.unit))
+    }
+}
+
+/// Ligne de commande `systemd-run` qui lance `program args` dans l'unité `unit`,
+/// avec l'environnement apt, SANS attendre la fin.
+///
+/// La sortie va dans un fichier (`log`) et non dans un tube vers l'agent (`--pipe`) :
+/// avec un tube, la mort de l'agent fermait le lecteur et la première écriture
+/// suivante de dpkg échouait (« Sub-process /usr/bin/dpkg exited unexpectedly »).
+/// `RemainAfterExit` garde l'unité chargée après la fin pour lire son vrai code
+/// (`systemctl show`) ; l'agent la nettoie ensuite.
+pub fn systemd_run_args(unit: &str, log: &str, program: &str, args: &[&str]) -> Vec<String> {
     let mut v = vec![
         format!("--unit={unit}"),
         "--description=Homeostat : mise à jour des paquets".to_string(),
         "--quiet".into(),
-        "--wait".into(),
-        "--pipe".into(),
-        "--collect".into(),
         "--service-type=exec".into(),
+        "--property=RemainAfterExit=yes".into(),
+        format!("--property=StandardOutput=append:{log}"),
+        format!("--property=StandardError=append:{log}"),
     ];
     v.extend(APT_ENV.iter().map(|(k, val)| format!("--setenv={k}={val}")));
     v.push(program.to_string());
@@ -138,25 +168,232 @@ pub fn systemd_run_args(unit: &str, program: &str, args: &[&str]) -> Vec<String>
     v
 }
 
-/// Lance une commande qui modifie le système de paquets, dans une unité à part
-/// quand c'est possible (`unit = None` : exécution directe, ex. lecture seule).
-async fn run_pkg(unit: Option<&str>, program: &str, args: &[&str], timeout: Duration) -> Result<Output> {
-    match unit {
-        Some(u) if has_systemd() => {
-            let a = systemd_run_args(u, program, args);
-            let a: Vec<&str> = a.iter().map(|s| s.as_str()).collect();
-            run("systemd-run", &a, APT_ENV, timeout).await
+/// État d'une unité transitoire, lu par `systemctl show`.
+#[derive(Debug, PartialEq)]
+pub enum UnitState {
+    /// En cours d'exécution.
+    Running,
+    /// Terminée : code de sortie (128 + n si tuée par le signal n) et `Result` systemd.
+    Exited { code: i32, result: String },
+    /// Inconnue de systemd (jamais lancée, nettoyée, machine redémarrée).
+    Gone,
+    /// Pas de réponse exploitable (bus systemd indisponible, pendant une mise à
+    /// jour du paquet systemd par exemple) : ne permet de rien conclure.
+    Unknown,
+}
+
+const UNIT_PROPS: &str = "--property=LoadState,ActiveState,SubState,Result,ExecMainCode,ExecMainStatus";
+
+pub fn parse_unit_show(text: &str) -> UnitState {
+    let get = |k: &str| text.lines().find_map(|l| l.strip_prefix(k)?.strip_prefix('=')).map(str::trim);
+    let Some(load) = get("LoadState") else { return UnitState::Unknown };
+    if load == "not-found" {
+        return UnitState::Gone;
+    }
+    let result = get("Result").unwrap_or("").to_string();
+    let status: i32 = get("ExecMainStatus").and_then(|s| s.parse().ok()).unwrap_or(-1);
+    // ExecMainCode : 1 = terminé normalement, 2/3 = tué / core dump, 0 = pas lancé.
+    let main_code = get("ExecMainCode").unwrap_or("0");
+    let code = match main_code {
+        "1" => status,
+        "2" | "3" => 128 + status,
+        _ => -1,
+    };
+    match (get("ActiveState").unwrap_or(""), get("SubState").unwrap_or("")) {
+        ("failed", _) => UnitState::Exited { code: if code == 0 { -1 } else { code }, result },
+        ("active", "exited") => UnitState::Exited { code, result },
+        ("inactive", _) if main_code != "0" || (!result.is_empty() && result != "success") => UnitState::Exited { code, result },
+        ("inactive", _) => UnitState::Gone,
+        ("", _) => UnitState::Unknown,
+        _ => UnitState::Running,
+    }
+}
+
+pub async fn unit_state(unit: &str) -> UnitState {
+    if !has_systemd() {
+        return UnitState::Gone;
+    }
+    match run("systemctl", &["show", UNIT_PROPS, unit], APT_ENV, Duration::from_secs(30)).await {
+        Ok(o) if o.ok() => parse_unit_show(&o.stdout),
+        _ => UnitState::Unknown,
+    }
+}
+
+/// Fin d'une unité : code de sortie (`None` : inconnu, l'unité a disparu) et `Result`.
+#[derive(Debug)]
+pub struct UnitEnd {
+    pub code: Option<i32>,
+    pub result: String,
+}
+
+/// Réponses « inconnue de systemd » consécutives exigées avant de conclure que
+/// l'unité a disparu : une seule réponse négative ne prouve rien.
+const GONE_CONFIRMATIONS: u32 = 3;
+const UNIT_POLL: Duration = Duration::from_secs(2);
+
+/// Attend la fin d'une unité. Les erreurs de connexion au bus ne comptent pas
+/// comme « terminée » ; une unité absente doit l'être plusieurs fois de suite.
+async fn wait_unit(unit: &str, timeout: Duration) -> Result<UnitEnd> {
+    let start = std::time::Instant::now();
+    let mut gone = 0;
+    loop {
+        match unit_state(unit).await {
+            UnitState::Exited { code, result } => return Ok(UnitEnd { code: Some(code), result }),
+            UnitState::Gone => {
+                gone += 1;
+                if gone >= GONE_CONFIRMATIONS {
+                    return Ok(UnitEnd { code: None, result: "unité disparue".into() });
+                }
+            }
+            UnitState::Running => gone = 0,
+            UnitState::Unknown => tracing::debug!(unit, "état de l'unité illisible (bus systemd indisponible ?)"),
         }
+        if start.elapsed() > timeout {
+            bail!("unité {unit} : délai de {}s dépassé (elle continue de tourner)", timeout.as_secs());
+        }
+        tokio::time::sleep(UNIT_POLL).await;
+    }
+}
+
+/// Lit la sortie d'une unité terminée, puis la retire (unité et journal).
+async fn collect_unit(c: &UnitCtx, end: &UnitEnd) -> Output {
+    let text = std::fs::read(c.log()).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+    let _ = run("systemctl", &["stop", &c.unit], APT_ENV, Duration::from_secs(60)).await;
+    let _ = run("systemctl", &["reset-failed", &c.unit], APT_ENV, Duration::from_secs(30)).await;
+    let _ = std::fs::remove_file(c.log());
+    let stderr = match end.code {
+        None => format!("unité {} : code de sortie inconnu ({})", c.unit, end.result),
+        Some(_) if !matches!(end.result.as_str(), "" | "success" | "exit-code") => format!("unité {} : {}", c.unit, end.result),
+        _ => String::new(),
+    };
+    Output { code: end.code.unwrap_or(-1), stdout: text, stderr }
+}
+
+async fn run_in_unit(c: &UnitCtx, program: &str, args: &[&str], timeout: Duration) -> Result<Output> {
+    std::fs::create_dir_all(&c.dir)?;
+    // Créé avant le lancement : après un redémarrage, sa présence dit que l'unité a été lancée.
+    std::fs::write(c.log(), b"")?;
+    let a = systemd_run_args(&c.unit, &c.log().to_string_lossy(), program, args);
+    let a: Vec<&str> = a.iter().map(|s| s.as_str()).collect();
+    let started = run("systemd-run", &a, APT_ENV, Duration::from_secs(120)).await?;
+    if !started.ok() {
+        let _ = std::fs::remove_file(c.log());
+        bail!("systemd-run (unité {}) : {}", c.unit, started.combined().trim());
+    }
+    let end = wait_unit(&c.unit, timeout).await?;
+    Ok(collect_unit(c, &end).await)
+}
+
+/// Lance une commande qui modifie le système de paquets, dans une unité à part
+/// quand c'est possible (`ctx = None` : exécution directe).
+async fn run_pkg(ctx: Option<&UnitCtx>, program: &str, args: &[&str], timeout: Duration) -> Result<Output> {
+    match ctx {
+        Some(c) if has_systemd() => run_in_unit(c, program, args, timeout).await,
         _ => run(program, args, APT_ENV, timeout).await,
     }
 }
 
-/// `true` si l'unité transitoire tourne encore (agent redémarré pendant un patch).
-pub async fn unit_active(unit: &str) -> bool {
-    if !has_systemd() {
-        return false;
+/// État d'un patch ou d'une réparation, écrit avant de toucher aux paquets pour
+/// établir le bilan réel même si l'agent redémarre entre-temps.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct JobState {
+    before: HashMap<String, String>,
+    eligible: Vec<AvailableUpdate>,
+}
+
+fn save_state(ctx: Option<&UnitCtx>, before: &HashMap<String, String>, eligible: &[AvailableUpdate]) {
+    let Some(c) = ctx else { return };
+    let st = JobState { before: before.clone(), eligible: eligible.to_vec() };
+    let r = std::fs::create_dir_all(&c.dir).and_then(|_| std::fs::write(c.state(), serde_json::to_vec(&st).unwrap_or_default()));
+    if let Err(e) = r {
+        tracing::warn!("état du job {} : {e}", c.unit);
     }
-    matches!(run("systemctl", &["is-active", "--quiet", unit], APT_ENV, Duration::from_secs(15)).await, Ok(o) if o.ok())
+}
+
+/// Supprime les fichiers d'un job (état, journaux) une fois son résultat envoyé.
+pub fn clear_job_files(job: i64, dir: &Path) {
+    for step in ["patch", "repair"] {
+        let c = UnitCtx::new(job, step, dir);
+        let _ = std::fs::remove_file(c.state());
+        let _ = std::fs::remove_file(c.log());
+        let _ = std::fs::remove_file(c.sub("configure").log());
+    }
+}
+
+/// Reprise d'un job interrompu par un arrêt de l'agent : attend la fin des unités
+/// encore actives, récupère leur sortie et leur vrai code, puis établit le bilan
+/// d'après l'état dpkg. `None` si le job n'avait encore rien lancé.
+pub async fn resume(job: i64, dir: &Path, log: &mut String) -> Option<ApplyOutcome> {
+    let mut outcome: Option<ApplyOutcome> = None;
+    for step in ["patch", "repair"] {
+        let main = UnitCtx::new(job, step, dir);
+        let mut error: Option<String> = None;
+        let mut seen = false;
+        for c in [main.sub("configure"), main.clone()] {
+            if !c.log().exists() {
+                continue;
+            }
+            seen = true;
+            let configure = c.unit.ends_with("-configure");
+            let end = if has_systemd() {
+                if matches!(unit_state(&c.unit).await, UnitState::Running | UnitState::Unknown) {
+                    log.push_str(&format!("L'unité {} a continué sans l'agent ; attente de sa fin…\n", c.unit));
+                }
+                match wait_unit(&c.unit, Duration::from_secs(3 * 3600)).await {
+                    Ok(e) => e,
+                    Err(e) => {
+                        error.get_or_insert(format!("{e:#}"));
+                        continue;
+                    }
+                }
+            } else {
+                // Sans systemd, la commande est morte avec l'agent.
+                UnitEnd { code: None, result: "interrompue avec l'agent".into() }
+            };
+            let out = collect_unit(&c, &end).await;
+            log.push_str(&format!("\n$ (unité {})\n{}", c.unit, out.combined()));
+            match end.code {
+                Some(0) => {}
+                // La réparation enchaîne `apt-get -f install` même si `dpkg --configure -a` échoue.
+                Some(_) if configure && step == "repair" => {}
+                Some(code) => {
+                    let what = if configure { "dpkg --configure -a" } else { "apt-get" };
+                    error.get_or_insert(format!("{what} a échoué (code {code}) : {}", apt_error_message(&out.combined())));
+                }
+                None => {
+                    log.push_str("Code de sortie inconnu : bilan établi d'après l'état des paquets.\n");
+                    if !has_systemd() {
+                        error.get_or_insert("apt/dpkg interrompu par l'arrêt de l'agent".into());
+                    }
+                }
+            }
+        }
+        let state: Option<JobState> = std::fs::read(main.state()).ok().and_then(|b| serde_json::from_slice(&b).ok());
+        if !seen && state.is_none() {
+            continue;
+        }
+        let mut o = ApplyOutcome { error, ..Default::default() };
+        if let Some(st) = state {
+            match pkg_states().await {
+                Ok((after, broken)) => {
+                    let (applied, failed, extra, removed) = diff_versions(&st.before, &after, &broken, &st.eligible);
+                    if !extra.is_empty() {
+                        log.push_str(&format!("\nAutres paquets installés ou mis à jour ({}) : {}\n", extra.len(), extra.join(", ")));
+                    }
+                    if !removed.is_empty() {
+                        log.push_str(&format!("Paquets supprimés ({}) : {}\n", removed.len(), removed.join(", ")));
+                    }
+                    (o.applied, o.failed, o.removed) = (applied, failed, removed);
+                }
+                Err(e) => {
+                    o.failed = st.eligible.iter().map(|u| u.id.clone()).collect();
+                    o.error.get_or_insert(format!("état des paquets illisible : {e:#}"));
+                }
+            }
+        }
+        outcome = Some(o);
+    }
+    outcome
 }
 
 // ---------------------------------------------------------------------------
@@ -176,15 +413,28 @@ pub fn apt_update_errors(output: &str) -> Vec<String> {
         .collect()
 }
 
-/// Message d'erreur d'apt à afficher : les lignes `E:`, sinon les dernières lignes.
+/// Message d'erreur d'apt à afficher : les erreurs de dpkg qui nomment le paquet
+/// en cause (`dpkg: error processing …` et la ligne de détail qui suit), puis les
+/// lignes `E:` ; à défaut, les dernières lignes.
 pub fn apt_error_message(output: &str) -> String {
-    let e: Vec<&str> = output.lines().map(str::trim).filter(|l| l.starts_with("E: ")).collect();
-    let lines: Vec<&str> = if e.is_empty() {
-        let all: Vec<&str> = output.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-        all[all.len().saturating_sub(3)..].to_vec()
-    } else {
-        e
-    };
+    let all: Vec<&str> = output.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let mut lines: Vec<String> = vec![];
+    for (i, l) in all.iter().enumerate() {
+        if l.starts_with("dpkg: error processing") {
+            let detail = all.get(i + 1).filter(|d| !d.starts_with("dpkg: ") && !d.starts_with("E: ") && !d.starts_with("Errors were encountered"));
+            let entry = match detail {
+                Some(d) => format!("{l} {d}"),
+                None => l.to_string(),
+            };
+            if !lines.contains(&entry) {
+                lines.push(entry);
+            }
+        }
+    }
+    lines.extend(all.iter().filter(|l| l.starts_with("E: ")).map(|l| l.to_string()));
+    if lines.is_empty() {
+        lines = all[all.len().saturating_sub(3)..].iter().map(|l| l.to_string()).collect();
+    }
     let msg = lines.join(" | ");
     if msg.chars().count() > 600 {
         format!("{}…", msg.chars().take(600).collect::<String>())
@@ -380,13 +630,13 @@ pub fn diff_versions(
 }
 
 /// Termine une installation interrompue (paquets dépaquetés mais non configurés).
-async fn configure_pending(unit: Option<&str>, log: &mut String) -> Result<()> {
+async fn configure_pending(ctx: Option<&UnitCtx>, log: &mut String) -> Result<()> {
     let audit = dpkg_audit().await;
     if audit.is_empty() {
         return Ok(());
     }
     log.push_str(&format!("\n$ dpkg --configure -a (installation précédente inachevée)\n{audit}\n"));
-    let fix = run_pkg(unit.map(|u| format!("{u}-configure")).as_deref(), "dpkg", DPKG_CONFIGURE, Duration::from_secs(3600)).await?;
+    let fix = run_pkg(ctx.map(|c| c.sub("configure")).as_ref(), "dpkg", DPKG_CONFIGURE, Duration::from_secs(3600)).await?;
     log.push_str(&fix.combined());
     if !fix.ok() {
         bail!("dpkg --configure -a a échoué (code {}) : {}", fix.code, apt_error_message(&fix.combined()));
@@ -394,15 +644,16 @@ async fn configure_pending(unit: Option<&str>, log: &mut String) -> Result<()> {
     Ok(())
 }
 
-pub async fn upgrade(eligible: &[AvailableUpdate], full: bool, unit: Option<&str>, log: &mut String) -> Result<ApplyOutcome> {
+pub async fn upgrade(eligible: &[AvailableUpdate], full: bool, ctx: Option<&UnitCtx>, log: &mut String) -> Result<ApplyOutcome> {
+    let (before, _) = pkg_states().await?;
+    save_state(ctx, &before, eligible);
     // Toujours terminer d'abord une installation inachevée : un paquet déjà à la
     // nouvelle version mais non configuré n'apparaît plus dans les MAJ.
-    let mut error = configure_pending(unit, log).await.err().map(|e| format!("{e:#}"));
+    let mut error = configure_pending(ctx, log).await.err().map(|e| format!("{e:#}"));
     if eligible.is_empty() {
         log.push_str("Aucune mise à jour éligible.\n");
         return Ok(ApplyOutcome { error, ..Default::default() });
     }
-    let (before, _) = pkg_states().await?;
     let mut args: Vec<&str> = APT_OPTS.to_vec();
     let names: Vec<String> = eligible.iter().map(|u| u.id.clone()).collect();
     if full {
@@ -413,7 +664,7 @@ pub async fn upgrade(eligible: &[AvailableUpdate], full: bool, unit: Option<&str
     }
     if error.is_none() {
         log.push_str(&format!("$ apt-get {}\n", args.join(" ")));
-        match run_pkg(unit, "apt-get", &args, Duration::from_secs(3 * 3600)).await {
+        match run_pkg(ctx, "apt-get", &args, Duration::from_secs(3 * 3600)).await {
             Ok(out) => {
                 log.push_str(&out.combined());
                 if !out.ok() {
@@ -453,7 +704,7 @@ pub fn parse_fix_simulation(output: &str) -> (Vec<String>, Vec<String>) {
 }
 
 /// Réparation : aperçu (`apply = false`) ou application. Renvoie (journal, supprimés, erreur).
-pub async fn repair(apply: bool, allow_remove: &[String], unit: Option<&str>, log: &mut String) -> (Vec<String>, Option<String>) {
+pub async fn repair(apply: bool, allow_remove: &[String], ctx: Option<&UnitCtx>, log: &mut String) -> (Vec<String>, Option<String>) {
     let audit = dpkg_audit().await;
     log.push_str(&format!(
         "État dpkg (dpkg --audit) : {}\n",
@@ -491,15 +742,18 @@ pub async fn repair(apply: bool, allow_remove: &[String], unit: Option<&str>, lo
             )),
         );
     }
+    if let Ok((before, _)) = pkg_states().await {
+        save_state(ctx, &before, &[]);
+    }
     log.push_str("\n$ dpkg --configure -a\n");
-    match run_pkg(unit.map(|u| format!("{u}-configure")).as_deref(), "dpkg", DPKG_CONFIGURE, Duration::from_secs(3600)).await {
+    match run_pkg(ctx.map(|c| c.sub("configure")).as_ref(), "dpkg", DPKG_CONFIGURE, Duration::from_secs(3600)).await {
         Ok(o) => log.push_str(&o.combined()),
         Err(e) => return (vec![], Some(format!("dpkg --configure -a : {e:#}"))),
     }
     let mut args: Vec<&str> = APT_OPTS.to_vec();
     args.extend(["-f", "install"]);
     log.push_str(&format!("\n$ apt-get {}\n", args.join(" ")));
-    let out = match run_pkg(unit, "apt-get", &args, Duration::from_secs(3 * 3600)).await {
+    let out = match run_pkg(ctx, "apt-get", &args, Duration::from_secs(3 * 3600)).await {
         Ok(o) => o,
         Err(e) => return (vec![], Some(format!("apt-get -f install : {e:#}"))),
     };
@@ -590,6 +844,27 @@ mod tests {
         assert_eq!(apt_error_message("a\nb\nc\nd\n"), "b | c | d");
     }
 
+    /// Retour 2, point C : le message nomme le paquet en cause (sortie réelle d'apt).
+    #[test]
+    fn apt_error_names_package() {
+        let out = "Setting up homeostat-test-postinst (2.0) ...\npostinst va echouer\n\
+                   dpkg: error processing package homeostat-test-postinst (--configure):\n \
+                   installed homeostat-test-postinst package post-installation script subprocess returned error exit status 1\n\
+                   Setting up homeostat-test-ok (2.0) ...\n\
+                   dpkg: error processing archive /var/cache/apt/archives/libx_2_amd64.deb (--unpack):\n \
+                   trying to overwrite '/usr/lib/x.so', which is also in package liby 1\n\
+                   Errors were encountered while processing:\n homeostat-test-postinst\n /var/cache/apt/archives/libx_2_amd64.deb\n\
+                   E: Sub-process /usr/bin/dpkg returned an error code (1)\n";
+        assert_eq!(
+            apt_error_message(out),
+            "dpkg: error processing package homeostat-test-postinst (--configure): installed homeostat-test-postinst package \
+             post-installation script subprocess returned error exit status 1 | \
+             dpkg: error processing archive /var/cache/apt/archives/libx_2_amd64.deb (--unpack): \
+             trying to overwrite '/usr/lib/x.so', which is also in package liby 1 | \
+             E: Sub-process /usr/bin/dpkg returned an error code (1)"
+        );
+    }
+
     /// Bug 5 : aperçu de la réparation, suppressions comprises.
     #[test]
     fn fix_simulation() {
@@ -605,12 +880,164 @@ mod tests {
     fn systemd_run_command() {
         let unit = patch_unit(42, "patch");
         assert_eq!(unit, "homeostat-patch-42");
-        let a = systemd_run_args(&unit, "apt-get", &["-y", "dist-upgrade"]);
+        let a = systemd_run_args(&unit, "/var/lib/homeostat-agent/tmp/homeostat-patch-42.log", "apt-get", &["-y", "dist-upgrade"]);
         assert_eq!(a[0], "--unit=homeostat-patch-42");
-        assert!(a.contains(&"--wait".to_string()) && a.contains(&"--pipe".to_string()));
+        // Retour 2, point A : jamais de tube vers l'agent (sa mort faisait échouer dpkg),
+        // pas d'attente bloquante ni de nettoyage automatique (code de sortie perdu).
+        for bad in ["--pipe", "--wait", "--collect", "-P", "-t", "--pty"] {
+            assert!(!a.contains(&bad.to_string()), "{bad}");
+        }
+        assert!(a.contains(&"--property=StandardOutput=append:/var/lib/homeostat-agent/tmp/homeostat-patch-42.log".to_string()));
+        assert!(a.contains(&"--property=StandardError=append:/var/lib/homeostat-agent/tmp/homeostat-patch-42.log".to_string()));
+        assert!(a.contains(&"--property=RemainAfterExit=yes".to_string()));
         assert!(a.contains(&"--setenv=DEBIAN_FRONTEND=noninteractive".to_string()));
         let p = a.iter().position(|x| x == "apt-get").unwrap();
         assert_eq!(&a[p..], ["apt-get", "-y", "dist-upgrade"]);
+    }
+
+    /// Retour 2, point A : lecture du vrai résultat de l'unité ; une erreur de bus
+    /// n'est pas une unité terminée.
+    #[test]
+    fn unit_show_parsing() {
+        let show = |a: &str, s: &str, r: &str, c: &str, st: &str| {
+            parse_unit_show(&format!("LoadState=loaded\nActiveState={a}\nSubState={s}\nResult={r}\nExecMainCode={c}\nExecMainStatus={st}\n"))
+        };
+        assert_eq!(show("active", "running", "success", "0", "0"), UnitState::Running);
+        assert_eq!(show("activating", "start", "success", "0", "0"), UnitState::Running);
+        assert_eq!(show("active", "exited", "success", "1", "0"), UnitState::Exited { code: 0, result: "success".into() });
+        assert_eq!(show("failed", "failed", "exit-code", "1", "100"), UnitState::Exited { code: 100, result: "exit-code".into() });
+        assert_eq!(show("failed", "failed", "signal", "2", "9"), UnitState::Exited { code: 137, result: "signal".into() });
+        assert_eq!(parse_unit_show("LoadState=not-found\nActiveState=inactive\nResult=success\nExecMainCode=0\nExecMainStatus=0\n"), UnitState::Gone);
+        // « Failed to connect to system scope bus » : sortie vide → inconnu, pas « inactive ».
+        assert_eq!(parse_unit_show(""), UnitState::Unknown);
+    }
+
+    /// Retour 2, point A : test RÉEL sous systemd (root requis, modifie dpkg) :
+    /// `sudo cargo test -p homeostat-agent -- --ignored systemd_`.
+    /// Un patch est lancé par un processus « agent » tué en plein postinst ; la
+    /// reprise doit trouver le paquet installé, la sortie complète et le vrai code.
+    #[test]
+    #[ignore]
+    fn systemd_patch_survives_agent_death() {
+        use std::process::Command;
+        const PKG: &str = "homeostat-sdtest";
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let up = |v: &str| AvailableUpdate {
+            id: PKG.into(),
+            name: PKG.into(),
+            current_version: None,
+            new_version: Some(v.into()),
+            source: PackageSource::Apt,
+            security: false,
+            kb: None,
+            severity: None,
+            origin: None,
+            category: None,
+        };
+        // Processus « agent » : lance le patch puis se fait tuer par le test.
+        if let Ok(spec) = std::env::var("HOMEOSTAT_SD_HELPER") {
+            let (job, dir, version) = {
+                let f: Vec<&str> = spec.split('|').collect();
+                (f[0].parse::<i64>().unwrap(), PathBuf::from(f[1]), f[2].to_string())
+            };
+            let ctx = UnitCtx::new(job, "patch", &dir);
+            let mut log = String::new();
+            let _ = rt.block_on(upgrade(&[up(&version)], false, Some(&ctx), &mut log));
+            return;
+        }
+        assert!(has_systemd(), "systemd requis");
+        let sh = |c: &str| {
+            let o = Command::new("sh").arg("-c").arg(c).output().unwrap();
+            assert!(o.status.success(), "{c}\n{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+            String::from_utf8_lossy(&o.stdout).into_owned()
+        };
+        let root = std::env::temp_dir().join(format!("homeostat-sdtest-{}", std::process::id()));
+        let repo = root.join("repo");
+        let work = root.join("work");
+        std::fs::create_dir_all(&repo).unwrap();
+        // Paquets : 1.0 ; 2.0 dont le postinst écrit pendant 8 s ; 3.0 dont le postinst échoue.
+        let build = |v: &str, postinst: &str| {
+            let d = root.join(format!("build-{v}"));
+            std::fs::create_dir_all(d.join("DEBIAN")).unwrap();
+            std::fs::write(
+                d.join("DEBIAN/control"),
+                format!("Package: {PKG}\nVersion: {v}\nArchitecture: all\nMaintainer: test <test@example.invalid>\nDescription: test\n"),
+            )
+            .unwrap();
+            let p = d.join("DEBIAN/postinst");
+            std::fs::write(&p, format!("#!/bin/sh\n{postinst}\n")).unwrap();
+            sh(&format!(
+                "chmod 755 {d} {d}/DEBIAN {p} && chmod 644 {d}/DEBIAN/control && dpkg-deb -b {d} {r}/{PKG}_{v}_all.deb >/dev/null",
+                d = d.display(),
+                p = p.display(),
+                r = repo.display()
+            ));
+        };
+        build("1.0", "exit 0");
+        build("2.0", r#"[ "$1" = configure ] && for i in 1 2 3 4 5 6 7 8; do echo "postinst etape $i"; sleep 1; done; exit 0"#);
+        build("3.0", r#"[ "$1" = configure ] && { echo "postinst va echouer"; sleep 4; echo "echec voulu" >&2; exit 1; }; exit 0"#);
+        let list = format!("/etc/apt/sources.list.d/{PKG}.list");
+        let only_repo = format!("-o Dir::Etc::sourcelist={list} -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0");
+        let publish = |versions: &[&str]| {
+            let keep: Vec<String> = versions.iter().map(|v| format!("{PKG}_{v}_all.deb")).collect();
+            sh(&format!(
+                "cd {r} && mkdir -p pub && rm -f pub/* && cp {k} pub/ && cd pub && dpkg-scanpackages . /dev/null 2>/dev/null > Packages",
+                r = repo.display(),
+                k = keep.join(" ")
+            ));
+            sh(&format!("apt-get -q update {only_repo} >/dev/null"));
+        };
+        std::fs::write(&list, format!("deb [trusted=yes] file:{}/pub ./\n", repo.display())).unwrap();
+        sh(&format!("dpkg -i {}/{PKG}_1.0_all.deb >/dev/null", repo.display()));
+
+        // Lance le patch dans un processus « agent », le tue en plein postinst, puis reprend.
+        let scenario = |job: i64, version: &str, wait_for: &str| -> (ApplyOutcome, String) {
+            publish(&[version]);
+            let ctx = UnitCtx::new(job, "patch", &work);
+            let mut agent = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "linux::tests::systemd_patch_survives_agent_death", "--ignored", "--nocapture"])
+                .env("HOMEOSTAT_SD_HELPER", format!("{job}|{}|{version}", work.display()))
+                .spawn()
+                .unwrap();
+            // Tué en plein postinst : repère la ligne attendue, sinon 3 s après le
+            // démarrage de l'unité (ne dépend pas du fichier de sortie).
+            let t0 = std::time::Instant::now();
+            while rt.block_on(unit_state(&ctx.unit)) != UnitState::Running {
+                assert!(t0.elapsed() < Duration::from_secs(120), "unité non démarrée");
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            let t1 = std::time::Instant::now();
+            while t1.elapsed() < Duration::from_secs(3) && !std::fs::read_to_string(ctx.log()).unwrap_or_default().contains(wait_for) {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            agent.kill().unwrap();
+            agent.wait().unwrap();
+            assert_eq!(rt.block_on(unit_state(&ctx.unit)), UnitState::Running, "apt doit survivre à l'agent");
+            let mut log = String::new();
+            let o = rt.block_on(resume(job, &work, &mut log)).expect("job repris");
+            assert_eq!(rt.block_on(unit_state(&ctx.unit)), UnitState::Gone, "unité nettoyée");
+            clear_job_files(job, &work);
+            assert!(!ctx.log().exists() && !ctx.state().exists());
+            (o, log)
+        };
+
+        // 1. Patch réussi malgré la mort de l'agent : succès, sortie complète.
+        let (o, log) = scenario(900001, "2.0", "postinst etape 2");
+        assert_eq!(o.applied, [PKG], "{log}");
+        assert!(o.failed.is_empty() && o.error.is_none(), "{o:?}\n{log}");
+        assert!(log.contains("postinst etape 8"), "sortie écrite après la mort de l'agent perdue :\n{log}");
+        assert_eq!(sh(&format!("dpkg-query -W -f '${{db:Status-Abbrev}}${{Version}}' {PKG}")), "ii 2.0");
+
+        // 2. Échec réel après la mort de l'agent : vrai code et vrai message.
+        let (o, log) = scenario(900002, "3.0", "postinst va echouer");
+        assert_eq!(o.failed, [PKG], "{log}");
+        let e = o.error.clone().unwrap_or_default();
+        assert!(e.contains("apt-get a échoué (code 100)") && e.contains("dpkg: error processing package homeostat-sdtest"), "{e}\n{log}");
+        assert!(log.contains("echec voulu"), "{log}");
+
+        // Nettoyage.
+        sh(&format!("dpkg --purge --force-all {PKG} >/dev/null 2>&1 || true; rm -f {list}; rm -rf {}", root.display()));
+        let _ = Command::new("sh").arg("-c").arg(format!("rm -f /var/lib/apt/lists/*{}*", repo.display().to_string().replace('/', "_"))).status();
     }
 
     /// Point 8 : le bilan vient de l'état réel des paquets, même si apt a échoué.
