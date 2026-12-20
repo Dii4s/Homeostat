@@ -863,17 +863,19 @@ GitHub Actions :
   scripts, et **test réel sous systemd** (runner Ubuntu, root) : un patch lancé dans son unité,
   processus « agent » tué en plein postinst, reprise → paquet installé, sortie complète, vrai code
   de sortie (succès puis échec de postinst).
-* **release.yml** (tag `v*`) : `build-release.sh`, publication d'une **GitHub Release** (debs,
+* **release.yml** : après une CI verte sur `main`, crée le tag `v<version>` (version de
+  `Cargo.toml`) s'il n'existe pas encore — ou se lance sur un tag `v*` poussé à la main —, puis
+  `build-release.sh` et publication d'une **GitHub Release** (debs,
   exe Windows, binaire Linux, `install-agent.ps1`, sommes SHA-256). Visibilité de la Release =
   celle du dépôt (privé). **Aucune image n'est publiée sur un registre** : l'image Docker est
   construite localement (`docker compose up -d --build`, tag `homeostat:local`).
 
 Publier une version :
 
-```bash
-# incrémenter workspace.package.version dans Cargo.toml
-git tag v0.2.0 && git push origin v0.2.0
-```
+Incrémenter `workspace.package.version` dans `Cargo.toml` (et `Cargo.lock`), pousser sur `main` :
+le tag et la Release sont créés automatiquement une fois la CI verte. Un tag `v*` poussé à la main
+fonctionne aussi. Les tags créés par le workflow (jeton `GITHUB_TOKEN`) ne relancent pas
+d'autres workflows : la construction se fait dans le même workflow.
 
 ---
 

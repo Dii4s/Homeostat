@@ -1,8 +1,16 @@
 name: Release
 
+# Une version est publiée :
+# - automatiquement après une CI verte sur main, si la version de Cargo.toml n'a pas
+#   encore de tag (le job « tag » crée v<version>) ;
+# - ou par un tag v* poussé à la main.
 on:
   push:
     tags: ["v*"]
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -12,10 +20,39 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  tag:
+    if: github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.t.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+      - id: t
+        name: Tag v<version> s'il n'existe pas
+        run: |
+          V=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          [ -n "$V" ] || { echo "version introuvable dans Cargo.toml"; exit 1; }
+          if git ls-remote --exit-code --tags origin "refs/tags/v$V" >/dev/null; then
+            echo "v$V existe déjà : rien à publier"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "v$V" -m "v$V"
+          git push origin "v$V"
+          echo "tag=v$V" >> "$GITHUB_OUTPUT"
+
   packages:
+    needs: tag
+    # Tag poussé à la main ou lancement manuel : le job « tag » est sauté.
+    if: always() && needs.tag.result != 'failure' && (github.event_name != 'workflow_run' || needs.tag.outputs.tag != '')
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.tag.outputs.tag || github.ref }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-gnu
@@ -31,9 +68,10 @@ jobs:
           name: homeostat-dist
           path: dist/
       - name: Publication GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: needs.tag.outputs.tag != '' || startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ needs.tag.outputs.tag || github.ref_name }}
           files: |
             dist/*.deb
             dist/agents/homeostat-agent-windows-amd64.exe
