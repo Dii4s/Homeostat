@@ -48,7 +48,10 @@ impl Api {
         let cert = std::fs::read_to_string(paths.cert())?;
         let key = std::fs::read_to_string(paths.key())?;
         let tls = tls::mtls_config(&ca, &cert, &key, cfg.relaxed_hostname_check)?;
-        Ok(Api { http: build(tls, Duration::from_secs(90))?, base: cfg.server_url.trim_end_matches('/').to_string() })
+        Ok(Api {
+            http: build(tls, Duration::from_secs(90))?,
+            base: cfg.server_url.trim_end_matches('/').to_string(),
+        })
     }
 
     async fn check(resp: reqwest::Response) -> Result<reqwest::Response> {
@@ -61,7 +64,11 @@ impl Api {
             .ok()
             .and_then(|v| v["error"].as_str().map(String::from))
             .unwrap_or_else(|| body.chars().take(300).collect());
-        Err(HttpError { status: status.as_u16(), message: msg }.into())
+        Err(HttpError {
+            status: status.as_u16(),
+            message: msg,
+        }
+        .into())
     }
 
     pub async fn poll(&self, wait: u64) -> Result<PollResponse> {
@@ -75,14 +82,23 @@ impl Api {
     }
 
     pub async fn inventory(&self, inv: &Inventory) -> Result<()> {
-        let r = self.http.post(format!("{}/api/v1/inventory", self.base)).json(inv).send().await?;
+        let r = self
+            .http
+            .post(format!("{}/api/v1/inventory", self.base))
+            .json(inv)
+            .send()
+            .await?;
         Self::check(r).await?;
         Ok(())
     }
 
     /// `Ok(false)` si le serveur a annulé le job entre-temps.
     pub async fn job_start(&self, id: i64) -> Result<bool> {
-        let r = self.http.post(format!("{}/api/v1/jobs/{id}/start", self.base)).send().await?;
+        let r = self
+            .http
+            .post(format!("{}/api/v1/jobs/{id}/start", self.base))
+            .send()
+            .await?;
         if r.status() == reqwest::StatusCode::CONFLICT {
             return Ok(false);
         }
@@ -91,7 +107,12 @@ impl Api {
     }
 
     pub async fn job_result(&self, id: i64, res: &JobResult) -> Result<()> {
-        let r = self.http.post(format!("{}/api/v1/jobs/{id}/result", self.base)).json(res).send().await?;
+        let r = self
+            .http
+            .post(format!("{}/api/v1/jobs/{id}/result", self.base))
+            .json(res)
+            .send()
+            .await?;
         Self::check(r).await?;
         Ok(())
     }
@@ -100,9 +121,17 @@ impl Api {
     /// par le serveur, puis remplacement des fichiers sans fenêtre d'incohérence.
     pub async fn renew_certificate(&self, paths: &Paths) -> Result<()> {
         let (key, csr_pem) = new_key_and_csr()?;
-        let r = self.http.post(format!("{}/api/v1/renew", self.base)).json(&RenewRequest { csr_pem }).send().await?;
+        let r = self
+            .http
+            .post(format!("{}/api/v1/renew", self.base))
+            .json(&RenewRequest { csr_pem })
+            .send()
+            .await?;
         let resp: RenewResponse = Self::check(r).await?.json().await?;
-        anyhow::ensure!(!tls::pem_certs(&resp.cert_pem)?.is_empty(), "certificat renouvelé vide");
+        anyhow::ensure!(
+            !tls::pem_certs(&resp.cert_pem)?.is_empty(),
+            "certificat renouvelé vide"
+        );
         // La clé d'abord, le certificat ensuite : la présence de agent.crt.new
         // signifie que la paire est complète (cf. finish_pending_renewal).
         write_private(&pending(&paths.key()), key.serialize_pem().as_bytes())?;
@@ -137,16 +166,25 @@ pub fn finish_pending_renewal(paths: &Paths) -> Result<bool> {
 fn new_key_and_csr() -> Result<(rcgen::KeyPair, String)> {
     let key = rcgen::KeyPair::generate()?;
     let mut params = rcgen::CertificateParams::default();
-    params.distinguished_name.push(rcgen::DnType::CommonName, crate::sysinfo::hostname());
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, crate::sysinfo::hostname());
     let csr = params.serialize_request(&key)?;
     Ok((key, csr.pem()?))
 }
 
 /// Enrôlement : récupère la CA, vérifie son empreinte, envoie la CSR.
 pub async fn enroll(cfg: &mut AgentConfig, paths: &Paths, os: OsKind) -> Result<String> {
-    let token = cfg.enroll_token.clone().filter(|t| !t.is_empty()).context("aucun jeton d'enrôlement (--token)")?;
+    let token = cfg
+        .enroll_token
+        .clone()
+        .filter(|t| !t.is_empty())
+        .context("aucun jeton d'enrôlement (--token)")?;
     anyhow::ensure!(!cfg.server_url.is_empty(), "server_url manquant (--server)");
-    anyhow::ensure!(!cfg.ca_fingerprint.is_empty(), "empreinte de CA manquante (--ca-fingerprint)");
+    anyhow::ensure!(
+        !cfg.ca_fingerprint.is_empty(),
+        "empreinte de CA manquante (--ca-fingerprint)"
+    );
     let base = cfg.server_url.trim_end_matches('/').to_string();
 
     // 1. CA du serveur, vérifiée par empreinte.
@@ -170,16 +208,31 @@ pub async fn enroll(cfg: &mut AgentConfig, paths: &Paths, os: OsKind) -> Result<
     let (key, csr_pem) = new_key_and_csr()?;
     let hostname = crate::sysinfo::hostname();
 
-    let client = build(tls::pinned_config(&ca_pem, cfg.relaxed_hostname_check)?, Duration::from_secs(60))?;
+    let client = build(
+        tls::pinned_config(&ca_pem, cfg.relaxed_hostname_check)?,
+        Duration::from_secs(60),
+    )?;
     let r = client
         .post(format!("{base}/api/v1/enroll"))
-        .json(&EnrollRequest { token, hostname, os, csr_pem, agent_version: AGENT_VERSION.into() })
+        .json(&EnrollRequest {
+            token,
+            hostname,
+            os,
+            csr_pem,
+            agent_version: AGENT_VERSION.into(),
+        })
         .send()
         .await?;
     let resp: EnrollResponse = Api::check(r).await?.json().await?;
     // La CA renvoyée doit être exactement celle épinglée.
-    let returned = tls::pem_certs(&resp.ca_pem)?.into_iter().next().context("CA absente de la réponse")?;
-    anyhow::ensure!(fingerprint_der(&returned) == want, "la CA renvoyée à l'enrôlement diffère de la CA épinglée");
+    let returned = tls::pem_certs(&resp.ca_pem)?
+        .into_iter()
+        .next()
+        .context("CA absente de la réponse")?;
+    anyhow::ensure!(
+        fingerprint_der(&returned) == want,
+        "la CA renvoyée à l'enrôlement diffère de la CA épinglée"
+    );
 
     crate::config::lock_down(paths);
     write_private(&paths.key(), key.serialize_pem().as_bytes())?;
@@ -198,10 +251,15 @@ mod tests {
     use super::*;
 
     fn paths(name: &str) -> Paths {
-        let base = std::env::temp_dir().join(format!("homeostat-test-{name}-{}", std::process::id()));
+        let base =
+            std::env::temp_dir().join(format!("homeostat-test-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
-        Paths { config: base.join("agent.toml"), data: base.clone(), logs: base.join("logs") }
+        Paths {
+            config: base.join("agent.toml"),
+            data: base.clone(),
+            logs: base.join("logs"),
+        }
     }
 
     #[test]
@@ -231,7 +289,10 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            assert_eq!(std::fs::metadata(p.key()).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(
+                std::fs::metadata(p.key()).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
         }
         let _ = std::fs::remove_dir_all(&p.data);
     }

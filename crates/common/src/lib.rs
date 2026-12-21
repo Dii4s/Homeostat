@@ -113,6 +113,10 @@ pub struct InstalledPackage {
     pub publisher: Option<String>,
     #[serde(default)]
     pub arch: Option<String>,
+    /// Windows : application installée pour un seul utilisateur (ruche `HKEY_USERS\<SID>`),
+    /// hors de portée du winget de SYSTEM. Valeur = nom du compte.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -137,6 +141,19 @@ pub struct AvailableUpdate {
     /// Nature Windows Update : `driver`, `preview` (facultative/préversion), `upgrade` (fonctionnalité).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub category: Option<String>,
+    /// Paquet retenu sur la machine (`apt-mark hold`) : affiché, jamais installé.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub held: bool,
+}
+
+/// Espace d'un système de fichiers surveillé (`/`, `/boot`, `/var` ; disques locaux Windows).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DiskUsage {
+    /// Point de montage (`/var`) ou lecteur (`C:`).
+    pub mount: String,
+    pub total_bytes: u64,
+    /// Espace disponible (pour root sous Linux : hors réserve du système de fichiers).
+    pub free_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -165,6 +182,9 @@ pub struct Inventory {
     /// Absent (agents antérieurs) : `true`.
     #[serde(default = "default_true")]
     pub refreshed: bool,
+    /// Espace disque, pour alerter avant qu'un patch échoue faute de place.
+    #[serde(default)]
+    pub disks: Vec<DiskUsage>,
 }
 
 fn default_true() -> bool {
@@ -218,6 +238,10 @@ pub enum JobKind {
         /// Catégories bannies : jamais installées, même si sélectionnées.
         #[serde(default)]
         blocked: Vec<BlockCategory>,
+        /// Après un patch réussi : supprimer les paquets devenus inutiles
+        /// (`apt-get autoremove`, dont les anciens noyaux).
+        #[serde(default)]
+        autoremove: bool,
     },
     /// Redémarre l'hôte.
     Reboot,
@@ -248,6 +272,10 @@ impl JobKind {
 pub struct Job {
     pub id: i64,
     pub kind: JobKind,
+    /// Fin de la fenêtre de maintenance (patch planifié) : au-delà, l'agent ne
+    /// redémarre pas la machine après la reprise d'un patch interrompu.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_after: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -377,18 +405,35 @@ impl BlockCategory {
     }
 }
 
-const PRERELEASE_WORDS: &[&str] =
-    &["alpha", "beta", "rc", "pre", "preview", "nightly", "dev", "canary", "insider", "insiders", "snapshot", "unstable"];
+const PRERELEASE_WORDS: &[&str] = &[
+    "alpha", "beta", "rc", "pre", "preview", "nightly", "dev", "canary", "insider", "insiders",
+    "snapshot", "unstable",
+];
 
 /// Mots alphabétiques d'une chaîne, en minuscules.
 fn words(s: &str) -> impl Iterator<Item = String> + '_ {
-    s.split(|c: char| !c.is_ascii_alphabetic()).filter(|w| !w.is_empty()).map(|w| w.to_ascii_lowercase())
+    s.split(|c: char| !c.is_ascii_alphabetic())
+        .filter(|w| !w.is_empty())
+        .map(|w| w.to_ascii_lowercase())
 }
 
 /// Premier numéro de version (époque Debian retirée). `None` pour les versions-dates (≥ 1990).
 fn major_of(v: &str) -> Option<u64> {
-    let v = v.split_once(':').map(|(e, rest)| if e.chars().all(|c| c.is_ascii_digit()) { rest } else { v }).unwrap_or(v);
-    let digits: String = v.trim_start_matches(['v', 'V']).chars().take_while(|c| c.is_ascii_digit()).collect();
+    let v = v
+        .split_once(':')
+        .map(|(e, rest)| {
+            if e.chars().all(|c| c.is_ascii_digit()) {
+                rest
+            } else {
+                v
+            }
+        })
+        .unwrap_or(v);
+    let digits: String = v
+        .trim_start_matches(['v', 'V'])
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
     digits.parse().ok().filter(|m| *m < 1990)
 }
 
@@ -396,10 +441,21 @@ fn major_of(v: &str) -> Option<u64> {
 pub fn update_categories(u: &AvailableUpdate) -> Vec<BlockCategory> {
     let mut c = Vec::new();
     let new_v = u.new_version.as_deref().unwrap_or("");
-    let id_words: Vec<String> = if u.source == PackageSource::Winget { words(&u.id).collect() } else { vec![] };
+    let id_words: Vec<String> = if u.source == PackageSource::Winget {
+        words(&u.id).collect()
+    } else {
+        vec![]
+    };
     // « 134.0b3 », « 135.0a1 » : lettre a/b encadrée de chiffres (tzdata « 2025b » n'est pas concerné).
-    let short_tag = new_v.as_bytes().windows(3).any(|w| w[0].is_ascii_digit() && matches!(w[1], b'a' | b'b') && w[2].is_ascii_digit());
-    if short_tag || words(new_v).chain(id_words).any(|w| PRERELEASE_WORDS.contains(&w.as_str())) {
+    let short_tag = new_v
+        .as_bytes()
+        .windows(3)
+        .any(|w| w[0].is_ascii_digit() && matches!(w[1], b'a' | b'b') && w[2].is_ascii_digit());
+    if short_tag
+        || words(new_v)
+            .chain(id_words)
+            .any(|w| PRERELEASE_WORDS.contains(&w.as_str()))
+    {
         c.push(BlockCategory::Prerelease);
     }
     match u.category.as_deref() {
@@ -408,18 +464,37 @@ pub fn update_categories(u: &AvailableUpdate) -> Vec<BlockCategory> {
         Some("upgrade") => c.push(BlockCategory::Major),
         _ => {}
     }
-    if let (Some(cur), Some(new)) = (u.current_version.as_deref().and_then(major_of), major_of(new_v)) {
+    if let (Some(cur), Some(new)) = (
+        u.current_version.as_deref().and_then(major_of),
+        major_of(new_v),
+    ) {
         if new > cur && !c.contains(&BlockCategory::Major) {
             c.push(BlockCategory::Major);
         }
     }
     if u.source == PackageSource::Apt {
         let n = u.id.to_ascii_lowercase();
-        if ["linux-image-", "linux-headers-", "linux-modules-", "linux-kbuild-", "linux-signed-"].iter().any(|p| n.starts_with(p)) {
+        if [
+            "linux-image-",
+            "linux-headers-",
+            "linux-modules-",
+            "linux-kbuild-",
+            "linux-signed-",
+        ]
+        .iter()
+        .any(|p| n.starts_with(p))
+        {
             c.push(BlockCategory::Kernel);
         }
         let origin = u.origin.as_deref().unwrap_or("").to_ascii_lowercase();
-        let suites = ["backports", "testing", "unstable", "experimental", "sid", "forky"];
+        let suites = [
+            "backports",
+            "testing",
+            "unstable",
+            "experimental",
+            "sid",
+            "forky",
+        ];
         if new_v.contains("~bpo") || words(&origin).any(|w| suites.contains(&w.as_str())) {
             c.push(BlockCategory::Backports);
         }
@@ -432,13 +507,23 @@ pub fn blocked_category(u: &AvailableUpdate, blocked: &[BlockCategory]) -> Optio
     if blocked.is_empty() {
         return None;
     }
-    update_categories(u).into_iter().find(|c| blocked.contains(c))
+    update_categories(u)
+        .into_iter()
+        .find(|c| blocked.contains(c))
 }
 
 /// La mise à jour correspond-elle à un motif d'exclusion (identifiant, nom ou KB) ?
 pub fn update_excluded(u: &AvailableUpdate, exclusions: &[String]) -> Option<String> {
-    let hit = |s: &str| exclusions.iter().find(|p| is_excluded(s, std::slice::from_ref(*p))).cloned();
-    hit(&u.id).or_else(|| hit(&u.name)).or_else(|| u.kb.as_deref().and_then(|k| k.split(',').find_map(|kb| hit(kb.trim()))))
+    let hit = |s: &str| {
+        exclusions
+            .iter()
+            .find(|p| is_excluded(s, std::slice::from_ref(*p)))
+            .cloned()
+    };
+    hit(&u.id).or_else(|| hit(&u.name)).or_else(|| {
+        u.kb.as_deref()
+            .and_then(|k| k.split(',').find_map(|kb| hit(kb.trim())))
+    })
 }
 
 pub fn is_excluded(name: &str, exclusions: &[String]) -> bool {
@@ -496,6 +581,7 @@ mod tests {
             severity: None,
             origin: None,
             category: None,
+            held: false,
         }
     }
 
@@ -503,19 +589,67 @@ mod tests {
     fn categories() {
         use BlockCategory::*;
         let cats = |u: &AvailableUpdate| update_categories(u);
-        assert_eq!(cats(&upd("Mozilla.Firefox", "133.0", "134.0b3", PackageSource::Winget)), vec![Prerelease, Major]);
-        assert_eq!(cats(&upd("Mozilla.Firefox.Nightly", "135.0a1", "135.0a1", PackageSource::Winget)), vec![Prerelease]);
+        assert_eq!(
+            cats(&upd(
+                "Mozilla.Firefox",
+                "133.0",
+                "134.0b3",
+                PackageSource::Winget
+            )),
+            vec![Prerelease, Major]
+        );
+        assert_eq!(
+            cats(&upd(
+                "Mozilla.Firefox.Nightly",
+                "135.0a1",
+                "135.0a1",
+                PackageSource::Winget
+            )),
+            vec![Prerelease]
+        );
         assert!(cats(&upd("7zip.7zip", "24.08", "24.09", PackageSource::Winget)).is_empty());
-        assert_eq!(cats(&upd("7zip.7zip", "23.01", "24.09", PackageSource::Winget)), vec![Major]);
+        assert_eq!(
+            cats(&upd("7zip.7zip", "23.01", "24.09", PackageSource::Winget)),
+            vec![Major]
+        );
         // Correctif de sécurité Debian : ni bêta ni majeure
-        assert!(cats(&upd("openssl", "3.5.1-1", "3.5.1-1+deb13u1", PackageSource::Apt)).is_empty());
+        assert!(cats(&upd(
+            "openssl",
+            "3.5.1-1",
+            "3.5.1-1+deb13u1",
+            PackageSource::Apt
+        ))
+        .is_empty());
         // Versions-dates (tzdata, ca-certificates) : jamais « majeures »
-        assert!(cats(&upd("tzdata", "2024a-4", "2025b-0+deb13u1", PackageSource::Apt)).is_empty());
-        assert!(cats(&upd("ca-certificates", "20240203", "20250419", PackageSource::Apt)).is_empty());
+        assert!(cats(&upd(
+            "tzdata",
+            "2024a-4",
+            "2025b-0+deb13u1",
+            PackageSource::Apt
+        ))
+        .is_empty());
+        assert!(cats(&upd(
+            "ca-certificates",
+            "20240203",
+            "20250419",
+            PackageSource::Apt
+        ))
+        .is_empty());
         // Époque Debian
         assert!(cats(&upd("foo", "1:2.3-1", "1:2.4-1", PackageSource::Apt)).is_empty());
-        assert_eq!(cats(&upd("bar", "2.9-1", "3.0~rc2-1", PackageSource::Apt)), vec![Prerelease, Major]);
-        assert_eq!(cats(&upd("linux-image-amd64", "6.12.41-1", "6.12.48-1", PackageSource::Apt)), vec![Kernel]);
+        assert_eq!(
+            cats(&upd("bar", "2.9-1", "3.0~rc2-1", PackageSource::Apt)),
+            vec![Prerelease, Major]
+        );
+        assert_eq!(
+            cats(&upd(
+                "linux-image-amd64",
+                "6.12.41-1",
+                "6.12.48-1",
+                PackageSource::Apt
+            )),
+            vec![Kernel]
+        );
         let mut b = upd("nginx", "1.26.3-3", "1.28.0-1~bpo13+1", PackageSource::Apt);
         assert_eq!(cats(&b), vec![Backports]);
         b.new_version = Some("1.26.4-1".into());
@@ -530,7 +664,10 @@ mod tests {
         assert_eq!(cats(&w), vec![Drivers]);
         assert_eq!(blocked_category(&w, &[Kernel, Drivers]), Some(Drivers));
         assert_eq!(blocked_category(&w, &[Kernel]), None);
-        assert_eq!(BlockCategory::parse_list("drivers, major,nope"), vec![Drivers, Major]);
+        assert_eq!(
+            BlockCategory::parse_list("drivers, major,nope"),
+            vec![Drivers, Major]
+        );
     }
 
     #[test]
@@ -542,6 +679,7 @@ mod tests {
             sources: vec![],
             only: vec![],
             blocked: vec![BlockCategory::Prerelease],
+            autoremove: false,
         };
         let s = serde_json::to_string(&j).unwrap();
         assert!(s.contains("\"type\":\"upgrade\""));
@@ -558,6 +696,20 @@ mod tests {
         )
         .unwrap();
         assert!(inv.update_error.is_none());
-        assert!(inv.refreshed, "ancien agent : inventaire considéré comme rafraîchi");
+        assert!(
+            inv.refreshed,
+            "ancien agent : inventaire considéré comme rafraîchi"
+        );
+        assert!(inv.disks.is_empty());
+        // Job d'un ancien serveur : pas de nettoyage.
+        let old: JobKind =
+            serde_json::from_str(r#"{"type":"upgrade","scope":"all","reboot":"never"}"#).unwrap();
+        assert!(matches!(
+            old,
+            JobKind::Upgrade {
+                autoremove: false,
+                ..
+            }
+        ));
     }
 }

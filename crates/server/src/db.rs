@@ -16,7 +16,10 @@ pub async fn connect(path: &Path) -> anyhow::Result<Db> {
         .synchronous(SqliteSynchronous::Normal)
         .foreign_keys(true)
         .busy_timeout(Duration::from_secs(15));
-    let pool = SqlitePoolOptions::new().max_connections(8).connect_with(opts).await?;
+    let pool = SqlitePoolOptions::new()
+        .max_connections(8)
+        .connect_with(opts)
+        .await?;
     sqlx::migrate!("./migrations").run(&pool).await?;
     Ok(pool)
 }
@@ -30,20 +33,24 @@ pub fn fmt(t: DateTime<Utc>) -> String {
 }
 
 pub fn parse(s: &str) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(s).ok().map(|d| d.with_timezone(&Utc))
+    DateTime::parse_from_rfc3339(s)
+        .ok()
+        .map(|d| d.with_timezone(&Utc))
 }
 
 pub async fn audit(db: &Db, actor: &str, action: &str, target: &str, details: impl AsRef<str>) {
     let details = details.as_ref();
     tracing::info!(actor, action, target, details, "audit");
-    let r = sqlx::query("INSERT INTO audit_log (ts, actor, action, target, details) VALUES (?,?,?,?,?)")
-        .bind(now())
-        .bind(actor)
-        .bind(action)
-        .bind(target)
-        .bind(details)
-        .execute(db)
-        .await;
+    let r = sqlx::query(
+        "INSERT INTO audit_log (ts, actor, action, target, details) VALUES (?,?,?,?,?)",
+    )
+    .bind(now())
+    .bind(actor)
+    .bind(action)
+    .bind(target)
+    .bind(details)
+    .execute(db)
+    .await;
     if let Err(e) = r {
         tracing::error!("audit: {e}");
     }

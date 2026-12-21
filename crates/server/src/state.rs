@@ -23,16 +23,50 @@ pub struct AppState {
     pub proxies: crate::security::TrustedProxies,
 }
 
-/// Réveil des long-polls agents quand un job est créé.
+/// Long-poll d'un host : réveil à la création d'un job, et numéro de l'attente en cours.
 #[derive(Default)]
-pub struct Wakeups(Mutex<HashMap<String, Arc<Notify>>>);
+pub struct PollSlot {
+    pub notify: Notify,
+    pub generation: std::sync::atomic::AtomicU64,
+}
+
+impl PollSlot {
+    /// `true` si une attente plus récente du même host a pris le relais.
+    pub fn superseded(&self, generation: u64) -> bool {
+        self.generation.load(std::sync::atomic::Ordering::SeqCst) != generation
+    }
+}
+
+/// Réveil des long-polls agents quand un job est créé.
+///
+/// UNE seule attente active par host : après une coupure, l'attente ouverte avant
+/// reste vivante côté serveur jusqu'à 50 s sur une connexion morte. Si elle prenait
+/// le job, il partirait dans le vide et ne serait remis en file qu'au bout de 10 min.
+/// Une nouvelle attente réveille donc l'ancienne, qui répond sans prendre de job.
+#[derive(Default)]
+pub struct Wakeups(Mutex<HashMap<String, Arc<PollSlot>>>);
 
 impl Wakeups {
-    pub fn get(&self, host_id: &str) -> Arc<Notify> {
-        self.0.lock().unwrap().entry(host_id.to_string()).or_default().clone()
+    pub fn get(&self, host_id: &str) -> Arc<PollSlot> {
+        self.0
+            .lock()
+            .unwrap()
+            .entry(host_id.to_string())
+            .or_default()
+            .clone()
     }
     pub fn wake(&self, host_id: &str) {
-        self.get(host_id).notify_one();
+        self.get(host_id).notify.notify_waiters();
+    }
+    /// Enregistre une nouvelle attente et congédie la précédente.
+    pub fn register(&self, host_id: &str) -> (Arc<PollSlot>, u64) {
+        let slot = self.get(host_id);
+        let generation = slot
+            .generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        slot.notify.notify_waiters();
+        (slot, generation)
     }
 }
 
@@ -74,13 +108,52 @@ impl From<sqlx::Error> for ApiError {
             }
         }
         tracing::error!("base de données: {e}");
-        ApiError(StatusCode::INTERNAL_SERVER_ERROR, "erreur interne (base de données)".into())
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "erreur interne (base de données)".into(),
+        )
     }
 }
 
 impl From<anyhow::Error> for ApiError {
     fn from(e: anyhow::Error) -> Self {
         tracing::error!("erreur interne: {e:#}");
-        ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("erreur interne: {e}"))
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("erreur interne: {e}"),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Retour 3, point G : une nouvelle attente du même host congédie l'ancienne.
+    #[tokio::test]
+    async fn new_poll_supersedes_old() {
+        let w = Wakeups::default();
+        let (old, g1) = w.register("h1");
+        let woken = old.notify.notified();
+        tokio::pin!(woken);
+        woken.as_mut().enable();
+        let (new, g2) = w.register("h1");
+        // L'ancienne attente est réveillée et se sait remplacée ; la nouvelle non.
+        tokio::time::timeout(std::time::Duration::from_secs(1), woken)
+            .await
+            .expect("ancienne attente réveillée");
+        assert!(old.superseded(g1));
+        assert!(!new.superseded(g2));
+        // Un autre host n'est pas concerné.
+        let (other, g3) = w.register("h2");
+        assert!(!other.superseded(g3));
+        // Création d'un job : la nouvelle attente est réveillée.
+        let job = new.notify.notified();
+        tokio::pin!(job);
+        job.as_mut().enable();
+        w.wake("h1");
+        tokio::time::timeout(std::time::Duration::from_secs(1), job)
+            .await
+            .expect("réveil sur job");
     }
 }

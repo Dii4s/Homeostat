@@ -45,8 +45,15 @@ impl Paths {
     pub fn default_for_os() -> Self {
         #[cfg(windows)]
         {
-            let base = PathBuf::from(std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".into())).join("Homeostat");
-            Paths { config: base.join("agent.toml"), data: base.clone(), logs: base.join("logs") }
+            let base = PathBuf::from(
+                std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".into()),
+            )
+            .join("Homeostat");
+            Paths {
+                config: base.join("agent.toml"),
+                data: base.clone(),
+                logs: base.join("logs"),
+            }
         }
         #[cfg(not(windows))]
         {
@@ -82,7 +89,8 @@ impl AgentConfig {
         if !path.exists() {
             return Ok(Self::default());
         }
-        let s = std::fs::read_to_string(path).with_context(|| format!("lecture de {}", path.display()))?;
+        let s = std::fs::read_to_string(path)
+            .with_context(|| format!("lecture de {}", path.display()))?;
         toml::from_str(&s).with_context(|| format!("syntaxe de {}", path.display()))
     }
 
@@ -90,7 +98,10 @@ impl AgentConfig {
         if let Some(p) = path.parent() {
             std::fs::create_dir_all(p)?;
         }
-        let body = format!("# Homeostat agent — généré automatiquement\n{}", toml::to_string_pretty(self)?);
+        let body = format!(
+            "# Homeostat agent — généré automatiquement\n{}",
+            toml::to_string_pretty(self)?
+        );
         write_private(path, body.as_bytes())
     }
 }
@@ -99,7 +110,10 @@ impl AgentConfig {
 /// créé d'emblée en 0600 sous Unix : jamais lisible par un autre compte, même brièvement.
 pub fn write_private(path: &Path, data: &[u8]) -> anyhow::Result<()> {
     use std::io::Write;
-    let tmp = path.with_extension(format!("{}.tmp", path.extension().and_then(|e| e.to_str()).unwrap_or("f")));
+    let tmp = path.with_extension(format!(
+        "{}.tmp",
+        path.extension().and_then(|e| e.to_str()).unwrap_or("f")
+    ));
     let _ = std::fs::remove_file(&tmp);
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
@@ -108,7 +122,9 @@ pub fn write_private(path: &Path, data: &[u8]) -> anyhow::Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    let mut f = opts.open(&tmp).with_context(|| format!("création de {}", tmp.display()))?;
+    let mut f = opts
+        .open(&tmp)
+        .with_context(|| format!("création de {}", tmp.display()))?;
     f.write_all(data)?;
     f.sync_all()?;
     drop(f);
@@ -143,11 +159,21 @@ pub fn lock_down(paths: &Paths) {
         let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
         let out = std::process::Command::new(format!(r"{root}\System32\icacls.exe"))
             .arg(&paths.data)
-            .args(["/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F", "/Q"])
+            .args([
+                "/inheritance:r",
+                "/grant:r",
+                "*S-1-5-18:(OI)(CI)F",
+                "*S-1-5-32-544:(OI)(CI)F",
+                "/Q",
+            ])
             .output();
         match out {
             Ok(o) if o.status.success() => {}
-            Ok(o) => tracing::warn!("icacls {} : code {:?}", paths.data.display(), o.status.code()),
+            Ok(o) => tracing::warn!(
+                "icacls {} : code {:?}",
+                paths.data.display(),
+                o.status.code()
+            ),
             Err(e) => tracing::warn!("icacls {} : {e}", paths.data.display()),
         }
     }

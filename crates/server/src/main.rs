@@ -9,6 +9,7 @@
 mod agent_api;
 mod config;
 mod db;
+mod health;
 mod logging;
 mod notify;
 mod pki;
@@ -29,7 +30,11 @@ use std::sync::Arc;
 use tokio::net::TcpListener;
 
 #[derive(Parser)]
-#[command(name = "homeostat-server", version, about = "Serveur Homeostat (gestion centralisée des mises à jour)")]
+#[command(
+    name = "homeostat-server",
+    version,
+    about = "Serveur Homeostat (gestion centralisée des mises à jour)"
+)]
 struct Cli {
     /// Fichier de configuration TOML.
     #[arg(short, long, env = "HOMEOSTAT_CONFIG", default_value = config::DEFAULT_CONFIG_PATH)]
@@ -98,7 +103,11 @@ async fn main() -> anyhow::Result<()> {
         Cmd::Healthcheck => {
             let cfg = Config::load(&cli.config)?;
             let port = cfg.server.web_listen.rsplit(':').next().unwrap_or("7272");
-            let scheme = if cfg.web.tls == WebTls::Off { "http" } else { "https" };
+            let scheme = if cfg.web.tls == WebTls::Off {
+                "http"
+            } else {
+                "https"
+            };
             let r = reqwest::Client::builder()
                 .danger_accept_invalid_certs(true)
                 .timeout(std::time::Duration::from_secs(5))
@@ -110,21 +119,38 @@ async fn main() -> anyhow::Result<()> {
             println!("ok");
             Ok(())
         }
-        Cmd::Run => run(Config::load(&cli.config).with_context(|| format!("lecture de {}", cli.config.display()))?).await,
+        Cmd::Run => {
+            run(Config::load(&cli.config)
+                .with_context(|| format!("lecture de {}", cli.config.display()))?)
+            .await
+        }
     }
 }
 
 fn sans(cfg: &Config) -> Vec<String> {
-    let mut v = vec![cfg.server.public_host.clone(), config::hostname(), "localhost".into(), "127.0.0.1".into()];
+    let mut v = vec![
+        cfg.server.public_host.clone(),
+        config::hostname(),
+        "localhost".into(),
+        "127.0.0.1".into(),
+    ];
     v.extend(cfg.server.extra_sans.iter().cloned());
     v
 }
 
 async fn bootstrap_admin(st: &AppState) -> anyhow::Result<()> {
-    let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users").fetch_one(&st.db).await?;
+    let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
+        .fetch_one(&st.db)
+        .await?;
     if n > 0 {
         // Installation existante dont le mot de passe initial n'a jamais été changé.
-        if st.cfg.server.data_dir.join("initial-admin-password").exists() {
+        if st
+            .cfg
+            .server
+            .data_dir
+            .join("initial-admin-password")
+            .exists()
+        {
             sqlx::query("UPDATE users SET must_change_password = 1 WHERE username = 'admin' AND source = 'local'").execute(&st.db).await?;
         }
         return Ok(());
@@ -150,7 +176,10 @@ async fn bootstrap_admin(st: &AppState) -> anyhow::Result<()> {
             std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600))?;
         }
         // Le mot de passe n'est JAMAIS journalisé (journal systemd, fichiers de log) : seulement ce fichier.
-        tracing::warn!("compte « admin » créé — mot de passe initial dans {} (lisible par root uniquement)", f.display());
+        tracing::warn!(
+            "compte « admin » créé — mot de passe initial dans {} (lisible par root uniquement)",
+            f.display()
+        );
     } else {
         tracing::warn!("compte « admin » créé avec le mot de passe fourni par la configuration");
     }
@@ -160,8 +189,12 @@ async fn bootstrap_admin(st: &AppState) -> anyhow::Result<()> {
 
 async fn run(cfg: Config) -> anyhow::Result<()> {
     let _guard = logging::init(&cfg.log)?;
-    tracing::info!(version = env!("CARGO_PKG_VERSION"), "démarrage de Homeostat");
-    std::fs::create_dir_all(&cfg.server.data_dir).with_context(|| format!("création de {}", cfg.server.data_dir.display()))?;
+    tracing::info!(
+        version = env!("CARGO_PKG_VERSION"),
+        "démarrage de Homeostat"
+    );
+    std::fs::create_dir_all(&cfg.server.data_dir)
+        .with_context(|| format!("création de {}", cfg.server.data_dir.display()))?;
 
     let sans = sans(&cfg);
     let pki = pki::Pki::load_or_create(&cfg.pki_dir(), &sans)?;
@@ -175,9 +208,20 @@ async fn run(cfg: Config) -> anyhow::Result<()> {
             Some(pki::web_tls_config(&c, &k)?)
         }
         WebTls::Files => {
-            let c = cfg.web.cert_file.as_ref().context("web.cert_file requis avec tls = \"files\"")?;
-            let k = cfg.web.key_file.as_ref().context("web.key_file requis avec tls = \"files\"")?;
-            Some(pki::web_tls_config(&std::fs::read_to_string(c)?, &std::fs::read_to_string(k)?)?)
+            let c = cfg
+                .web
+                .cert_file
+                .as_ref()
+                .context("web.cert_file requis avec tls = \"files\"")?;
+            let k = cfg
+                .web
+                .key_file
+                .as_ref()
+                .context("web.key_file requis avec tls = \"files\"")?;
+            Some(pki::web_tls_config(
+                &std::fs::read_to_string(c)?,
+                &std::fs::read_to_string(k)?,
+            )?)
         }
     };
     let agent_tls = pki.agent_tls_config()?;
@@ -215,8 +259,20 @@ async fn run(cfg: Config) -> anyhow::Result<()> {
         cfg.server.agent_listen
     );
 
-    let agents = tlsserve::serve(agent_listener, Some(agent_tls), agent_api::router(st.clone()), cfg.agents.max_connections, "agents");
-    let webui = tlsserve::serve(web_listener, web_tls, web::router(st.clone()), cfg.web.max_connections, "web");
+    let agents = tlsserve::serve(
+        agent_listener,
+        Some(agent_tls),
+        agent_api::router(st.clone()),
+        cfg.agents.max_connections,
+        "agents",
+    );
+    let webui = tlsserve::serve(
+        web_listener,
+        web_tls,
+        web::router(st.clone()),
+        cfg.web.max_connections,
+        "web",
+    );
 
     tokio::select! {
         r = agents => r?,
@@ -250,7 +306,10 @@ fn security_warnings(st: &AppState) {
         );
     }
     if c.agents.cert_days > 825 {
-        tracing::warn!(days = c.agents.cert_days, "SÉCURITÉ : certificats agents de très longue durée (recommandé : 365)");
+        tracing::warn!(
+            days = c.agents.cert_days,
+            "SÉCURITÉ : certificats agents de très longue durée (recommandé : 365)"
+        );
     }
 }
 
@@ -258,7 +317,8 @@ async fn shutdown_signal() {
     let ctrl_c = tokio::signal::ctrl_c();
     #[cfg(unix)]
     {
-        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("SIGTERM");
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("SIGTERM");
         tokio::select! {
             _ = ctrl_c => {},
             _ = term.recv() => {},

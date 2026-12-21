@@ -26,11 +26,18 @@ pub struct NotifySection {
     pub webhook_url: String,
     pub on_failure: bool,
     pub on_success: bool,
+    /// Événements des hosts : `host.offline`, `host.online`, `host.disk_low`.
+    pub on_host_events: bool,
 }
 
 impl Default for NotifySection {
     fn default() -> Self {
-        Self { webhook_url: String::new(), on_failure: true, on_success: false }
+        Self {
+            webhook_url: String::new(),
+            on_failure: true,
+            on_success: false,
+            on_host_events: true,
+        }
     }
 }
 
@@ -118,6 +125,12 @@ pub struct AgentsSection {
     pub retry_after_failure_minutes: i64,
     /// Connexions simultanées maximales sur le port agents (≈ 1 par agent en long-poll).
     pub max_connections: usize,
+    /// Espace libre minimal sous Linux (`/`, `/var`), en Mio, avant alerte.
+    pub disk_min_free_mb: u64,
+    /// Espace libre minimal de `/boot` (un noyau + initrd ≈ 100 Mio), en Mio.
+    pub boot_min_free_mb: u64,
+    /// Espace libre minimal des disques Windows (mises à jour cumulatives), en Mio.
+    pub windows_min_free_mb: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -182,7 +195,6 @@ pub struct OidcAuth {
     pub default_role: String,
 }
 
-
 impl Default for ServerSection {
     fn default() -> Self {
         Self {
@@ -236,13 +248,19 @@ impl Default for AgentsSection {
             cert_days: 365,
             retry_after_failure_minutes: 60,
             max_connections: 20000,
+            disk_min_free_mb: 1024,
+            boot_min_free_mb: 200,
+            windows_min_free_mb: 10240,
         }
     }
 }
 
 impl Default for LocalAuth {
     fn default() -> Self {
-        Self { enabled: true, initial_admin_password: None }
+        Self {
+            enabled: true,
+            initial_admin_password: None,
+        }
     }
 }
 
@@ -259,7 +277,12 @@ impl Default for AuthSection {
             },
             oidc: OidcAuth {
                 label: "Connexion SSO".into(),
-                scopes: vec!["openid".into(), "profile".into(), "email".into(), "groups".into()],
+                scopes: vec![
+                    "openid".into(),
+                    "profile".into(),
+                    "email".into(),
+                    "groups".into(),
+                ],
                 username_claim: "preferred_username".into(),
                 groups_claim: "groups".into(),
                 default_role: "none".into(),
@@ -284,7 +307,9 @@ impl Config {
     }
 
     pub fn secure_cookies(&self) -> bool {
-        self.web.secure_cookies.unwrap_or(self.web.tls != WebTls::Off)
+        self.web
+            .secure_cookies
+            .unwrap_or(self.web.tls != WebTls::Off)
     }
 
     pub fn pki_dir(&self) -> PathBuf {
@@ -297,7 +322,10 @@ impl Config {
 
     /// URL du canal agents telle qu'elle apparaît dans les commandes d'installation.
     pub fn agent_url(&self) -> String {
-        format!("https://{}:{}", self.server.public_host, self.server.public_agent_port)
+        format!(
+            "https://{}:{}",
+            self.server.public_host, self.server.public_agent_port
+        )
     }
 }
 

@@ -48,7 +48,7 @@ Homeostat centralise l'**inventaire logiciel** et l'**application des mises à j
 | Auth UI | Comptes locaux (argon2), LDAP / Active Directory, OIDC (Authentik, Keycloak, Entra ID…) |
 | Déploiement | Image Docker **ou** paquet `.deb` natif qui crée le service automatiquement |
 | Journaux | stdout + fichiers à rotation quotidienne (serveur et agents), audit en base, sortie complète de chaque job |
-| Notifications | Webhook JSON (Slack, Mattermost, Discord, Teams Workflows, n8n…) sur échec et/ou succès |
+| Notifications | Webhook JSON (Slack, Mattermost, Discord, Teams Workflows, n8n…) : patch en échec / réussi, host hors ligne / de retour, disque presque plein |
 
 **Ce que Homeostat n'est pas** : un miroir de paquets (les agents téléchargent depuis leurs
 sources habituelles : dépôts Debian, Windows Update/WSUS, winget), ni un outil de déploiement
@@ -295,8 +295,8 @@ Toutes les charges utiles sont en JSON ; les types sont définis dans `crates/co
 |---|---|---|---|
 | GET | `/api/v1/ca` | aucune | PEM de la CA |
 | POST | `/api/v1/enroll` | jeton | `EnrollRequest{token, hostname, os, csr_pem, agent_version}` → `EnrollResponse{host_id, cert_pem, ca_pem}` |
-| GET | `/api/v1/poll?wait=50` | mTLS | `PollResponse{jobs:[Job], settings:{scan_interval_minutes}}` — bloque jusqu'à 55 s s'il n'y a rien |
-| POST | `/api/v1/inventory` | mTLS | `Inventory{hostname, os, os_info, ip_addresses, packages[], updates[], reboot_required, agent_version, collected_at, warnings[]}` → 204 |
+| GET | `/api/v1/poll?wait=50` | mTLS | `PollResponse{jobs:[Job{id, kind, not_after?}], settings:{scan_interval_minutes}}` — bloque jusqu'à 55 s s'il n'y a rien |
+| POST | `/api/v1/inventory` | mTLS | `Inventory{hostname, os, os_info, ip_addresses, packages[], updates[], reboot_required, agent_version, collected_at, warnings[], disks[]}` → 204 |
 | POST | `/api/v1/jobs/{id}/start` | mTLS | 204, ou **409** si le job a été annulé entre-temps |
 | POST | `/api/v1/jobs/{id}/result` | mTLS | `JobResult{outcome, output, applied[], failed[], reboot_required, rebooting}` → 204 |
 | GET | `/install.sh`, `/install.ps1` | aucune | scripts d'installation |
@@ -310,7 +310,7 @@ Types de jobs (`JobKind`, sérialisé avec `"type"`) :
 {"type":"reboot"}
 {"type":"upgrade","scope":"security","reboot":"if_required",
  "exclusions":["linux-image*","KB5034441"],"sources":["apt"],"only":[],
- "blocked":["prerelease","major"]}
+ "blocked":["prerelease","major"],"autoremove":false}
 ```
 
 * `scope` : `all` | `security`
@@ -322,6 +322,20 @@ Types de jobs (`JobKind`, sérialisé avec `"type"`) :
 * `blocked` : catégories bannies (voir 8.4), réévaluées par l'agent sur sa liste fraîche ; une MAJ
   bannie n'est jamais installée, même présente dans `only`. Le journal du job liste les MAJ écartées
   (`✗ bannie : nom (raison)`).
+* `autoremove` : Debian, `apt-get autoremove` après un patch **réussi** (voir 7.2).
+* `not_after` (sur `Job`) : fin de la fenêtre de maintenance d'un patch planifié ; sert à l'agent
+  pour décider d'un redémarrage après la reprise d'un patch interrompu.
+
+Champs ajoutés en 0.1.2 (tous optionnels, un agent ou serveur plus ancien les ignore) :
+`Inventory.disks[{mount, total_bytes, free_bytes}]`, `AvailableUpdate.held` (paquet retenu par
+`apt-mark hold`), `InstalledPackage.user` (application Windows installée pour un seul utilisateur).
+
+**Une seule attente active par host** : une nouvelle requête `/poll` d'un host congédie la
+précédente, qui répond aussitôt avec une liste vide **sans prendre de job**. Sinon, après une
+coupure de courant ou réseau, l'attente ouverte avant la coupure restait vivante côté serveur
+jusqu'à 50 s : elle prenait le job suivant et l'écrivait sur une connexion morte, et le job restait
+« envoyé » 10 min avant d'être remis en file. Un même job ne peut de toute façon partir qu'une fois
+(`UPDATE … WHERE status = 'queued'`) et ne démarrer qu'une fois (`/start`).
 
 Robustesse : l'agent relance le long-poll avec backoff exponentiel (5 s → 120 s) ; l'envoi d'un
 résultat est réessayé 30 fois (backoff jusqu'à 5 min). Un job « envoyé » mais jamais démarré
@@ -349,12 +363,18 @@ résultat est réessayé 30 fois (backoff jusqu'à 5 min). Un job « envoyé » 
 
 ### 7.2 Debian (13 « Trixie », fonctionne aussi sur 12 et dérivées)
 
-* **Inventaire** : `dpkg-query -W` (paquets `ii`, version, architecture, mainteneur), `/etc/os-release`,
-  `/etc/debian_version`, noyau courant.
+* **Inventaire** : `dpkg-query -W` (paquets `ii` et `hi`, version, architecture, mainteneur), `/etc/os-release`,
+  `/etc/debian_version`, noyau courant, **espace disque** de `/`, `/boot` et `/var` (`df -P -B1`,
+  un point de montage n'est listé qu'une fois).
 * **MAJ disponibles** : `apt-get update` puis simulation `apt-get -s dist-upgrade`, analyse des
   lignes `Inst paquet [ancienne] (nouvelle origine [arch])`. **Sécurité** = origine contenant
   `security` (ex. `Debian-Security:13/stable-security`). Les nouvelles dépendances (sans
   version installée) ne sont pas listées : elles sont tirées automatiquement.
+* **Paquets retenus** (`apt-mark hold`) : apt les écarte de sa simulation, ils disparaissaient donc
+  de la liste. L'agent lit `apt-mark showhold` et, s'il y en a, refait une simulation avec
+  `-o APT::Ignore-Hold=1` pour connaître leur nouvelle version. Ils remontent avec `held = true` :
+  affichés « **retenu sur la machine** » (non éligibles, jamais installés, même sélectionnés). Pour les
+  libérer : `apt-mark unhold <paquet>` sur la machine.
 * **Application** :
   * aucune restriction → `apt-get dist-upgrade` ;
   * sinon → `apt-get install --only-upgrade <paquets éligibles>`.
@@ -384,6 +404,11 @@ résultat est réessayé 30 fois (backoff jusqu'à 5 min). Un job « envoyé » 
     route : un paquet dépaqueté mais non configuré (`iU`, `iF`) n'est pas compté comme appliqué ;
     dépendances ajoutées et paquets supprimés sont listés dans le journal.
   * Un job n'est **réussi** que si toutes les MAJ éligibles sont appliquées **et** `dpkg --audit` est vide.
+  * **Nettoyage** (option de politique `autoremove`, **désactivée par défaut**) : après un patch
+    **réussi** uniquement, `apt-get autoremove` dans l'unité `homeostat-patch-<job>-autoremove`
+    (anciens noyaux, dépendances devenues inutiles). Les paquets supprimés sont listés dans le job.
+    Si `dpkg --audit` n'est plus vide ensuite, le job passe en échec ; un `autoremove` qui rend
+    un code non nul est signalé dans le journal (AVERTISSEMENT) sans faire échouer le patch.
 * **Rafraîchissement** : `apt-get update -o APT::Update::Error-Mode=any`. apt rend 0 même quand des
   dépôts échouent ; l'agent analyse aussi les messages finaux (`E:`, `W: Failed to fetch`,
   `W: Some index files failed…`). Les lignes `Err:` seules sont ignorées (essais de variantes
@@ -406,16 +431,30 @@ résultat est réessayé 30 fois (backoff jusqu'à 5 min). Un job « envoyé » 
   * sinon selon la politique (`always` : si au moins une MAJ appliquée ou redémarrage requis).
 * **Redémarrage** : `shutdown -r +1` (repli `systemctl reboot --when=+60`).
 * **Réparation** (job `repair`, bouton **Réparer** du host) : d'abord un **aperçu**
-  (`apt-get -s -f install` + `dpkg --audit`) qui liste les paquets installés et **supprimés** ;
-  puis **Appliquer cette réparation** depuis le job d'aperçu : `dpkg --configure -a` puis
-  `apt-get -f install`. Le serveur transmet la liste des suppressions de l'aperçu (lue en base) ;
-  si la réparation réelle devait supprimer d'autres paquets, l'agent refuse.
+  (`dpkg --audit`, état dpkg de chaque paquet, `apt-get -s -f install`) qui compte les paquets
+  **à configurer** (états `U`/`F`/`W`/`t` et lignes `Conf` de la simulation), **à réinstaller**,
+  à installer ou mettre à jour, et **à supprimer** ; puis **Appliquer cette réparation** depuis le
+  job d'aperçu : `dpkg --configure -a` puis `apt-get -f install`. Le serveur transmet la liste des
+  suppressions de l'aperçu (lue en base) ; si la réparation réelle devait supprimer d'autres
+  paquets, l'agent refuse.
+  * Paquets **à moitié installés** (`half-installed`, état `H`) ou marqués **réinstallation requise**
+    (`reinst-required`, erreur `R`) : `dpkg --configure -a` ne sait pas les finir (« package … is
+    not ready for configuration »). Ils sont ajoutés à la commande :
+    `apt-get -f install --reinstall <paquets>` (aperçu compris).
+  * Une réparation n'est **réussie** que si `dpkg --audit` est vide **et** `apt-get check` rend 0.
 * **Agent arrêté pendant un job** : le job en cours est noté dans `<data>/current-job.json`, et
   l'état des paquets avant le patch + les MAJ visées dans `<data>/tmp/homeostat-patch-<job>.json`.
   Au démarrage suivant, avant tout autre job, l'agent **reprend** : il attend la fin des unités
   encore actives, lit leur journal et leur code de sortie, compare l'état dpkg à celui d'avant et
   rapporte le **bilan réel** — un patch terminé correctement pendant l'absence de l'agent est
-  **réussi** (sans redémarrage automatique : à lancer depuis la console si nécessaire). Si rien
+  **réussi**. Le **redémarrage** suit alors la même règle qu'un patch normal (politique
+  `if_required`/`always`, mémorisée dans `current-job.json`), à condition d'être encore **dans la
+  fenêtre de maintenance** (`not_after` du job planifié ; pour un patch manuel, 4 h après son début) ;
+  au-delà, il est seulement signalé, à lancer depuis la console.
+  Réparation interrompue pendant `dpkg --configure -a` : `apt-get -f install` n'avait jamais été
+  lancé ; l'agent **reprend la réparation** (mêmes suppressions validées, mémorisées dans
+  `<data>/tmp/homeostat-repair-<job>.json`), puis vérifie `dpkg --audit` et `apt-get check`. Si le
+  système reste incohérent : échec « réparation incomplète — relancez Réparer ». Si rien
   n'avait été lancé (arrêt pendant `apt-get update`) ou sans systemd, le job est **en échec**
   (« interrompu ») avec l'état `dpkg --audit`. Le marqueur n'est retiré qu'une fois le résultat
   envoyé : un nouvel arrêt pendant la reprise la relance.
@@ -424,7 +463,17 @@ résultat est réessayé 30 fois (backoff jusqu'à 5 min). Un job « envoyé » 
 
 * **Inventaire** : registre `HKLM\…\Uninstall` (vues 64 et 32 bits), en excluant
   `SystemComponent=1` et les correctifs (`ParentKeyName`) ; OS depuis `CurrentVersion`
-  (détection Windows 11 par numéro de build ≥ 22000).
+  (détection Windows 11 par numéro de build ≥ 22000) ; espace disque des volumes locaux
+  (`Win32_LogicalDisk`, `DriveType=3`).
+* **Applications par utilisateur** : l'agent tourne en **SYSTEM** ; les applications installées
+  dans le profil d'un utilisateur (`HKCU\…\Uninstall` : Teams, Zoom, VS Code « user setup »,
+  Chrome sans droits admin…) sont invisibles de son winget. Elles sont lues dans les ruches
+  **chargées** `HKEY_USERS\<SID>\Software\Microsoft\Windows\CurrentVersion\Uninstall`
+  (utilisateurs dont la session est ouverte au moment du scan), marquées « utilisateur <compte> »
+  dans l'onglet Applications, et l'inventaire porte l'avertissement « N application(s) installée(s)
+  pour un seul utilisateur (…) : non mises à jour par Homeostat ». **Elles ne sont pas mises à
+  jour** : les mettre à jour demanderait de lancer winget dans la session de l'utilisateur
+  (décision reportée). Une session fermée = applications non listées.
 * **Windows Update** : script `wu_scan.ps1` → `Microsoft.Update.Session` /
   `Search("IsInstalled=0 and IsHidden=0 and Type='Software'")`. Sécurité = catégorie
   *Security Updates* ou *Critical Updates* (**GUID**, donc indépendant de la langue) ou
@@ -473,6 +522,7 @@ onglet **Politique** d'un host. « Revenir à l'héritage » supprime la politiq
 | `blocked` | catégories (voir 8.4) | Jamais installées ; défaut : `drivers` |
 | `scan_interval` | 5 … 10080 min | Fréquence de scan des agents (transmise à chaque long-poll) |
 | `window_minutes` | 30 … 1440 min (120) | Fenêtre de maintenance d'un créneau planifié (voir 9) |
+| `autoremove` | booléen (non) | Debian : `apt-get autoremove` après un patch réussi (« Nettoyer après un patch réussi ») |
 
 ### 8.3 Modes
 
@@ -549,6 +599,26 @@ queued ──(long-poll)──▶ sent ──(/start)──▶ running ──(/r
 États d'un host : `pending` (pas encore enrôlé) · `online` · `offline` (pas de contact depuis
 `offline_after_secs`, 180 s par défaut ; le long-poll garantit un contact toutes les ~50 s) ·
 `error` (dernier patch en échec, ou liste des MAJ non rafraîchie).
+
+**Surveillance** (planificateur, toutes les 30 s) et webhooks (`notify.on_host_events`) :
+
+| Événement | Quand | Retour |
+|---|---|---|
+| `host.offline` | plus de contact depuis `offline_after_secs` (une seule fois par absence ; pas pendant les `offline_after_secs` qui suivent le démarrage du serveur) | `host.online` au contact suivant |
+| `host.disk_low` | à la réception d'un inventaire, un volume sous son seuil : `/boot*` < `boot_min_free_mb`, autre point Debian < `disk_min_free_mb`, volume Windows < `windows_min_free_mb` (une seule fois tant que ça dure) | alerte levée quand l'espace redevient suffisant |
+
+L'alerte disque est aussi affichée sur la fiche du host (« Disque presque plein »), dans la liste
+des hosts (pastille *disque*) et le dashboard, **avant** qu'un patch n'échoue faute de place.
+Chaque événement est journalisé dans l'audit.
+
+Charge utile JSON envoyée au webhook (champ `text` pour Slack/Mattermost/Teams, `content` pour Discord) :
+
+```json
+{"event":"host.offline","text":"🔌 Homeostat — srv-01 hors ligne (dernier contact …)",
+ "content":"…","host":"srv-01","last_seen":"2026-12-21T23:02:52Z"}
+```
+
+`host.disk_low` ajoute `"alerts":["/boot : 120 Mio libres sur 470 Mio (minimum 200 Mio)"]`.
 
 ---
 
@@ -697,11 +767,11 @@ Fichier `<data_dir>/homeostat.db` (mode WAL, clés étrangères actives). Migrat
 | `sessions` | hash du jeton, CSRF, expiration |
 | `oidc_states` | state/nonce/verifier transitoires (15 min) |
 | `groups` | groupes de hosts |
-| `hosts` | id (UUID = CN du certificat), nom, OS déclaré, groupe, statut, jeton d'enrôlement (hash), empreinte du certificat, infos système, dernier contact, dernier créneau planifié, erreur de rafraîchissement des MAJ (et depuis quand) |
-| `packages` | inventaire installé (remplacé à chaque inventaire) |
-| `updates` | MAJ disponibles (remplacées à chaque inventaire), origine APT/winget, catégorie WU, `banned` = raison ou NULL |
+| `hosts` | id (UUID = CN du certificat), nom, OS déclaré, groupe, statut, jeton d'enrôlement (hash), empreinte du certificat, infos système, dernier contact, dernier créneau planifié, erreur de rafraîchissement des MAJ (et depuis quand), espace disque (`disks`, JSON), alertes déjà envoyées (`disk_low_notified`, `offline_notified`) |
+| `packages` | inventaire installé (remplacé à chaque inventaire), `user_name` = compte pour une application Windows par utilisateur |
+| `updates` | MAJ disponibles (remplacées à chaque inventaire), origine APT/winget, catégorie WU, `banned` = raison ou NULL, `held` = retenue par `apt-mark hold` |
 | `host_bans` | bannissements par host : motif, note, auteur, date |
-| `policies` | politiques (`scope` = global/group/host, `scope_id`), dont `blocked` (catégories bannies) |
+| `policies` | politiques (`scope` = global/group/host, `scope_id`), dont `blocked` (catégories bannies) et `autoremove` |
 | `jobs` | file + historique : type (`scan`, `upgrade`, `reboot`, `repair`), paramètres JSON, déclencheur, statut, horodatages, échéance `not_after`, sortie, erreur, MAJ appliquées, paquets supprimés |
 | `audit_log` | piste d'audit |
 | `settings` | clé/valeur (réservé) |
@@ -740,8 +810,13 @@ Clés importantes :
 | `agents.offline_after_secs` | 180 | |
 | `agents.job_timeout_minutes` | 240 | |
 | `agents.retry_after_failure_minutes` | 60 | mode instantané |
+| `agents.disk_min_free_mb` | 1024 | Debian : seuil d'alerte de `/` et `/var` |
+| `agents.boot_min_free_mb` | 200 | Debian : seuil d'alerte de `/boot` (un noyau ≈ 70 Mo) |
+| `agents.windows_min_free_mb` | 10240 | Windows : seuil par volume |
 | `log.*` | voir §12 | |
-| `notify.webhook_url` | vide | |
+| `notify.webhook_url` | vide | événements : `job.success`, `job.failed`, `host.offline`, `host.online`, `host.disk_low` |
+| `notify.on_failure` / `notify.on_success` | oui / non | patchs |
+| `notify.on_host_events` | oui | hors ligne, de retour, disque presque plein |
 
 Commandes CLI du serveur :
 
@@ -892,6 +967,18 @@ Sauvegarde à chaud cohérente : `sqlite3 homeostat.db ".backup /sauvegarde/home
 `apt install ./homeostat-server_<nouvelle>.deb` (migrations automatiques, service redémarré) ou
 `git pull && docker compose up -d --build` (image reconstruite localement, volume `/data` conservé).
 
+### Mise à jour des agents
+
+* **Debian** : installer le nouvel agent **seul**, avant de patcher :
+  `apt install ./homeostat-agent_<version>_amd64.deb` (ou `dpkg -i`). Le service redémarre ; un job
+  en cours est repris.
+  > **0.1.0 → 0.1.1 et suivantes : ne pas laisser un patch mettre l'agent à jour.** Pendant ce patch,
+  > c'est l'ancien code 0.1.0 (`systemd-run --pipe`) qui pilote dpkg : le postinst de l'agent
+  > redémarre le service, le tube se ferme et dpkg est tué en pleine configuration (machine à
+  > réparer). Installer d'abord la 0.1.1 avec `apt install` / `dpkg -i`, puis patcher.
+* **Windows** : relancer la commande d'installation (ou `install-agent.ps1`) ; la configuration et le
+  certificat sont conservés.
+
 ### Dépannage
 
 | Symptôme | Cause probable / action |
@@ -903,6 +990,8 @@ Sauvegarde à chaud cohérente : `sqlite3 homeostat.db ".backup /sauvegarde/home
 | Host « Hors ligne » | `systemctl status homeostat-agent` / service Windows ; pare-feu sur 7171 ; `public_host` résolu depuis l'agent ? |
 | Debian : `apt-get update a échoué` (avertissement) | Dépôt injoignable/clé GPG : voir le journal du job, `apt-get update` à la main |
 | Debian : verrou dpkg | `unattended-upgrades` en cours : l'agent attend jusqu'à 10 min |
+| Accents cassés à l'installation Windows (`Ã©`) | Commande générée avant 0.1.2 : `DownloadString` décodait le script en ANSI. Régénérer la commande dans l'UI (elle force UTF-8 : `$wc.Encoding=[Text.Encoding]::UTF8`) |
+| Patch planifié resté « envoyé » ~10 min après une coupure (serveur < 0.1.2) | Ancienne attente du host restée ouverte côté serveur : corrigé en 0.1.2 (une seule attente par host) |
 | Windows : `winget introuvable` | App Installer absent (Server ≤ 2019, images LTSC) ; WU continue de fonctionner |
 | Windows : erreur WUA `0x8024402C` / `0x80072EE2` | Accès Windows Update/WSUS (proxy, GPO) |
 | Patch planifié non déclenché | Vérifier fuseau horaire, jours, la fenêtre de 59 min, et que le host est `active` |

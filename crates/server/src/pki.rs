@@ -5,8 +5,9 @@ use anyhow::{bail, Context, Result};
 use base64::Engine;
 use homeostat_common::fingerprint_der;
 use rcgen::{
-    BasicConstraints, Certificate, CertificateParams, CertificateSigningRequestParams, DistinguishedName,
-    DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose, SerialNumber,
+    BasicConstraints, Certificate, CertificateParams, CertificateSigningRequestParams,
+    DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose,
+    SerialNumber,
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::WebPkiClientVerifier;
@@ -48,7 +49,9 @@ fn random_serial() -> SerialNumber {
 
 fn pem_to_der(pem: &str) -> Result<Vec<u8>> {
     let mut rd = pem.as_bytes();
-    let cert = rustls_pemfile::certs(&mut rd).next().context("aucun certificat PEM")??;
+    let cert = rustls_pemfile::certs(&mut rd)
+        .next()
+        .context("aucun certificat PEM")??;
     Ok(cert.to_vec())
 }
 
@@ -68,7 +71,11 @@ impl Pki {
             dn.push(DnType::OrganizationName, "Homeostat");
             p.distinguished_name = dn;
             p.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
-            p.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign, KeyUsagePurpose::DigitalSignature];
+            p.key_usages = vec![
+                KeyUsagePurpose::KeyCertSign,
+                KeyUsagePurpose::CrlSign,
+                KeyUsagePurpose::DigitalSignature,
+            ];
             p.not_before = OffsetDateTime::now_utc() - Duration::hours(1);
             p.not_after = OffsetDateTime::now_utc() + Duration::days(365 * 20);
             p.serial_number = Some(random_serial());
@@ -103,7 +110,11 @@ impl Pki {
         let crt = self.dir.join("server.crt");
         let key = self.dir.join("server.key");
         let sans_file = self.dir.join("server.sans");
-        let mut sans: Vec<String> = sans.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+        let mut sans: Vec<String> = sans
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
         sans.sort();
         sans.dedup();
         let wanted = sans.join(",");
@@ -112,16 +123,25 @@ impl Pki {
         if !crt.exists() || !key.exists() || current.trim() != wanted {
             tracing::info!(sans = %wanted, "émission du certificat serveur du canal agents");
             // On réutilise la clé existante pour ne pas casser l'épinglage des scripts d'installation.
-            let kp = match std::fs::read_to_string(&key).ok().and_then(|k| KeyPair::from_pem(&k).ok()) {
+            let kp = match std::fs::read_to_string(&key)
+                .ok()
+                .and_then(|k| KeyPair::from_pem(&k).ok())
+            {
                 Some(k) => k,
                 None => KeyPair::generate()?,
             };
             let mut p = CertificateParams::new(sans.clone())?;
             let mut dn = DistinguishedName::new();
-            dn.push(DnType::CommonName, sans.first().cloned().unwrap_or_else(|| "homeostat".into()));
+            dn.push(
+                DnType::CommonName,
+                sans.first().cloned().unwrap_or_else(|| "homeostat".into()),
+            );
             p.distinguished_name = dn;
             p.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-            p.key_usages = vec![KeyUsagePurpose::DigitalSignature, KeyUsagePurpose::KeyEncipherment];
+            p.key_usages = vec![
+                KeyUsagePurpose::DigitalSignature,
+                KeyUsagePurpose::KeyEncipherment,
+            ];
             p.not_before = OffsetDateTime::now_utc() - Duration::hours(1);
             p.not_after = OffsetDateTime::now_utc() + Duration::days(825);
             p.serial_number = Some(random_serial());
@@ -137,7 +157,10 @@ impl Pki {
         self.server_cert_sha256 = hex::encode(Sha256::digest(&der)).to_uppercase();
         let kp = KeyPair::from_pem(&self.server_key_pem)?;
         let spki = Sha256::digest(kp.public_key_der());
-        self.server_spki_pin = format!("sha256//{}", base64::engine::general_purpose::STANDARD.encode(spki));
+        self.server_spki_pin = format!(
+            "sha256//{}",
+            base64::engine::general_purpose::STANDARD.encode(spki)
+        );
         Ok(())
     }
 
@@ -169,9 +192,10 @@ impl Pki {
     pub fn agent_tls_config(&self) -> Result<Arc<ServerConfig>> {
         let mut roots = RootCertStore::empty();
         roots.add(CertificateDer::from(pem_to_der(&self.ca_pem)?))?;
-        let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), Self::provider())
-            .allow_unauthenticated()
-            .build()?;
+        let verifier =
+            WebPkiClientVerifier::builder_with_provider(Arc::new(roots), Self::provider())
+                .allow_unauthenticated()
+                .build()?;
         let chain = vec![
             CertificateDer::from(pem_to_der(&self.server_cert_pem)?),
             CertificateDer::from(pem_to_der(&self.ca_pem)?),
@@ -225,7 +249,10 @@ pub fn ensure_web_self_signed(dir: &Path, sans: &[String]) -> Result<(String, St
         sans.retain(|s| !s.is_empty());
         let mut p = CertificateParams::new(sans.clone())?;
         let mut dn = DistinguishedName::new();
-        dn.push(DnType::CommonName, sans.first().cloned().unwrap_or_else(|| "homeostat".into()));
+        dn.push(
+            DnType::CommonName,
+            sans.first().cloned().unwrap_or_else(|| "homeostat".into()),
+        );
         dn.push(DnType::OrganizationName, "Homeostat");
         p.distinguished_name = dn;
         p.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];

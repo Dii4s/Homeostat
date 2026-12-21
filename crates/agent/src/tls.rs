@@ -5,7 +5,9 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::client::WebPkiServerVerifier;
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
-use rustls::{CertificateError, ClientConfig, DigitallySignedStruct, Error, RootCertStore, SignatureScheme};
+use rustls::{
+    CertificateError, ClientConfig, DigitallySignedStruct, Error, RootCertStore, SignatureScheme,
+};
 use std::sync::Arc;
 
 #[allow(deprecated)]
@@ -31,7 +33,10 @@ impl ServerCertVerifier for PinnedCa {
         ocsp: &[u8],
         now: UnixTime,
     ) -> Result<ServerCertVerified, Error> {
-        match self.inner.verify_server_cert(end_entity, intermediates, server_name, ocsp, now) {
+        match self
+            .inner
+            .verify_server_cert(end_entity, intermediates, server_name, ocsp, now)
+        {
             Ok(v) => Ok(v),
             Err(Error::InvalidCertificate(CertificateError::NotValidForName))
             | Err(Error::InvalidCertificate(CertificateError::NotValidForNameContext { .. }))
@@ -42,10 +47,20 @@ impl ServerCertVerifier for PinnedCa {
             Err(e) => Err(e),
         }
     }
-    fn verify_tls12_signature(&self, m: &[u8], c: &CertificateDer<'_>, d: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, Error> {
+    fn verify_tls12_signature(
+        &self,
+        m: &[u8],
+        c: &CertificateDer<'_>,
+        d: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
         self.inner.verify_tls12_signature(m, c, d)
     }
-    fn verify_tls13_signature(&self, m: &[u8], c: &CertificateDer<'_>, d: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, Error> {
+    fn verify_tls13_signature(
+        &self,
+        m: &[u8],
+        c: &CertificateDer<'_>,
+        d: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
         self.inner.verify_tls13_signature(m, c, d)
     }
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
@@ -59,13 +74,30 @@ impl ServerCertVerifier for PinnedCa {
 struct AcceptAny(Arc<CryptoProvider>);
 
 impl ServerCertVerifier for AcceptAny {
-    fn verify_server_cert(&self, _: &CertificateDer<'_>, _: &[CertificateDer<'_>], _: &ServerName<'_>, _: &[u8], _: UnixTime) -> Result<ServerCertVerified, Error> {
+    fn verify_server_cert(
+        &self,
+        _: &CertificateDer<'_>,
+        _: &[CertificateDer<'_>],
+        _: &ServerName<'_>,
+        _: &[u8],
+        _: UnixTime,
+    ) -> Result<ServerCertVerified, Error> {
         Ok(ServerCertVerified::assertion())
     }
-    fn verify_tls12_signature(&self, m: &[u8], c: &CertificateDer<'_>, d: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, Error> {
+    fn verify_tls12_signature(
+        &self,
+        m: &[u8],
+        c: &CertificateDer<'_>,
+        d: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
         rustls::crypto::verify_tls12_signature(m, c, d, &self.0.signature_verification_algorithms)
     }
-    fn verify_tls13_signature(&self, m: &[u8], c: &CertificateDer<'_>, d: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, Error> {
+    fn verify_tls13_signature(
+        &self,
+        m: &[u8],
+        c: &CertificateDer<'_>,
+        d: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
         rustls::crypto::verify_tls13_signature(m, c, d, &self.0.signature_verification_algorithms)
     }
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
@@ -91,7 +123,10 @@ fn base_builder() -> Result<rustls::ConfigBuilder<ClientConfig, rustls::WantsVer
 }
 
 pub fn insecure_config() -> Result<ClientConfig> {
-    Ok(base_builder()?.dangerous().with_custom_certificate_verifier(Arc::new(AcceptAny(provider()))).with_no_client_auth())
+    Ok(base_builder()?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AcceptAny(provider())))
+        .with_no_client_auth())
 }
 
 fn pinned_verifier(ca_pem: &str, relaxed: bool) -> Result<Arc<PinnedCa>> {
@@ -100,16 +135,27 @@ fn pinned_verifier(ca_pem: &str, relaxed: bool) -> Result<Arc<PinnedCa>> {
         roots.add(c)?;
     }
     let inner = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider()).build()?;
-    Ok(Arc::new(PinnedCa { inner, relaxed_name: relaxed }))
+    Ok(Arc::new(PinnedCa {
+        inner,
+        relaxed_name: relaxed,
+    }))
 }
 
 /// Client sans certificat (enrôlement), CA épinglée.
 pub fn pinned_config(ca_pem: &str, relaxed: bool) -> Result<ClientConfig> {
-    Ok(base_builder()?.dangerous().with_custom_certificate_verifier(pinned_verifier(ca_pem, relaxed)?).with_no_client_auth())
+    Ok(base_builder()?
+        .dangerous()
+        .with_custom_certificate_verifier(pinned_verifier(ca_pem, relaxed)?)
+        .with_no_client_auth())
 }
 
 /// Client mTLS (fonctionnement normal).
-pub fn mtls_config(ca_pem: &str, cert_pem: &str, key_pem: &str, relaxed: bool) -> Result<ClientConfig> {
+pub fn mtls_config(
+    ca_pem: &str,
+    cert_pem: &str,
+    key_pem: &str,
+    relaxed: bool,
+) -> Result<ClientConfig> {
     Ok(base_builder()?
         .dangerous()
         .with_custom_certificate_verifier(pinned_verifier(ca_pem, relaxed)?)

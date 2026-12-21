@@ -4,7 +4,10 @@ use crate::db::{self, Db};
 use crate::state::{ApiError, ApiResult, AppState};
 use chrono::{Datelike, NaiveTime, TimeZone, Utc};
 use chrono_tz::Tz;
-use homeostat_common::{blocked_category, update_excluded, AvailableUpdate, BlockCategory, JobKind, PackageSource, RebootPolicy, UpdateScope};
+use homeostat_common::{
+    blocked_category, update_excluded, AvailableUpdate, BlockCategory, JobKind, PackageSource,
+    RebootPolicy, UpdateScope,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
@@ -34,6 +37,8 @@ pub struct Policy {
     /// Durée de la fenêtre de maintenance (mode planifié) : un patch qui n'a pas pu
     /// démarrer dans ce délai (hôte éteint) est reporté au créneau suivant.
     pub window_minutes: i64,
+    /// Nettoyage (`apt-get autoremove`) après un patch réussi.
+    pub autoremove: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -60,6 +65,8 @@ pub struct PolicyInput {
     pub blocked: Option<Vec<String>>,
     #[serde(default)]
     pub window_minutes: Option<i64>,
+    #[serde(default)]
+    pub autoremove: bool,
 }
 
 impl PolicyInput {
@@ -68,10 +75,12 @@ impl PolicyInput {
             return Err(ApiError::bad("mode invalide (manual, instant, scheduled)"));
         }
         if let Some(t) = &self.time {
-            NaiveTime::parse_from_str(t, "%H:%M").map_err(|_| ApiError::bad("heure invalide (HH:MM)"))?;
+            NaiveTime::parse_from_str(t, "%H:%M")
+                .map_err(|_| ApiError::bad("heure invalide (HH:MM)"))?;
         }
         if let Some(tz) = &self.timezone {
-            tz.parse::<Tz>().map_err(|_| ApiError::bad("fuseau horaire inconnu"))?;
+            tz.parse::<Tz>()
+                .map_err(|_| ApiError::bad("fuseau horaire inconnu"))?;
         }
         if self.days.iter().any(|d| !(1..=7).contains(d)) {
             return Err(ApiError::bad("jours invalides (1..7)"));
@@ -101,7 +110,9 @@ impl PolicyInput {
         }
         if let Some(w) = self.window_minutes {
             if !(30..=1440).contains(&w) {
-                return Err(ApiError::bad("fenêtre de maintenance entre 30 et 1440 minutes"));
+                return Err(ApiError::bad(
+                    "fenêtre de maintenance entre 30 et 1440 minutes",
+                ));
             }
         }
         if let Some(i) = self.scan_interval {
@@ -135,7 +146,10 @@ impl Policy {
     }
 
     pub fn day_list(&self) -> Vec<u32> {
-        self.days.split(',').filter_map(|d| d.trim().parse().ok()).collect()
+        self.days
+            .split(',')
+            .filter_map(|d| d.trim().parse().ok())
+            .collect()
     }
 
     pub fn blocked_list(&self) -> Vec<BlockCategory> {
@@ -147,7 +161,11 @@ impl Policy {
         let mut exclusions = self.exclusion_list();
         exclusions.extend(host_bans.iter().cloned());
         JobKind::Upgrade {
-            scope: if self.update_scope == "security" { UpdateScope::Security } else { UpdateScope::All },
+            scope: if self.update_scope == "security" {
+                UpdateScope::Security
+            } else {
+                UpdateScope::All
+            },
             reboot: match self.reboot.as_str() {
                 "always" => RebootPolicy::Always,
                 "if_required" => RebootPolicy::IfRequired,
@@ -157,6 +175,7 @@ impl Policy {
             sources: self.source_list(),
             only: vec![],
             blocked: self.blocked_list(),
+            autoremove: self.autoremove,
         }
     }
 
@@ -169,10 +188,15 @@ impl Policy {
         let tz: Tz = self.timezone.parse().unwrap_or(chrono_tz::Europe::Paris);
         let local = now.with_timezone(&tz);
         let t = NaiveTime::parse_from_str(&self.time, "%H:%M").ok()?;
-        if !self.day_list().contains(&local.weekday().number_from_monday()) {
+        if !self
+            .day_list()
+            .contains(&local.weekday().number_from_monday())
+        {
             return None;
         }
-        let start = tz.from_local_datetime(&local.date_naive().and_time(t)).earliest()?;
+        let start = tz
+            .from_local_datetime(&local.date_naive().and_time(t))
+            .earliest()?;
         // Comparaison à la seconde : `num_minutes()` arrondit vers zéro, et 45 s
         // AVANT le créneau donnaient 0 minute, donc un patch lancé en avance.
         if local < start {
@@ -223,14 +247,22 @@ pub async fn upsert(db: &Db, scope: &str, scope_id: &str, p: &PolicyInput) -> Ap
     let mut days = p.days.clone();
     days.sort();
     days.dedup();
-    let days = if days.is_empty() { "1,2,3,4,5,6,7".to_string() } else { days.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(",") };
+    let days = if days.is_empty() {
+        "1,2,3,4,5,6,7".to_string()
+    } else {
+        days.iter()
+            .map(|d| d.to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+    };
     sqlx::query(
-        "INSERT INTO policies (scope, scope_id, mode, days, time, timezone, update_scope, reboot, exclusions, sources, scan_interval, updated_at, blocked, window_minutes)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        "INSERT INTO policies (scope, scope_id, mode, days, time, timezone, update_scope, reboot, exclusions, sources, scan_interval, updated_at, blocked, window_minutes, autoremove)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
          ON CONFLICT(scope, scope_id) DO UPDATE SET mode=excluded.mode, days=excluded.days, time=excluded.time,
            timezone=excluded.timezone, update_scope=excluded.update_scope, reboot=excluded.reboot,
            exclusions=excluded.exclusions, sources=excluded.sources, scan_interval=excluded.scan_interval,
-           updated_at=excluded.updated_at, blocked=excluded.blocked, window_minutes=excluded.window_minutes",
+           updated_at=excluded.updated_at, blocked=excluded.blocked, window_minutes=excluded.window_minutes,
+           autoremove=excluded.autoremove",
     )
     .bind(scope)
     .bind(scope_id)
@@ -254,9 +286,12 @@ pub async fn upsert(db: &Db, scope: &str, scope_id: &str, p: &PolicyInput) -> Ap
         None => "drivers".to_string(),
     })
     .bind(p.window_minutes.unwrap_or(120))
+    .bind(p.autoremove)
     .execute(db)
     .await?;
-    get(db, scope, scope_id).await?.ok_or_else(ApiError::not_found)
+    get(db, scope, scope_id)
+        .await?
+        .ok_or_else(ApiError::not_found)
 }
 
 pub async fn delete(db: &Db, scope: &str, scope_id: &str) -> sqlx::Result<()> {
@@ -278,20 +313,24 @@ pub async fn effective(db: &Db, host_id: &str, group_id: Option<i64>) -> sqlx::R
             return Ok(p);
         }
     }
-    Ok(get(db, "global", "0").await?.expect("politique globale absente"))
+    Ok(get(db, "global", "0")
+        .await?
+        .expect("politique globale absente"))
 }
 
 /// Nombre de MAJ en attente pertinentes pour la politique (non bannies, portée, sources).
 pub async fn relevant_pending(db: &Db, host_id: &str, p: &Policy) -> sqlx::Result<i64> {
-    let rows: Vec<(String, i64)> = sqlx::query_as("SELECT source, security FROM updates WHERE host_id = ? AND banned IS NULL")
-        .bind(host_id)
-        .fetch_all(db)
-        .await?;
+    let rows: Vec<(String, i64)> =
+        sqlx::query_as("SELECT source, security FROM updates WHERE host_id = ? AND banned IS NULL")
+            .bind(host_id)
+            .fetch_all(db)
+            .await?;
     let sources = p.source_list();
     Ok(rows
         .iter()
         .filter(|(source, security)| {
-            (p.update_scope != "security" || *security != 0) && (sources.is_empty() || sources.iter().any(|s| s.as_str() == source))
+            (p.update_scope != "security" || *security != 0)
+                && (sources.is_empty() || sources.iter().any(|s| s.as_str() == source))
         })
         .count() as i64)
 }
@@ -302,11 +341,22 @@ pub async fn relevant_pending(db: &Db, host_id: &str, p: &Policy) -> sqlx::Resul
 
 /// Motifs bannis sur un hôte (en plus des exclusions de sa politique).
 pub async fn host_bans(db: &Db, host_id: &str) -> sqlx::Result<Vec<String>> {
-    sqlx::query_scalar("SELECT pattern FROM host_bans WHERE host_id = ? ORDER BY pattern").bind(host_id).fetch_all(db).await
+    sqlx::query_scalar("SELECT pattern FROM host_bans WHERE host_id = ? ORDER BY pattern")
+        .bind(host_id)
+        .fetch_all(db)
+        .await
 }
 
 /// Raison du bannissement d'une MAJ, ou `None` si elle est autorisée.
-pub fn ban_reason(u: &AvailableUpdate, blocked: &[BlockCategory], exclusions: &[String], host_bans: &[String]) -> Option<String> {
+pub fn ban_reason(
+    u: &AvailableUpdate,
+    blocked: &[BlockCategory],
+    exclusions: &[String],
+    host_bans: &[String],
+) -> Option<String> {
+    if u.held {
+        return Some("retenue sur la machine (apt-mark hold)".into());
+    }
     if let Some(c) = blocked_category(u, blocked) {
         return Some(format!("catégorie : {}", c.label()));
     }
@@ -316,33 +366,51 @@ pub fn ban_reason(u: &AvailableUpdate, blocked: &[BlockCategory], exclusions: &[
     update_excluded(u, exclusions).map(|p| format!("exclusion de la politique : {p}"))
 }
 
-type UpdateRow = (i64, String, String, Option<String>, Option<String>, String, i64, Option<String>, Option<String>, Option<String>);
+type UpdateRow = (
+    i64,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    String,
+    i64,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    i64,
+);
 
 /// Recalcule la colonne `updates.banned` d'un hôte (après inventaire, changement de
 /// politique, de groupe ou de bannissement).
 pub async fn refresh_banned(db: &Db, host_id: &str, group_id: Option<i64>) -> sqlx::Result<()> {
     let p = effective(db, host_id, group_id).await?;
-    let (blocked, exclusions, bans) = (p.blocked_list(), p.exclusion_list(), host_bans(db, host_id).await?);
+    let (blocked, exclusions, bans) = (
+        p.blocked_list(),
+        p.exclusion_list(),
+        host_bans(db, host_id).await?,
+    );
     let rows: Vec<UpdateRow> = sqlx::query_as(
-        "SELECT rowid, update_id, name, current_version, new_version, source, security, kb, origin, category
+        "SELECT rowid, update_id, name, current_version, new_version, source, security, kb, origin, category, held
          FROM updates WHERE host_id = ?",
     )
     .bind(host_id)
     .fetch_all(db)
     .await?;
     let mut tx = db.begin().await?;
-    for (rowid, id, name, cur, new, source, security, kb, origin, category) in rows {
+    for (rowid, id, name, cur, new, source, security, kb, origin, category, held) in rows {
         let u = AvailableUpdate {
             id,
             name,
             current_version: cur,
             new_version: new,
-            source: serde_json::from_value(serde_json::Value::String(source)).unwrap_or(PackageSource::Apt),
+            source: serde_json::from_value(serde_json::Value::String(source))
+                .unwrap_or(PackageSource::Apt),
             security: security != 0,
             kb,
             severity: None,
             origin,
             category,
+            held: held != 0,
         };
         sqlx::query("UPDATE updates SET banned = ? WHERE rowid = ?")
             .bind(ban_reason(&u, &blocked, &exclusions, &bans))
@@ -356,8 +424,17 @@ pub async fn refresh_banned(db: &Db, host_id: &str, group_id: Option<i64>) -> sq
 /// Recalcule les bannissements de plusieurs hôtes : tous (`None`), ou ceux d'un groupe.
 pub async fn refresh_banned_many(db: &Db, group: Option<i64>) -> sqlx::Result<()> {
     let hosts: Vec<(String, Option<i64>)> = match group {
-        Some(g) => sqlx::query_as("SELECT id, group_id FROM hosts WHERE group_id = ?").bind(g).fetch_all(db).await?,
-        None => sqlx::query_as("SELECT id, group_id FROM hosts").fetch_all(db).await?,
+        Some(g) => {
+            sqlx::query_as("SELECT id, group_id FROM hosts WHERE group_id = ?")
+                .bind(g)
+                .fetch_all(db)
+                .await?
+        }
+        None => {
+            sqlx::query_as("SELECT id, group_id FROM hosts")
+                .fetch_all(db)
+                .await?
+        }
     };
     for (id, gid) in hosts {
         refresh_banned(db, &id, gid).await?;
@@ -366,7 +443,13 @@ pub async fn refresh_banned_many(db: &Db, group: Option<i64>) -> sqlx::Result<()
 }
 
 /// Crée un job et réveille l'agent. Refuse un doublon actif du même type.
-pub async fn create_job(st: &AppState, host_id: &str, kind: &JobKind, trigger: &str, by: &str) -> ApiResult<i64> {
+pub async fn create_job(
+    st: &AppState,
+    host_id: &str,
+    kind: &JobKind,
+    trigger: &str,
+    by: &str,
+) -> ApiResult<i64> {
     create_job_until(st, host_id, kind, trigger, by, None).await
 }
 
@@ -388,7 +471,9 @@ pub async fn create_job_until(
     .fetch_one(&st.db)
     .await?;
     if active > 0 {
-        return Err(ApiError::conflict("un job de ce type est déjà en attente ou en cours pour cet hôte"));
+        return Err(ApiError::conflict(
+            "un job de ce type est déjà en attente ou en cours pour cet hôte",
+        ));
     }
     let id: i64 = sqlx::query_scalar(
         "INSERT INTO jobs (host_id, kind, params, trigger, requested_by, created_at, not_after) VALUES (?,?,?,?,?,?,?) RETURNING id",
@@ -402,14 +487,25 @@ pub async fn create_job_until(
     .bind(not_after.map(db::fmt))
     .fetch_one(&st.db)
     .await?;
-    tracing::info!(job = id, host = host_id, kind = kind_str, trigger, by, "job créé");
+    tracing::info!(
+        job = id,
+        host = host_id,
+        kind = kind_str,
+        trigger,
+        by,
+        "job créé"
+    );
     st.wakeups.wake(host_id);
     Ok(id)
 }
 
 /// Jobs dont la fenêtre de maintenance est dépassée sans avoir démarré (hôte
 /// éteint, agent arrêté) : annulés, le créneau suivant prendra le relais.
-pub async fn expire_windows(db: &Db, host_id: Option<&str>, now: chrono::DateTime<Utc>) -> sqlx::Result<u64> {
+pub async fn expire_windows(
+    db: &Db,
+    host_id: Option<&str>,
+    now: chrono::DateTime<Utc>,
+) -> sqlx::Result<u64> {
     let r = sqlx::query(
         "UPDATE jobs SET status = 'cancelled', finished_at = ?,
            error = 'fenêtre de maintenance dépassée avant le démarrage (hôte injoignable) : reporté au prochain créneau'
@@ -428,21 +524,31 @@ pub async fn expire_windows(db: &Db, host_id: Option<&str>, now: chrono::DateTim
 /// Annule un job en attente, ou abandonne un job en cours (agent arrêté, apt bloqué) :
 /// il passe en échec et un nouveau patch redevient possible. Renvoie l'ancien statut.
 pub async fn abandon_job(db: &Db, id: i64, by: &str) -> sqlx::Result<Option<String>> {
-    let status: Option<String> = sqlx::query_scalar("SELECT status FROM jobs WHERE id = ?").bind(id).fetch_optional(db).await?;
-    let Some(status) = status else { return Ok(None) };
+    let status: Option<String> = sqlx::query_scalar("SELECT status FROM jobs WHERE id = ?")
+        .bind(id)
+        .fetch_optional(db)
+        .await?;
+    let Some(status) = status else {
+        return Ok(None);
+    };
     let (new, error) = match status.as_str() {
         "queued" | "sent" => ("cancelled", format!("annulé par {by}")),
-        "running" => ("failed", format!("abandonné par {by} pendant l'exécution : état de l'hôte à vérifier")),
+        "running" => (
+            "failed",
+            format!("abandonné par {by} pendant l'exécution : état de l'hôte à vérifier"),
+        ),
         _ => return Ok(None),
     };
-    let r = sqlx::query("UPDATE jobs SET status = ?, finished_at = ?, error = ? WHERE id = ? AND status = ?")
-        .bind(new)
-        .bind(db::now())
-        .bind(error)
-        .bind(id)
-        .bind(&status)
-        .execute(db)
-        .await?;
+    let r = sqlx::query(
+        "UPDATE jobs SET status = ?, finished_at = ?, error = ? WHERE id = ? AND status = ?",
+    )
+    .bind(new)
+    .bind(db::now())
+    .bind(error)
+    .bind(id)
+    .bind(&status)
+    .execute(db)
+    .await?;
     Ok((r.rows_affected() == 1).then_some(status))
 }
 
@@ -452,7 +558,8 @@ pub mod test_db {
 
     /// Base SQLite temporaire, migrations appliquées, avec un hôte « h1 ».
     pub async fn new(name: &str) -> Db {
-        let dir = std::env::temp_dir().join(format!("homeostat-test-{name}-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("homeostat-test-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let db = db::connect(&dir.join("t.db")).await.unwrap();
@@ -478,7 +585,11 @@ pub mod test_db {
     }
 
     pub async fn status(db: &Db, id: i64) -> (String, Option<String>) {
-        sqlx::query_as("SELECT status, error FROM jobs WHERE id = ?").bind(id).fetch_one(db).await.unwrap()
+        sqlx::query_as("SELECT status, error FROM jobs WHERE id = ?")
+            .bind(id)
+            .fetch_one(db)
+            .await
+            .unwrap()
     }
 }
 
@@ -492,9 +603,27 @@ mod db_tests {
     async fn maintenance_window_expires() {
         let db = test_db::new("window").await;
         let now = Utc::now();
-        let late = test_db::job(&db, "queued", "schedule", Some(db::fmt(now - Duration::minutes(1)))).await;
-        let sent = test_db::job(&db, "sent", "schedule", Some(db::fmt(now - Duration::hours(11)))).await;
-        let open = test_db::job(&db, "queued", "schedule", Some(db::fmt(now + Duration::minutes(30)))).await;
+        let late = test_db::job(
+            &db,
+            "queued",
+            "schedule",
+            Some(db::fmt(now - Duration::minutes(1))),
+        )
+        .await;
+        let sent = test_db::job(
+            &db,
+            "sent",
+            "schedule",
+            Some(db::fmt(now - Duration::hours(11))),
+        )
+        .await;
+        let open = test_db::job(
+            &db,
+            "queued",
+            "schedule",
+            Some(db::fmt(now + Duration::minutes(30))),
+        )
+        .await;
         let manual = test_db::job(&db, "queued", "manual", None).await;
         assert_eq!(expire_windows(&db, Some("h1"), now).await.unwrap(), 2);
         let (st, err) = test_db::status(&db, late).await;
@@ -510,16 +639,27 @@ mod db_tests {
     async fn running_job_can_be_abandoned() {
         let db = test_db::new("abandon").await;
         let running = test_db::job(&db, "running", "manual", None).await;
-        assert_eq!(abandon_job(&db, running, "alice").await.unwrap().as_deref(), Some("running"));
+        assert_eq!(
+            abandon_job(&db, running, "alice").await.unwrap().as_deref(),
+            Some("running")
+        );
         let (st, err) = test_db::status(&db, running).await;
         assert_eq!(st, "failed");
         assert!(err.unwrap().contains("abandonné par alice"));
         // Déjà clos : rien à faire.
         assert!(abandon_job(&db, running, "alice").await.unwrap().is_none());
         let queued = test_db::job(&db, "queued", "manual", None).await;
-        assert_eq!(abandon_job(&db, queued, "bob").await.unwrap().as_deref(), Some("queued"));
+        assert_eq!(
+            abandon_job(&db, queued, "bob").await.unwrap().as_deref(),
+            Some("queued")
+        );
         assert_eq!(test_db::status(&db, queued).await.0, "cancelled");
-        let active: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM jobs WHERE status IN ('queued','sent','running')").fetch_one(&db).await.unwrap();
+        let active: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM jobs WHERE status IN ('queued','sent','running')",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
         assert_eq!(active, 0);
     }
 }
@@ -544,6 +684,7 @@ mod tests {
             updated_at: String::new(),
             blocked: "drivers,prerelease".into(),
             window_minutes: 120,
+            autoremove: false,
         }
     }
 
@@ -565,11 +706,22 @@ mod tests {
         let p = pol("2", "20:31");
         // 19:31 UTC = 20:31 Europe/Paris (hiver).
         let start = Utc.with_ymd_and_hms(2026, 12, 15, 19, 31, 0).unwrap();
-        assert!(p.current_slot(start - chrono::Duration::seconds(1), 120).is_none());
-        assert!(p.current_slot(start - chrono::Duration::seconds(45), 120).is_none());
-        assert_eq!(p.current_slot(start, 120).as_deref(), Some("2026-12-15 20:31"));
-        assert!(p.current_slot(start + chrono::Duration::minutes(120), 120).is_some());
-        assert!(p.current_slot(start + chrono::Duration::minutes(121), 120).is_none());
+        assert!(p
+            .current_slot(start - chrono::Duration::seconds(1), 120)
+            .is_none());
+        assert!(p
+            .current_slot(start - chrono::Duration::seconds(45), 120)
+            .is_none());
+        assert_eq!(
+            p.current_slot(start, 120).as_deref(),
+            Some("2026-12-15 20:31")
+        );
+        assert!(p
+            .current_slot(start + chrono::Duration::minutes(120), 120)
+            .is_some());
+        assert!(p
+            .current_slot(start + chrono::Duration::minutes(121), 120)
+            .is_none());
     }
 
     #[test]
@@ -583,7 +735,10 @@ mod tests {
     #[test]
     fn bans() {
         let p = pol("1", "03:00");
-        assert_eq!(p.blocked_list(), vec![BlockCategory::Drivers, BlockCategory::Prerelease]);
+        assert_eq!(
+            p.blocked_list(),
+            vec![BlockCategory::Drivers, BlockCategory::Prerelease]
+        );
         let mut u = AvailableUpdate {
             id: "Mozilla.Firefox".into(),
             name: "Firefox".into(),
@@ -595,25 +750,46 @@ mod tests {
             severity: None,
             origin: None,
             category: None,
+            held: false,
         };
         let (b, ex) = (p.blocked_list(), p.exclusion_list());
         assert_eq!(ban_reason(&u, &b, &ex, &[]), None);
-        assert_eq!(ban_reason(&u, &b, &ex, &["mozilla.*".into()]).as_deref(), Some("bannie sur ce host : mozilla.*"));
+        assert_eq!(
+            ban_reason(&u, &b, &ex, &["mozilla.*".into()]).as_deref(),
+            Some("bannie sur ce host : mozilla.*")
+        );
         u.new_version = Some("134.0b2".into());
-        assert_eq!(ban_reason(&u, &b, &ex, &[]).as_deref(), Some("catégorie : bêta / pré-version"));
+        assert_eq!(
+            ban_reason(&u, &b, &ex, &[]).as_deref(),
+            Some("catégorie : bêta / pré-version")
+        );
         u.id = "linux-image-amd64".into();
         u.source = PackageSource::Apt;
         u.new_version = Some("6.12.48-1".into());
         u.current_version = Some("6.12.41-1".into());
-        assert_eq!(ban_reason(&u, &b, &ex, &[]).as_deref(), Some("exclusion de la politique : linux-image*"));
-        if let JobKind::Upgrade { exclusions, blocked, .. } = p.job_kind(&["KB1".into()]) {
-            assert!(exclusions.contains(&"KB1".to_string()) && exclusions.contains(&"linux-image*".to_string()));
+        assert_eq!(
+            ban_reason(&u, &b, &ex, &[]).as_deref(),
+            Some("exclusion de la politique : linux-image*")
+        );
+        if let JobKind::Upgrade {
+            exclusions,
+            blocked,
+            ..
+        } = p.job_kind(&["KB1".into()])
+        {
+            assert!(
+                exclusions.contains(&"KB1".to_string())
+                    && exclusions.contains(&"linux-image*".to_string())
+            );
             assert_eq!(blocked.len(), 2);
         }
     }
 
     #[test]
     fn exclusions_parse() {
-        assert_eq!(pol("1", "03:00").exclusion_list(), vec!["linux-image*", "KB5005565"]);
+        assert_eq!(
+            pol("1", "03:00").exclusion_list(),
+            vec!["linux-image*", "KB5005565"]
+        );
     }
 }

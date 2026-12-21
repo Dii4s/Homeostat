@@ -39,6 +39,8 @@ pub struct HostRow {
     pub warnings: String,
     pub update_error: Option<String>,
     pub update_error_since: Option<String>,
+    /// JSON `[{mount, total_bytes, free_bytes}]`.
+    pub disks: String,
     pub last_seen: Option<String>,
     pub last_inventory_at: Option<String>,
     pub created_at: String,
@@ -46,6 +48,8 @@ pub struct HostRow {
     pub pending_updates: i64,
     pub security_updates: i64,
     pub banned_updates: i64,
+    /// MAJ de paquets retenus sur la machine (apt-mark hold).
+    pub held_updates: i64,
     pub package_count: i64,
     pub last_patch_status: Option<String>,
     pub last_patch_at: Option<String>,
@@ -53,16 +57,20 @@ pub struct HostRow {
     pub active_jobs: i64,
     #[sqlx(skip)]
     pub state: String,
+    /// Systèmes de fichiers sous le seuil d'espace libre.
+    #[sqlx(skip)]
+    pub disk_alerts: Vec<String>,
 }
 
 const HOST_SELECT: &str = "
 SELECT h.id, h.name, h.os, h.group_id, g.name AS group_name, h.status, h.notes, h.hostname, h.os_name, h.os_version,
        h.kernel, h.arch, h.ip_addresses, h.agent_version, h.reboot_required, h.warnings, h.update_error, h.update_error_since,
-       h.last_seen, h.last_inventory_at,
+       h.disks, h.last_seen, h.last_inventory_at,
        h.created_at, h.enroll_expires_at,
        (SELECT COUNT(*) FROM updates u WHERE u.host_id = h.id AND u.banned IS NULL) AS pending_updates,
        (SELECT COUNT(*) FROM updates u WHERE u.host_id = h.id AND u.banned IS NULL AND u.security = 1) AS security_updates,
-       (SELECT COUNT(*) FROM updates u WHERE u.host_id = h.id AND u.banned IS NOT NULL) AS banned_updates,
+       (SELECT COUNT(*) FROM updates u WHERE u.host_id = h.id AND u.banned IS NOT NULL AND u.held = 0) AS banned_updates,
+       (SELECT COUNT(*) FROM updates u WHERE u.host_id = h.id AND u.held = 1) AS held_updates,
        (SELECT COUNT(*) FROM packages p WHERE p.host_id = h.id) AS package_count,
        (SELECT j.status FROM jobs j WHERE j.host_id = h.id AND j.kind = 'upgrade' AND j.status IN ('success','failed') ORDER BY j.id DESC LIMIT 1) AS last_patch_status,
        (SELECT j.finished_at FROM jobs j WHERE j.host_id = h.id AND j.kind = 'upgrade' AND j.status IN ('success','failed') ORDER BY j.id DESC LIMIT 1) AS last_patch_at,
@@ -71,6 +79,9 @@ SELECT h.id, h.name, h.os, h.group_id, g.name AS group_name, h.status, h.notes, 
 FROM hosts h LEFT JOIN groups g ON g.id = h.group_id";
 
 fn compute_state(st: &AppState, h: &mut HostRow) {
+    let disks: Vec<homeostat_common::DiskUsage> =
+        serde_json::from_str(&h.disks).unwrap_or_default();
+    h.disk_alerts = crate::health::disk_alerts(&st.cfg.agents, &h.os, &disks);
     let online = h
         .last_seen
         .as_deref()
@@ -89,7 +100,9 @@ fn compute_state(st: &AppState, h: &mut HostRow) {
 }
 
 pub async fn load_hosts(st: &AppState) -> sqlx::Result<Vec<HostRow>> {
-    let mut rows: Vec<HostRow> = sqlx::query_as(&format!("{HOST_SELECT} ORDER BY h.name")).fetch_all(&st.db).await?;
+    let mut rows: Vec<HostRow> = sqlx::query_as(&format!("{HOST_SELECT} ORDER BY h.name"))
+        .fetch_all(&st.db)
+        .await?;
     rows.iter_mut().for_each(|h| compute_state(st, h));
     Ok(rows)
 }
@@ -112,7 +125,11 @@ pub struct HostFilter {
     state: Option<String>,
 }
 
-pub async fn list_hosts(State(st): State<Shared>, _u: CurrentUser, Query(f): Query<HostFilter>) -> ApiResult<Json<Vec<HostRow>>> {
+pub async fn list_hosts(
+    State(st): State<Shared>,
+    _u: CurrentUser,
+    Query(f): Query<HostFilter>,
+) -> ApiResult<Json<Vec<HostRow>>> {
     let q = f.search.unwrap_or_default().to_lowercase();
     let rows = load_hosts(&st)
         .await?
@@ -120,11 +137,21 @@ pub async fn list_hosts(State(st): State<Shared>, _u: CurrentUser, Query(f): Que
         .filter(|h| {
             (q.is_empty()
                 || h.name.to_lowercase().contains(&q)
-                || h.hostname.as_deref().unwrap_or("").to_lowercase().contains(&q)
+                || h.hostname
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_lowercase()
+                    .contains(&q)
                 || h.ip_addresses.contains(&q))
-                && f.os.as_deref().map(|o| o.is_empty() || h.os == o).unwrap_or(true)
+                && f.os
+                    .as_deref()
+                    .map(|o| o.is_empty() || h.os == o)
+                    .unwrap_or(true)
                 && f.group.map(|g| h.group_id == Some(g)).unwrap_or(true)
-                && f.state.as_deref().map(|s| s.is_empty() || h.state == s).unwrap_or(true)
+                && f.state
+                    .as_deref()
+                    .map(|s| s.is_empty() || h.state == s)
+                    .unwrap_or(true)
         })
         .collect();
     Ok(Json(rows))
@@ -155,16 +182,25 @@ async fn new_token(st: &AppState, host_id: &str) -> ApiResult<EnrollInfo> {
         .bind(host_id)
         .execute(&st.db)
         .await?;
-    Ok(EnrollInfo { commands: scripts::install_commands(st, &token), token, expires_at: db::fmt(expires) })
+    Ok(EnrollInfo {
+        commands: scripts::install_commands(st, &token),
+        token,
+        expires_at: db::fmt(expires),
+    })
 }
 
-pub async fn create_host(State(st): State<Shared>, u: CurrentUser, Json(n): Json<NewHost>) -> ApiResult<Json<Value>> {
+pub async fn create_host(
+    State(st): State<Shared>,
+    u: CurrentUser,
+    Json(n): Json<NewHost>,
+) -> ApiResult<Json<Value>> {
     u.require(Role::Operator)?;
     let name = n.name.trim();
     if name.is_empty() || name.len() > 128 {
         return Err(ApiError::bad("nom invalide"));
     }
-    let os = OsKind::parse(&n.os).ok_or_else(|| ApiError::bad("OS invalide (debian ou windows)"))?;
+    let os =
+        OsKind::parse(&n.os).ok_or_else(|| ApiError::bad("OS invalide (debian ou windows)"))?;
     let id = uuid::Uuid::new_v4().to_string();
     sqlx::query("INSERT INTO hosts (id, name, os, group_id, notes) VALUES (?,?,?,?,?)")
         .bind(&id)
@@ -175,11 +211,24 @@ pub async fn create_host(State(st): State<Shared>, u: CurrentUser, Json(n): Json
         .execute(&st.db)
         .await?;
     let enroll = new_token(&st, &id).await?;
-    db::audit(&st.db, &u.username, "host.created", name, format!("os={}", os.as_str())).await;
-    Ok(Json(json!({ "host": load_host(&st, &id).await?, "enroll": enroll })))
+    db::audit(
+        &st.db,
+        &u.username,
+        "host.created",
+        name,
+        format!("os={}", os.as_str()),
+    )
+    .await;
+    Ok(Json(
+        json!({ "host": load_host(&st, &id).await?, "enroll": enroll }),
+    ))
 }
 
-pub async fn get_host(State(st): State<Shared>, _u: CurrentUser, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+pub async fn get_host(
+    State(st): State<Shared>,
+    _u: CurrentUser,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
     let h = load_host(&st, &id).await?;
     let eff = policy::effective(&st.db, &h.id, h.group_id).await?;
     let own = policy::get(&st.db, "host", &h.id).await?;
@@ -206,17 +255,34 @@ pub struct HostPatch {
     notes: Option<String>,
 }
 
-pub async fn update_host(State(st): State<Shared>, u: CurrentUser, Path(id): Path<String>, Json(p): Json<HostPatch>) -> ApiResult<Json<HostRow>> {
+pub async fn update_host(
+    State(st): State<Shared>,
+    u: CurrentUser,
+    Path(id): Path<String>,
+    Json(p): Json<HostPatch>,
+) -> ApiResult<Json<HostRow>> {
     u.require(Role::Operator)?;
     let h = load_host(&st, &id).await?;
     if let Some(n) = p.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
-        sqlx::query("UPDATE hosts SET name = ? WHERE id = ?").bind(n).bind(&id).execute(&st.db).await?;
+        sqlx::query("UPDATE hosts SET name = ? WHERE id = ?")
+            .bind(n)
+            .bind(&id)
+            .execute(&st.db)
+            .await?;
     }
     if let Some(g) = p.group_id {
-        sqlx::query("UPDATE hosts SET group_id = ? WHERE id = ?").bind(g).bind(&id).execute(&st.db).await?;
+        sqlx::query("UPDATE hosts SET group_id = ? WHERE id = ?")
+            .bind(g)
+            .bind(&id)
+            .execute(&st.db)
+            .await?;
     }
     if let Some(n) = &p.notes {
-        sqlx::query("UPDATE hosts SET notes = ? WHERE id = ?").bind(n).bind(&id).execute(&st.db).await?;
+        sqlx::query("UPDATE hosts SET notes = ? WHERE id = ?")
+            .bind(n)
+            .bind(&id)
+            .execute(&st.db)
+            .await?;
     }
     db::audit(&st.db, &u.username, "host.updated", &h.name, "").await;
     let h = load_host(&st, &id).await?;
@@ -225,20 +291,48 @@ pub async fn update_host(State(st): State<Shared>, u: CurrentUser, Path(id): Pat
     Ok(Json(load_host(&st, &id).await?))
 }
 
-pub async fn delete_host(State(st): State<Shared>, u: CurrentUser, Path(id): Path<String>) -> ApiResult<StatusCode> {
+pub async fn delete_host(
+    State(st): State<Shared>,
+    u: CurrentUser,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
     u.require(Role::Operator)?;
     let h = load_host(&st, &id).await?;
-    sqlx::query("DELETE FROM policies WHERE scope = 'host' AND scope_id = ?").bind(&id).execute(&st.db).await?;
-    sqlx::query("DELETE FROM hosts WHERE id = ?").bind(&id).execute(&st.db).await?;
-    db::audit(&st.db, &u.username, "host.deleted", &h.name, "certificat agent révoqué").await;
+    sqlx::query("DELETE FROM policies WHERE scope = 'host' AND scope_id = ?")
+        .bind(&id)
+        .execute(&st.db)
+        .await?;
+    sqlx::query("DELETE FROM hosts WHERE id = ?")
+        .bind(&id)
+        .execute(&st.db)
+        .await?;
+    db::audit(
+        &st.db,
+        &u.username,
+        "host.deleted",
+        &h.name,
+        "certificat agent révoqué",
+    )
+    .await;
     Ok(StatusCode::NO_CONTENT)
 }
 
-pub async fn regen_token(State(st): State<Shared>, u: CurrentUser, Path(id): Path<String>) -> ApiResult<Json<EnrollInfo>> {
+pub async fn regen_token(
+    State(st): State<Shared>,
+    u: CurrentUser,
+    Path(id): Path<String>,
+) -> ApiResult<Json<EnrollInfo>> {
     u.require(Role::Operator)?;
     let h = load_host(&st, &id).await?;
     let info = new_token(&st, &id).await?;
-    db::audit(&st.db, &u.username, "host.token", &h.name, "nouveau jeton d'enrôlement").await;
+    db::audit(
+        &st.db,
+        &u.username,
+        "host.token",
+        &h.name,
+        "nouveau jeton d'enrôlement",
+    )
+    .await;
     Ok(Json(info))
 }
 
@@ -248,10 +342,15 @@ pub struct SearchQ {
     source: Option<String>,
 }
 
-pub async fn host_packages(State(st): State<Shared>, _u: CurrentUser, Path(id): Path<String>, Query(q): Query<SearchQ>) -> ApiResult<Json<Value>> {
+pub async fn host_packages(
+    State(st): State<Shared>,
+    _u: CurrentUser,
+    Path(id): Path<String>,
+    Query(q): Query<SearchQ>,
+) -> ApiResult<Json<Value>> {
     let like = format!("%{}%", q.search.unwrap_or_default());
-    let rows: Vec<(String, String, String, Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT name, version, source, publisher, arch FROM packages WHERE host_id = ? AND name LIKE ?
+    let rows: Vec<(String, String, String, Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT name, version, source, publisher, arch, user_name FROM packages WHERE host_id = ? AND name LIKE ?
          AND (? = '' OR source = ?) ORDER BY name LIMIT 5000",
     )
     .bind(&id)
@@ -262,46 +361,68 @@ pub async fn host_packages(State(st): State<Shared>, _u: CurrentUser, Path(id): 
     .await?;
     Ok(Json(json!(rows
         .into_iter()
-        .map(|(name, version, source, publisher, arch)| json!({"name": name, "version": version, "source": source, "publisher": publisher, "arch": arch}))
+        .map(|(name, version, source, publisher, arch, user)| {
+            json!({"name": name, "version": version, "source": source, "publisher": publisher, "arch": arch, "user": user})
+        })
         .collect::<Vec<_>>())))
 }
 
-type HostUpdateRow =
-    (String, String, Option<String>, Option<String>, String, i64, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>);
+type HostUpdateRow = (
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    String,
+    i64,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    i64,
+);
 
-pub async fn host_updates(State(st): State<Shared>, _u: CurrentUser, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+pub async fn host_updates(
+    State(st): State<Shared>,
+    _u: CurrentUser,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
     let rows: Vec<HostUpdateRow> = sqlx::query_as(
-        "SELECT update_id, name, current_version, new_version, source, security, kb, severity, origin, category, banned FROM updates
-         WHERE host_id = ? ORDER BY banned IS NOT NULL, security DESC, name",
+        "SELECT update_id, name, current_version, new_version, source, security, kb, severity, origin, category, banned, held FROM updates
+         WHERE host_id = ? ORDER BY held, banned IS NOT NULL, security DESC, name",
     )
     .bind(&id)
     .fetch_all(&st.db)
     .await?;
     Ok(Json(json!(rows
         .into_iter()
-        .map(|(uid, name, cur, new, source, sec, kb, sev, origin, category, banned)| {
-            let u = homeostat_common::AvailableUpdate {
-                id: uid.clone(),
-                name: name.clone(),
-                current_version: cur.clone(),
-                new_version: new.clone(),
-                source: serde_json::from_value(json!(source)).unwrap_or(homeostat_common::PackageSource::Apt),
-                security: sec != 0,
-                kb: kb.clone(),
-                severity: None,
-                origin: origin.clone(),
-                category: category.clone(),
-            };
-            let cats: Vec<Value> = homeostat_common::update_categories(&u)
-                .into_iter()
-                .map(|c| json!({"id": c.as_str(), "label": c.label()}))
-                .collect();
-            json!({
-                "id": uid, "name": name, "current_version": cur, "new_version": new,
-                "source": source, "security": sec != 0, "kb": kb, "severity": sev,
-                "origin": origin, "categories": cats, "banned": banned
-            })
-        })
+        .map(
+            |(uid, name, cur, new, source, sec, kb, sev, origin, category, banned, held)| {
+                let u = homeostat_common::AvailableUpdate {
+                    id: uid.clone(),
+                    name: name.clone(),
+                    current_version: cur.clone(),
+                    new_version: new.clone(),
+                    source: serde_json::from_value(json!(source))
+                        .unwrap_or(homeostat_common::PackageSource::Apt),
+                    security: sec != 0,
+                    kb: kb.clone(),
+                    severity: None,
+                    origin: origin.clone(),
+                    category: category.clone(),
+                    held: false,
+                };
+                let cats: Vec<Value> = homeostat_common::update_categories(&u)
+                    .into_iter()
+                    .map(|c| json!({"id": c.as_str(), "label": c.label()}))
+                    .collect();
+                json!({
+                    "id": uid, "name": name, "current_version": cur, "new_version": new,
+                    "source": source, "security": sec != 0, "kb": kb, "severity": sev,
+                    "origin": origin, "categories": cats, "banned": banned, "held": held != 0
+                })
+            }
+        )
         .collect::<Vec<_>>())))
 }
 
@@ -309,7 +430,11 @@ pub async fn host_updates(State(st): State<Shared>, _u: CurrentUser, Path(id): P
 // Bannissements par host
 // ---------------------------------------------------------------------------
 
-pub async fn list_bans(State(st): State<Shared>, _u: CurrentUser, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+pub async fn list_bans(
+    State(st): State<Shared>,
+    _u: CurrentUser,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
     let rows: Vec<(i64, String, String, String, String)> =
         sqlx::query_as("SELECT id, pattern, note, created_by, created_at FROM host_bans WHERE host_id = ? ORDER BY pattern")
             .bind(&id)
@@ -328,15 +453,24 @@ pub struct BanReq {
     note: String,
 }
 
-pub async fn add_ban(State(st): State<Shared>, u: CurrentUser, Path(id): Path<String>, Json(b): Json<BanReq>) -> ApiResult<StatusCode> {
+pub async fn add_ban(
+    State(st): State<Shared>,
+    u: CurrentUser,
+    Path(id): Path<String>,
+    Json(b): Json<BanReq>,
+) -> ApiResult<StatusCode> {
     u.require(Role::Operator)?;
     let h = load_host(&st, &id).await?;
     let pattern = b.pattern.trim();
     if pattern.is_empty() || pattern.chars().count() > 200 || pattern.contains([',', ';', '\n']) {
-        return Err(ApiError::bad("motif invalide (nom, Id ou KB ; « * » en fin accepté ; 200 caractères max.)"));
+        return Err(ApiError::bad(
+            "motif invalide (nom, Id ou KB ; « * » en fin accepté ; 200 caractères max.)",
+        ));
     }
     if pattern == "*" {
-        return Err(ApiError::bad("« * » bannirait tout : passez plutôt la politique du host en mode manuel"));
+        return Err(ApiError::bad(
+            "« * » bannirait tout : passez plutôt la politique du host en mode manuel",
+        ));
     }
     sqlx::query("INSERT INTO host_bans (host_id, pattern, note, created_by, created_at) VALUES (?,?,?,?,?) ON CONFLICT DO NOTHING")
         .bind(&id)
@@ -347,21 +481,40 @@ pub async fn add_ban(State(st): State<Shared>, u: CurrentUser, Path(id): Path<St
         .execute(&st.db)
         .await?;
     policy::refresh_banned(&st.db, &id, h.group_id).await?;
-    db::audit(&st.db, &u.username, "host.ban", &h.name, format!("motif={pattern}")).await;
+    db::audit(
+        &st.db,
+        &u.username,
+        "host.ban",
+        &h.name,
+        format!("motif={pattern}"),
+    )
+    .await;
     Ok(StatusCode::NO_CONTENT)
 }
 
-pub async fn delete_ban(State(st): State<Shared>, u: CurrentUser, Path((id, ban)): Path<(String, i64)>) -> ApiResult<StatusCode> {
+pub async fn delete_ban(
+    State(st): State<Shared>,
+    u: CurrentUser,
+    Path((id, ban)): Path<(String, i64)>,
+) -> ApiResult<StatusCode> {
     u.require(Role::Operator)?;
     let h = load_host(&st, &id).await?;
-    let pattern: Option<String> = sqlx::query_scalar("DELETE FROM host_bans WHERE id = ? AND host_id = ? RETURNING pattern")
-        .bind(ban)
-        .bind(&id)
-        .fetch_optional(&st.db)
-        .await?;
+    let pattern: Option<String> =
+        sqlx::query_scalar("DELETE FROM host_bans WHERE id = ? AND host_id = ? RETURNING pattern")
+            .bind(ban)
+            .bind(&id)
+            .fetch_optional(&st.db)
+            .await?;
     let pattern = pattern.ok_or_else(ApiError::not_found)?;
     policy::refresh_banned(&st.db, &id, h.group_id).await?;
-    db::audit(&st.db, &u.username, "host.unban", &h.name, format!("motif={pattern}")).await;
+    db::audit(
+        &st.db,
+        &u.username,
+        "host.unban",
+        &h.name,
+        format!("motif={pattern}"),
+    )
+    .await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -378,14 +531,30 @@ pub struct ActionReq {
     from_job: Option<i64>,
 }
 
-async fn build_kind(st: &AppState, host_id: &str, group_id: Option<i64>, a: &ActionReq) -> ApiResult<JobKind> {
+async fn build_kind(
+    st: &AppState,
+    host_id: &str,
+    group_id: Option<i64>,
+    a: &ActionReq,
+) -> ApiResult<JobKind> {
     Ok(match a.action.as_str() {
         "scan" => JobKind::Scan,
         "reboot" => JobKind::Reboot,
         "upgrade" => {
             let p = policy::effective(&st.db, host_id, group_id).await?;
             let bans = policy::host_bans(&st.db, host_id).await?;
-            let JobKind::Upgrade { scope, reboot, exclusions, sources, blocked, .. } = p.job_kind(&bans) else { unreachable!() };
+            let JobKind::Upgrade {
+                scope,
+                reboot,
+                exclusions,
+                sources,
+                blocked,
+                autoremove,
+                ..
+            } = p.job_kind(&bans)
+            else {
+                unreachable!()
+            };
             JobKind::Upgrade {
                 scope: match a.scope.as_deref() {
                     Some("security") => UpdateScope::Security,
@@ -404,31 +573,57 @@ async fn build_kind(st: &AppState, host_id: &str, group_id: Option<i64>, a: &Act
                 sources: if a.only.is_empty() { sources } else { vec![] },
                 only: a.only.clone(),
                 blocked,
+                autoremove,
             }
         }
-        "repair" if !a.apply => JobKind::Repair { apply: false, allow_remove: vec![] },
+        "repair" if !a.apply => JobKind::Repair {
+            apply: false,
+            allow_remove: vec![],
+        },
         "repair" => {
             // On n'applique qu'un aperçu réussi de CE host ; les suppressions autorisées
             // sont celles de l'aperçu, lues en base (jamais fournies par le navigateur).
-            let from = a.from_job.ok_or_else(|| ApiError::bad("from_job requis : appliquez un aperçu de réparation"))?;
-            let row: Option<(String, String, String, String)> =
-                sqlx::query_as("SELECT kind, status, params, removed FROM jobs WHERE id = ? AND host_id = ?")
-                    .bind(from)
-                    .bind(host_id)
-                    .fetch_optional(&st.db)
-                    .await?;
-            let Some((kind, status, params, removed)) = row else { return Err(ApiError::not_found()) };
-            let preview = matches!(serde_json::from_str::<JobKind>(&params), Ok(JobKind::Repair { apply: false, .. }));
+            let from = a.from_job.ok_or_else(|| {
+                ApiError::bad("from_job requis : appliquez un aperçu de réparation")
+            })?;
+            let row: Option<(String, String, String, String)> = sqlx::query_as(
+                "SELECT kind, status, params, removed FROM jobs WHERE id = ? AND host_id = ?",
+            )
+            .bind(from)
+            .bind(host_id)
+            .fetch_optional(&st.db)
+            .await?;
+            let Some((kind, status, params, removed)) = row else {
+                return Err(ApiError::not_found());
+            };
+            let preview = matches!(
+                serde_json::from_str::<JobKind>(&params),
+                Ok(JobKind::Repair { apply: false, .. })
+            );
             if kind != "repair" || !preview || status != "success" {
-                return Err(ApiError::bad("ce job n'est pas un aperçu de réparation réussi"));
+                return Err(ApiError::bad(
+                    "ce job n'est pas un aperçu de réparation réussi",
+                ));
             }
-            JobKind::Repair { apply: true, allow_remove: serde_json::from_str(&removed).unwrap_or_default() }
+            JobKind::Repair {
+                apply: true,
+                allow_remove: serde_json::from_str(&removed).unwrap_or_default(),
+            }
         }
-        _ => return Err(ApiError::bad("action inconnue (scan, upgrade, reboot, repair)")),
+        _ => {
+            return Err(ApiError::bad(
+                "action inconnue (scan, upgrade, reboot, repair)",
+            ))
+        }
     })
 }
 
-pub async fn host_action(State(st): State<Shared>, u: CurrentUser, Path(id): Path<String>, Json(a): Json<ActionReq>) -> ApiResult<Json<Value>> {
+pub async fn host_action(
+    State(st): State<Shared>,
+    u: CurrentUser,
+    Path(id): Path<String>,
+    Json(a): Json<ActionReq>,
+) -> ApiResult<Json<Value>> {
     u.require(Role::Operator)?;
     let h = load_host(&st, &id).await?;
     if h.status != "active" {
@@ -439,7 +634,14 @@ pub async fn host_action(State(st): State<Shared>, u: CurrentUser, Path(id): Pat
     }
     let kind = build_kind(&st, &id, h.group_id, &a).await?;
     let job = policy::create_job(&st, &id, &kind, "manual", &u.username).await?;
-    db::audit(&st.db, &u.username, &format!("job.{}", a.action), &h.name, format!("job #{job}")).await;
+    db::audit(
+        &st.db,
+        &u.username,
+        &format!("job.{}", a.action),
+        &h.name,
+        format!("job #{job}"),
+    )
+    .await;
     Ok(Json(json!({ "job_id": job })))
 }
 
@@ -452,18 +654,26 @@ pub struct BulkReq {
     action: ActionReq,
 }
 
-pub async fn bulk_action(State(st): State<Shared>, u: CurrentUser, Json(b): Json<BulkReq>) -> ApiResult<Json<Value>> {
+pub async fn bulk_action(
+    State(st): State<Shared>,
+    u: CurrentUser,
+    Json(b): Json<BulkReq>,
+) -> ApiResult<Json<Value>> {
     u.require(Role::Operator)?;
     let hosts = load_hosts(&st).await?;
     let targets: Vec<&HostRow> = hosts
         .iter()
         .filter(|h| h.status == "active")
-        .filter(|h| b.host_ids.contains(&h.id) || (b.group_id.is_some() && h.group_id == b.group_id))
+        .filter(|h| {
+            b.host_ids.contains(&h.id) || (b.group_id.is_some() && h.group_id == b.group_id)
+        })
         .collect();
     let mut created = vec![];
     let mut skipped = vec![];
     if b.action.action == "repair" {
-        return Err(ApiError::bad("la réparation se lance host par host, après aperçu"));
+        return Err(ApiError::bad(
+            "la réparation se lance host par host, après aperçu",
+        ));
     }
     for h in targets {
         let kind = build_kind(&st, &h.id, h.group_id, &b.action).await?;
@@ -472,7 +682,14 @@ pub async fn bulk_action(State(st): State<Shared>, u: CurrentUser, Json(b): Json
             Err(e) => skipped.push(json!({"host": h.name, "reason": e.1})),
         }
     }
-    db::audit(&st.db, &u.username, &format!("bulk.{}", b.action.action), "", format!("{} job(s)", created.len())).await;
+    db::audit(
+        &st.db,
+        &u.username,
+        &format!("bulk.{}", b.action.action),
+        "",
+        format!("{} job(s)", created.len()),
+    )
+    .await;
     Ok(Json(json!({ "created": created, "skipped": skipped })))
 }
 
@@ -488,7 +705,11 @@ fn check_scope(scope: &str) -> ApiResult<()> {
     }
 }
 
-pub async fn get_policy(State(st): State<Shared>, _u: CurrentUser, Path((scope, id)): Path<(String, String)>) -> ApiResult<Json<Option<Policy>>> {
+pub async fn get_policy(
+    State(st): State<Shared>,
+    _u: CurrentUser,
+    Path((scope, id)): Path<(String, String)>,
+) -> ApiResult<Json<Option<Policy>>> {
     check_scope(&scope)?;
     let id = if scope == "global" { "0".into() } else { id };
     Ok(Json(policy::get(&st.db, &scope, &id).await?))
@@ -523,7 +744,11 @@ pub async fn put_policy(
 async fn refresh_for_scope(st: &AppState, scope: &str, id: &str) -> ApiResult<()> {
     match scope {
         "host" => {
-            let g: Option<Option<i64>> = sqlx::query_scalar("SELECT group_id FROM hosts WHERE id = ?").bind(id).fetch_optional(&st.db).await?;
+            let g: Option<Option<i64>> =
+                sqlx::query_scalar("SELECT group_id FROM hosts WHERE id = ?")
+                    .bind(id)
+                    .fetch_optional(&st.db)
+                    .await?;
             if let Some(g) = g {
                 policy::refresh_banned(&st.db, id, g).await?;
             }
@@ -534,26 +759,51 @@ async fn refresh_for_scope(st: &AppState, scope: &str, id: &str) -> ApiResult<()
     Ok(())
 }
 
-pub async fn delete_policy(State(st): State<Shared>, u: CurrentUser, Path((scope, id)): Path<(String, String)>) -> ApiResult<StatusCode> {
+pub async fn delete_policy(
+    State(st): State<Shared>,
+    u: CurrentUser,
+    Path((scope, id)): Path<(String, String)>,
+) -> ApiResult<StatusCode> {
     u.require(Role::Operator)?;
     check_scope(&scope)?;
     if scope == "global" {
-        return Err(ApiError::bad("la politique globale ne peut pas être supprimée"));
+        return Err(ApiError::bad(
+            "la politique globale ne peut pas être supprimée",
+        ));
     }
     policy::delete(&st.db, &scope, &id).await?;
-    db::audit(&st.db, &u.username, "policy.deleted", &format!("{scope}:{id}"), "retour à l'héritage").await;
+    db::audit(
+        &st.db,
+        &u.username,
+        "policy.deleted",
+        &format!("{scope}:{id}"),
+        "retour à l'héritage",
+    )
+    .await;
     refresh_for_scope(&st, &scope, &id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 pub async fn list_policies(State(st): State<Shared>, _u: CurrentUser) -> ApiResult<Json<Value>> {
-    let rows: Vec<Policy> = sqlx::query_as("SELECT * FROM policies ORDER BY scope, scope_id").fetch_all(&st.db).await?;
+    let rows: Vec<Policy> = sqlx::query_as("SELECT * FROM policies ORDER BY scope, scope_id")
+        .fetch_all(&st.db)
+        .await?;
     let now = Utc::now();
     let mut out = vec![];
     for p in rows {
         let label: Option<String> = match p.scope.as_str() {
-            "group" => sqlx::query_scalar("SELECT name FROM groups WHERE id = ?").bind(&p.scope_id).fetch_optional(&st.db).await?,
-            "host" => sqlx::query_scalar("SELECT name FROM hosts WHERE id = ?").bind(&p.scope_id).fetch_optional(&st.db).await?,
+            "group" => {
+                sqlx::query_scalar("SELECT name FROM groups WHERE id = ?")
+                    .bind(&p.scope_id)
+                    .fetch_optional(&st.db)
+                    .await?
+            }
+            "host" => {
+                sqlx::query_scalar("SELECT name FROM hosts WHERE id = ?")
+                    .bind(&p.scope_id)
+                    .fetch_optional(&st.db)
+                    .await?
+            }
             _ => Some("Globale".into()),
         };
         out.push(json!({ "policy": p, "label": label, "next_run": p.next_run(now).map(db::fmt) }));
@@ -586,22 +836,32 @@ pub struct GroupReq {
     description: String,
 }
 
-pub async fn create_group(State(st): State<Shared>, u: CurrentUser, Json(g): Json<GroupReq>) -> ApiResult<Json<Value>> {
+pub async fn create_group(
+    State(st): State<Shared>,
+    u: CurrentUser,
+    Json(g): Json<GroupReq>,
+) -> ApiResult<Json<Value>> {
     u.require(Role::Operator)?;
     let name = g.name.trim();
     if name.is_empty() {
         return Err(ApiError::bad("nom requis"));
     }
-    let id: i64 = sqlx::query_scalar("INSERT INTO groups (name, description) VALUES (?, ?) RETURNING id")
-        .bind(name)
-        .bind(&g.description)
-        .fetch_one(&st.db)
-        .await?;
+    let id: i64 =
+        sqlx::query_scalar("INSERT INTO groups (name, description) VALUES (?, ?) RETURNING id")
+            .bind(name)
+            .bind(&g.description)
+            .fetch_one(&st.db)
+            .await?;
     db::audit(&st.db, &u.username, "group.created", name, "").await;
     Ok(Json(json!({ "id": id })))
 }
 
-pub async fn update_group(State(st): State<Shared>, u: CurrentUser, Path(id): Path<i64>, Json(g): Json<GroupReq>) -> ApiResult<StatusCode> {
+pub async fn update_group(
+    State(st): State<Shared>,
+    u: CurrentUser,
+    Path(id): Path<i64>,
+    Json(g): Json<GroupReq>,
+) -> ApiResult<StatusCode> {
     u.require(Role::Operator)?;
     let r = sqlx::query("UPDATE groups SET name = ?, description = ? WHERE id = ?")
         .bind(g.name.trim())
@@ -616,12 +876,25 @@ pub async fn update_group(State(st): State<Shared>, u: CurrentUser, Path(id): Pa
     Ok(StatusCode::NO_CONTENT)
 }
 
-pub async fn delete_group(State(st): State<Shared>, u: CurrentUser, Path(id): Path<i64>) -> ApiResult<StatusCode> {
+pub async fn delete_group(
+    State(st): State<Shared>,
+    u: CurrentUser,
+    Path(id): Path<i64>,
+) -> ApiResult<StatusCode> {
     u.require(Role::Operator)?;
-    let name: Option<String> = sqlx::query_scalar("SELECT name FROM groups WHERE id = ?").bind(id).fetch_optional(&st.db).await?;
+    let name: Option<String> = sqlx::query_scalar("SELECT name FROM groups WHERE id = ?")
+        .bind(id)
+        .fetch_optional(&st.db)
+        .await?;
     let name = name.ok_or_else(ApiError::not_found)?;
-    sqlx::query("DELETE FROM policies WHERE scope = 'group' AND scope_id = ?").bind(id.to_string()).execute(&st.db).await?;
-    sqlx::query("DELETE FROM groups WHERE id = ?").bind(id).execute(&st.db).await?;
+    sqlx::query("DELETE FROM policies WHERE scope = 'group' AND scope_id = ?")
+        .bind(id.to_string())
+        .execute(&st.db)
+        .await?;
+    sqlx::query("DELETE FROM groups WHERE id = ?")
+        .bind(id)
+        .execute(&st.db)
+        .await?;
     db::audit(&st.db, &u.username, "group.deleted", &name, "").await;
     policy::refresh_banned_many(&st.db, None).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -639,7 +912,11 @@ pub struct JobFilter {
     limit: Option<i64>,
 }
 
-pub async fn list_jobs(State(st): State<Shared>, _u: CurrentUser, Query(f): Query<JobFilter>) -> ApiResult<Json<Value>> {
+pub async fn list_jobs(
+    State(st): State<Shared>,
+    _u: CurrentUser,
+    Query(f): Query<JobFilter>,
+) -> ApiResult<Json<Value>> {
     let rows: Vec<(i64, String, String, String, String, String, String, String, Option<String>, Option<String>, i64, i64, Option<String>)> =
         sqlx::query_as(
             "SELECT j.id, j.host_id, h.name, j.kind, j.trigger, j.requested_by, j.status, j.created_at, j.started_at,
@@ -667,8 +944,27 @@ pub async fn list_jobs(State(st): State<Shared>, _u: CurrentUser, Query(f): Quer
         .collect::<Vec<_>>())))
 }
 
-pub async fn get_job(State(st): State<Shared>, _u: CurrentUser, Path(id): Path<i64>) -> ApiResult<Json<Value>> {
-    type JobDetail = (i64, String, String, String, String, String, String, String, String, Option<String>, Option<String>, String, String, Option<String>);
+pub async fn get_job(
+    State(st): State<Shared>,
+    _u: CurrentUser,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    type JobDetail = (
+        i64,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        String,
+        String,
+        Option<String>,
+    );
     let r: Option<JobDetail> = sqlx::query_as(
         "SELECT j.id, j.host_id, h.name, j.kind, j.params, j.trigger, j.requested_by, j.status, j.created_at, j.started_at,
                 j.finished_at, j.applied, j.output, j.error
@@ -692,12 +988,26 @@ pub async fn get_job(State(st): State<Shared>, _u: CurrentUser, Path(id): Path<i
     })))
 }
 
-pub async fn cancel_job(State(st): State<Shared>, u: CurrentUser, Path(id): Path<i64>) -> ApiResult<StatusCode> {
+pub async fn cancel_job(
+    State(st): State<Shared>,
+    u: CurrentUser,
+    Path(id): Path<i64>,
+) -> ApiResult<StatusCode> {
     u.require(Role::Operator)?;
-    match policy::abandon_job(&st.db, id, &u.username).await?.as_deref() {
+    match policy::abandon_job(&st.db, id, &u.username)
+        .await?
+        .as_deref()
+    {
         None => Err(ApiError::conflict("job déjà terminé ou inconnu")),
         Some("running") => {
-            db::audit(&st.db, &u.username, "job.abandoned", &format!("#{id}"), "job en cours abandonné").await;
+            db::audit(
+                &st.db,
+                &u.username,
+                "job.abandoned",
+                &format!("#{id}"),
+                "job en cours abandonné",
+            )
+            .await;
             Ok(StatusCode::NO_CONTENT)
         }
         Some(_) => {
@@ -717,15 +1027,19 @@ pub async fn dashboard(State(st): State<Shared>, _u: CurrentUser) -> ApiResult<J
     let since30 = db::fmt(Utc::now() - Duration::days(30));
     let since7 = db::fmt(Utc::now() - Duration::days(7));
     let since14 = db::fmt(Utc::now() - Duration::days(14));
-    let applied_30d: i64 = sqlx::query_scalar("SELECT COALESCE(SUM(applied_count),0) FROM jobs WHERE finished_at > ?")
-        .bind(&since30)
+    let applied_30d: i64 =
+        sqlx::query_scalar("SELECT COALESCE(SUM(applied_count),0) FROM jobs WHERE finished_at > ?")
+            .bind(&since30)
+            .fetch_one(&st.db)
+            .await?;
+    let applied_total: i64 = sqlx::query_scalar("SELECT COALESCE(SUM(applied_count),0) FROM jobs")
         .fetch_one(&st.db)
         .await?;
-    let applied_total: i64 = sqlx::query_scalar("SELECT COALESCE(SUM(applied_count),0) FROM jobs").fetch_one(&st.db).await?;
-    let jobs_failed_7d: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM jobs WHERE status = 'failed' AND finished_at > ?")
-        .bind(&since7)
-        .fetch_one(&st.db)
-        .await?;
+    let jobs_failed_7d: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM jobs WHERE status = 'failed' AND finished_at > ?")
+            .bind(&since7)
+            .fetch_one(&st.db)
+            .await?;
     let patch_jobs_30d: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM jobs WHERE kind = 'upgrade' AND status = 'success' AND finished_at > ?")
         .bind(&since30)
         .fetch_one(&st.db)
@@ -762,6 +1076,7 @@ pub async fn dashboard(State(st): State<Shared>, _u: CurrentUser) -> ApiResult<J
         "hosts_offline": count("offline"),
         "hosts_pending": count("pending"),
         "hosts_error": count("error"),
+        "hosts_disk_low": hosts.iter().filter(|h| !h.disk_alerts.is_empty()).count(),
         "hosts_with_updates": hosts.iter().filter(|h| h.pending_updates > 0).count(),
         "hosts_reboot_required": hosts.iter().filter(|h| h.reboot_required != 0).count(),
         "updates_pending": hosts.iter().map(|h| h.pending_updates).sum::<i64>(),
@@ -793,7 +1108,11 @@ pub struct SoftwareQ {
     source: Option<String>,
 }
 
-pub async fn software(State(st): State<Shared>, _u: CurrentUser, Query(q): Query<SoftwareQ>) -> ApiResult<Json<Value>> {
+pub async fn software(
+    State(st): State<Shared>,
+    _u: CurrentUser,
+    Query(q): Query<SoftwareQ>,
+) -> ApiResult<Json<Value>> {
     if let Some(name) = q.name {
         let rows: Vec<(String, String, String, String)> = sqlx::query_as(
             "SELECT h.id, h.name, h.os, p.version FROM packages p JOIN hosts h ON h.id = p.host_id
@@ -804,7 +1123,10 @@ pub async fn software(State(st): State<Shared>, _u: CurrentUser, Query(q): Query
         .bind(q.source.unwrap_or_default())
         .fetch_all(&st.db)
         .await?;
-        return Ok(Json(json!(rows.into_iter().map(|r| json!({"host_id": r.0, "host_name": r.1, "os": r.2, "version": r.3})).collect::<Vec<_>>())));
+        return Ok(Json(json!(rows
+            .into_iter()
+            .map(|r| json!({"host_id": r.0, "host_name": r.1, "os": r.2, "version": r.3}))
+            .collect::<Vec<_>>())));
     }
     let like = format!("%{}%", q.q.unwrap_or_default());
     let rows: Vec<(String, String, i64, String)> = sqlx::query_as(
@@ -814,7 +1136,10 @@ pub async fn software(State(st): State<Shared>, _u: CurrentUser, Query(q): Query
     .bind(&like)
     .fetch_all(&st.db)
     .await?;
-    Ok(Json(json!(rows.into_iter().map(|r| json!({"name": r.0, "source": r.1, "hosts": r.2, "versions": r.3})).collect::<Vec<_>>())))
+    Ok(Json(json!(rows
+        .into_iter()
+        .map(|r| json!({"name": r.0, "source": r.1, "hosts": r.2, "versions": r.3}))
+        .collect::<Vec<_>>())))
 }
 
 // ---------------------------------------------------------------------------
@@ -827,7 +1152,11 @@ pub struct LimitQ {
     q: Option<String>,
 }
 
-pub async fn audit(State(st): State<Shared>, u: CurrentUser, Query(l): Query<LimitQ>) -> ApiResult<Json<Value>> {
+pub async fn audit(
+    State(st): State<Shared>,
+    u: CurrentUser,
+    Query(l): Query<LimitQ>,
+) -> ApiResult<Json<Value>> {
     u.require(Role::Operator)?;
     let like = format!("%{}%", l.q.unwrap_or_default());
     let rows: Vec<(i64, String, String, String, String, String)> = sqlx::query_as(
@@ -847,9 +1176,16 @@ pub async fn audit(State(st): State<Shared>, u: CurrentUser, Query(l): Query<Lim
         .collect::<Vec<_>>())))
 }
 
-pub async fn server_logs(State(st): State<Shared>, u: CurrentUser, Query(l): Query<LimitQ>) -> ApiResult<Json<Vec<String>>> {
+pub async fn server_logs(
+    State(st): State<Shared>,
+    u: CurrentUser,
+    Query(l): Query<LimitQ>,
+) -> ApiResult<Json<Vec<String>>> {
     u.require(Role::Admin)?;
-    Ok(Json(logging::tail(&st.cfg.log, l.limit.unwrap_or(500).clamp(1, 5000) as usize)))
+    Ok(Json(logging::tail(
+        &st.cfg.log,
+        l.limit.unwrap_or(500).clamp(1, 5000) as usize,
+    )))
 }
 
 pub async fn settings(State(st): State<Shared>, u: CurrentUser) -> ApiResult<Json<Value>> {
@@ -875,6 +1211,9 @@ pub async fn settings(State(st): State<Shared>, u: CurrentUser) -> ApiResult<Jso
             "downloads_dir": st.cfg.server.downloads_dir,
         });
     }
-    v["timezones"] = json!(chrono_tz::TZ_VARIANTS.iter().map(|t| t.name()).collect::<Vec<_>>());
+    v["timezones"] = json!(chrono_tz::TZ_VARIANTS
+        .iter()
+        .map(|t| t.name())
+        .collect::<Vec<_>>());
     Ok(Json(v))
 }

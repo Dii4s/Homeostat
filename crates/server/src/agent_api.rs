@@ -22,8 +22,14 @@ use std::time::Duration as StdDuration;
 pub fn router(st: Shared) -> Router {
     Router::new()
         .route("/api/v1/ca", get(ca))
-        .route("/api/v1/enroll", post(enroll).layer(axum::extract::DefaultBodyLimit::max(64 * 1024)))
-        .route("/api/v1/renew", post(renew).layer(axum::extract::DefaultBodyLimit::max(64 * 1024)))
+        .route(
+            "/api/v1/enroll",
+            post(enroll).layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route(
+            "/api/v1/renew",
+            post(renew).layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
+        )
         .route("/api/v1/poll", get(poll))
         .route("/api/v1/inventory", post(inventory))
         .route("/api/v1/jobs/{id}/start", post(job_start))
@@ -68,23 +74,47 @@ impl FromRequestParts<Shared> for AgentHost {
         .fetch_optional(&st.db)
         .await?;
         let Some((id, name, group_id, current, prev, cert_expires_at)) = row else {
-            let addr = parts.extensions.get::<ClientAddr>().map(|a| a.0.to_string()).unwrap_or_default();
+            let addr = parts
+                .extensions
+                .get::<ClientAddr>()
+                .map(|a| a.0.to_string())
+                .unwrap_or_default();
             tracing::warn!(%addr, fingerprint = %fp, "certificat agent inconnu ou révoqué");
-            return Err(ApiError(StatusCode::FORBIDDEN, "agent inconnu ou révoqué".into()));
+            return Err(ApiError(
+                StatusCode::FORBIDDEN,
+                "agent inconnu ou révoqué".into(),
+            ));
         };
         if prev.is_some() && current.as_deref() == Some(fp.as_str()) {
             // L'agent utilise son nouveau certificat : l'ancien est définitivement retiré.
-            sqlx::query("UPDATE hosts SET cert_fingerprint_prev = NULL WHERE id = ?").bind(&id).execute(&st.db).await?;
+            sqlx::query("UPDATE hosts SET cert_fingerprint_prev = NULL WHERE id = ?")
+                .bind(&id)
+                .execute(&st.db)
+                .await?;
             tracing::info!(host = %name, "certificat renouvelé en service, ancien certificat révoqué");
         }
-        sqlx::query("UPDATE hosts SET last_seen = ? WHERE id = ?").bind(db::now()).bind(&id).execute(&st.db).await?;
+        sqlx::query("UPDATE hosts SET last_seen = ? WHERE id = ?")
+            .bind(db::now())
+            .bind(&id)
+            .execute(&st.db)
+            .await?;
         let cert_is_current = current.as_deref() == Some(fp.as_str());
-        Ok(AgentHost { id, name, group_id, fingerprint: fp, cert_expires_at, cert_is_current })
+        Ok(AgentHost {
+            id,
+            name,
+            group_id,
+            fingerprint: fp,
+            cert_expires_at,
+            cert_is_current,
+        })
     }
 }
 
 async fn ca(State(st): State<Shared>) -> impl IntoResponse {
-    ([(header::CONTENT_TYPE, "application/x-pem-file")], st.pki.ca_pem.clone())
+    (
+        [(header::CONTENT_TYPE, "application/x-pem-file")],
+        st.pki.ca_pem.clone(),
+    )
 }
 
 async fn enroll(
@@ -96,28 +126,43 @@ async fn enroll(
     if let Some(secs) = st.guards.enroll_ip.blocked(&ip) {
         return Err(ApiError(
             StatusCode::TOO_MANY_REQUESTS,
-            format!("trop de jetons invalides depuis cette adresse, réessayez dans {} min", secs.div_ceil(60)),
+            format!(
+                "trop de jetons invalides depuis cette adresse, réessayez dans {} min",
+                secs.div_ceil(60)
+            ),
         ));
     }
     if req.token.len() > 256 || req.hostname.len() > 253 || req.agent_version.len() > 64 {
         return Err(ApiError::bad("requête d'enrôlement invalide"));
     }
     let token_hash = hash_token(&req.token);
-    let row: Option<(String, String, String, Option<String>)> =
-        sqlx::query_as("SELECT id, name, os, enroll_expires_at FROM hosts WHERE enroll_token_hash = ?")
-            .bind(&token_hash)
-            .fetch_optional(&st.db)
-            .await?;
+    let row: Option<(String, String, String, Option<String>)> = sqlx::query_as(
+        "SELECT id, name, os, enroll_expires_at FROM hosts WHERE enroll_token_hash = ?",
+    )
+    .bind(&token_hash)
+    .fetch_optional(&st.db)
+    .await?;
     let Some((id, name, os, expires)) = row else {
         tracing::warn!(addr = %addr.0, hostname = %req.hostname, "enrôlement refusé: jeton inconnu");
         if st.guards.enroll_ip.fail(&ip) {
             tracing::warn!(%ip, "SÉCURITÉ : enrôlement bloqué pour cette adresse (jetons invalides répétés)");
             db::audit(&st.db, "system", "enroll.locked", "", format!("ip={ip}")).await;
         }
-        return Err(ApiError(StatusCode::FORBIDDEN, "jeton d'enrôlement invalide".into()));
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "jeton d'enrôlement invalide".into(),
+        ));
     };
-    if expires.as_deref().and_then(db::parse).map(|e| e < Utc::now()).unwrap_or(true) {
-        return Err(ApiError(StatusCode::FORBIDDEN, "jeton d'enrôlement expiré : régénérez-le dans l'interface".into()));
+    if expires
+        .as_deref()
+        .and_then(db::parse)
+        .map(|e| e < Utc::now())
+        .unwrap_or(true)
+    {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "jeton d'enrôlement expiré : régénérez-le dans l'interface".into(),
+        ));
     }
     if os != req.os.as_str() {
         return Err(ApiError::bad(format!(
@@ -142,27 +187,56 @@ async fn enroll(
     .execute(&st.db)
     .await?;
     if done.rows_affected() != 1 {
-        return Err(ApiError(StatusCode::FORBIDDEN, "jeton d'enrôlement déjà utilisé".into()));
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "jeton d'enrôlement déjà utilisé".into(),
+        ));
     }
     st.guards.enroll_ip.reset(&ip);
-    db::audit(&st.db, "agent", "host.enrolled", &name, format!("hostname={} ip={} agent={}", req.hostname, addr.0.ip(), req.agent_version)).await;
+    db::audit(
+        &st.db,
+        "agent",
+        "host.enrolled",
+        &name,
+        format!(
+            "hostname={} ip={} agent={}",
+            req.hostname,
+            addr.0.ip(),
+            req.agent_version
+        ),
+    )
+    .await;
     // Premier scan immédiat.
     let _ = policy::create_job(&st, &id, &JobKind::Scan, "system", "system").await;
-    Ok(Json(EnrollResponse { host_id: id, cert_pem, ca_pem: st.pki.ca_pem.clone() }))
+    Ok(Json(EnrollResponse {
+        host_id: id,
+        cert_pem,
+        ca_pem: st.pki.ca_pem.clone(),
+    }))
 }
 
 /// Signe une CSR d'agent : (certificat PEM, empreinte, fin de validité).
 fn sign(st: &Shared, csr_pem: &str, host_id: &str) -> ApiResult<(String, String, String)> {
     let days = st.cfg.agents.cert_days.clamp(7, 3650);
-    let cert_pem = st.pki.sign_agent_csr(csr_pem, host_id, days).map_err(|e| ApiError::bad(format!("{e:#}")))?;
-    let der = rustls_pemfile::certs(&mut cert_pem.as_bytes()).next().ok_or_else(|| anyhow::anyhow!("PEM"))?.map_err(anyhow::Error::from)?;
+    let cert_pem = st
+        .pki
+        .sign_agent_csr(csr_pem, host_id, days)
+        .map_err(|e| ApiError::bad(format!("{e:#}")))?;
+    let der = rustls_pemfile::certs(&mut cert_pem.as_bytes())
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("PEM"))?
+        .map_err(anyhow::Error::from)?;
     let expires = db::fmt(Utc::now() + chrono::Duration::days(days));
     Ok((cert_pem, pki::client_fingerprint(&der), expires))
 }
 
 /// Renouvellement du certificat client. Le certificat utilisé pour la requête reste
 /// accepté jusqu'à ce que l'agent se présente avec le nouveau.
-async fn renew(State(st): State<Shared>, host: AgentHost, Json(req): Json<RenewRequest>) -> ApiResult<Json<RenewResponse>> {
+async fn renew(
+    State(st): State<Shared>,
+    host: AgentHost,
+    Json(req): Json<RenewRequest>,
+) -> ApiResult<Json<RenewResponse>> {
     let (cert_pem, fp, expires) = sign(&st, &req.csr_pem, &host.id)?;
     sqlx::query("UPDATE hosts SET cert_fingerprint_prev = ?, cert_fingerprint = ?, cert_expires_at = ? WHERE id = ?")
         .bind(&host.fingerprint)
@@ -171,7 +245,14 @@ async fn renew(State(st): State<Shared>, host: AgentHost, Json(req): Json<RenewR
         .bind(&host.id)
         .execute(&st.db)
         .await?;
-    db::audit(&st.db, "agent", "host.cert_renewed", &host.name, format!("expire={expires}")).await;
+    db::audit(
+        &st.db,
+        "agent",
+        "host.cert_renewed",
+        &host.name,
+        format!("expire={expires}"),
+    )
+    .await;
     tracing::info!(host = %host.name, %expires, "certificat agent renouvelé");
     Ok(Json(RenewResponse { cert_pem }))
 }
@@ -194,27 +275,50 @@ struct PollQuery {
     wait: Option<u64>,
 }
 
-async fn poll(State(st): State<Shared>, host: AgentHost, Query(q): Query<PollQuery>) -> ApiResult<Json<PollResponse>> {
+async fn poll(
+    State(st): State<Shared>,
+    host: AgentHost,
+    Query(q): Query<PollQuery>,
+) -> ApiResult<Json<PollResponse>> {
     let wait = StdDuration::from_secs(q.wait.unwrap_or(50).min(55));
     let deadline = tokio::time::Instant::now() + wait;
-    let notify = st.wakeups.get(&host.id);
+    let (slot, generation) = st.wakeups.register(&host.id);
     loop {
+        // Abonné AVANT de lire la base : un job créé entre-temps réveille quand même.
+        let notified = slot.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if slot.superseded(generation) {
+            return Ok(Json(PollResponse {
+                jobs: vec![],
+                settings: settings(&st, &host).await?,
+            }));
+        }
         crate::policy::expire_windows(&st.db, Some(&host.id), chrono::Utc::now()).await?;
-        let rows: Vec<(i64, String)> =
-            sqlx::query_as("SELECT id, params FROM jobs WHERE host_id = ? AND status = 'queued' ORDER BY id")
+        let rows: Vec<(i64, String, Option<String>)> =
+            sqlx::query_as("SELECT id, params, not_after FROM jobs WHERE host_id = ? AND status = 'queued' ORDER BY id")
                 .bind(&host.id)
                 .fetch_all(&st.db)
                 .await?;
-        if !rows.is_empty() {
+        if !rows.is_empty() && !slot.superseded(generation) {
             let mut jobs = Vec::new();
-            for (id, params) in rows {
+            for (id, params, not_after) in rows {
                 match serde_json::from_str::<JobKind>(&params) {
                     Ok(kind) => {
-                        sqlx::query("UPDATE jobs SET status = 'sent' WHERE id = ? AND status = 'queued'")
-                            .bind(id)
-                            .execute(&st.db)
-                            .await?;
-                        jobs.push(Job { id, kind });
+                        let r = sqlx::query(
+                            "UPDATE jobs SET status = 'sent' WHERE id = ? AND status = 'queued'",
+                        )
+                        .bind(id)
+                        .execute(&st.db)
+                        .await?;
+                        if r.rows_affected() == 0 {
+                            continue; // pris entre-temps par une autre attente
+                        }
+                        jobs.push(Job {
+                            id,
+                            kind,
+                            not_after: not_after.as_deref().and_then(db::parse),
+                        });
                     }
                     Err(e) => {
                         sqlx::query("UPDATE jobs SET status = 'failed', error = ? WHERE id = ?")
@@ -225,24 +329,38 @@ async fn poll(State(st): State<Shared>, host: AgentHost, Query(q): Query<PollQue
                     }
                 }
             }
-            return Ok(Json(PollResponse { jobs, settings: settings(&st, &host).await? }));
+            return Ok(Json(PollResponse {
+                jobs,
+                settings: settings(&st, &host).await?,
+            }));
         }
         let now = tokio::time::Instant::now();
         if now >= deadline {
-            return Ok(Json(PollResponse { jobs: vec![], settings: settings(&st, &host).await? }));
+            return Ok(Json(PollResponse {
+                jobs: vec![],
+                settings: settings(&st, &host).await?,
+            }));
         }
-        let _ = tokio::time::timeout(deadline - now, notify.notified()).await;
+        let _ = tokio::time::timeout(deadline - now, notified).await;
     }
 }
 
 async fn settings(st: &Shared, host: &AgentHost) -> sqlx::Result<AgentSettings> {
     let p = policy::effective(&st.db, &host.id, host.group_id).await?;
-    Ok(AgentSettings { scan_interval_minutes: p.scan_interval.clamp(5, 10080) as u32, renew_cert: needs_renewal(st, host) })
+    Ok(AgentSettings {
+        scan_interval_minutes: p.scan_interval.clamp(5, 10080) as u32,
+        renew_cert: needs_renewal(st, host),
+    })
 }
 
-async fn inventory(State(st): State<Shared>, host: AgentHost, Json(inv): Json<Inventory>) -> ApiResult<StatusCode> {
+async fn inventory(
+    State(st): State<Shared>,
+    host: AgentHost,
+    Json(inv): Json<Inventory>,
+) -> ApiResult<StatusCode> {
     save_inventory(&st.db, &host.id, &inv).await?;
     crate::policy::refresh_banned(&st.db, &host.id, host.group_id).await?;
+    crate::health::check_disks(&st, &host.id, &host.name, &inv.disks).await?;
     tracing::info!(
         host = %host.name,
         packages = inv.packages.len(),
@@ -257,16 +375,25 @@ async fn inventory(State(st): State<Shared>, host: AgentHost, Json(inv): Json<In
 /// Enregistre un inventaire. Si la liste des MAJ n'a pas pu être rafraîchie
 /// (`update_error`), la dernière liste connue est CONSERVÉE et l'erreur datée :
 /// un hôte aux dépôts injoignables ne doit jamais apparaître « à jour ».
-pub async fn save_inventory(db: &crate::db::Db, host_id: &str, inv: &Inventory) -> sqlx::Result<()> {
+pub async fn save_inventory(
+    db: &crate::db::Db,
+    host_id: &str,
+    inv: &Inventory,
+) -> sqlx::Result<()> {
     let mut tx = db.begin().await?;
     // Inventaire non rafraîchi (après un patch) alors qu'une erreur de dépôts est en
     // cours : il ne prouve rien sur les dépôts. Erreur et dernière liste sont gardées.
     let current_error: Option<String> =
-        sqlx::query_scalar("SELECT update_error FROM hosts WHERE id = ?").bind(host_id).fetch_optional(&mut *tx).await?.flatten();
+        sqlx::query_scalar("SELECT update_error FROM hosts WHERE id = ?")
+            .bind(host_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .flatten();
     let keep_error = !inv.refreshed && inv.update_error.is_none() && current_error.is_some();
     sqlx::query(
         "UPDATE hosts SET hostname = ?, os_name = ?, os_version = ?, kernel = ?, arch = ?, ip_addresses = ?,
-         agent_version = ?, reboot_required = ?, warnings = ?, last_inventory_at = ? WHERE id = ?",
+         agent_version = ?, reboot_required = ?, warnings = ?, last_inventory_at = ?,
+         disks = CASE WHEN ? = '[]' THEN disks ELSE ? END WHERE id = ?",
     )
     .bind(&inv.hostname)
     .bind(&inv.os_info.name)
@@ -278,6 +405,8 @@ pub async fn save_inventory(db: &crate::db::Db, host_id: &str, inv: &Inventory) 
     .bind(inv.reboot_required as i64)
     .bind(serde_json::to_string(&inv.warnings).unwrap())
     .bind(db::now())
+    .bind(serde_json::to_string(&inv.disks).unwrap())
+    .bind(serde_json::to_string(&inv.disks).unwrap())
     .bind(host_id)
     .execute(&mut *tx)
     .await?;
@@ -295,16 +424,22 @@ pub async fn save_inventory(db: &crate::db::Db, host_id: &str, inv: &Inventory) 
         .await?;
     }
 
-    sqlx::query("DELETE FROM packages WHERE host_id = ?").bind(host_id).execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM packages WHERE host_id = ?")
+        .bind(host_id)
+        .execute(&mut *tx)
+        .await?;
     for chunk in inv.packages.chunks(500) {
-        let mut qb = QueryBuilder::new("INSERT INTO packages (host_id, name, version, source, publisher, arch) ");
+        let mut qb = QueryBuilder::new(
+            "INSERT INTO packages (host_id, name, version, source, publisher, arch, user_name) ",
+        );
         qb.push_values(chunk, |mut b, p| {
             b.push_bind(host_id)
                 .push_bind(&p.name)
                 .push_bind(&p.version)
                 .push_bind(p.source.as_str())
                 .push_bind(&p.publisher)
-                .push_bind(&p.arch);
+                .push_bind(&p.arch)
+                .push_bind(&p.user);
         });
         qb.build().execute(&mut *tx).await?;
     }
@@ -312,10 +447,13 @@ pub async fn save_inventory(db: &crate::db::Db, host_id: &str, inv: &Inventory) 
     if inv.update_error.is_some() || keep_error {
         return tx.commit().await;
     }
-    sqlx::query("DELETE FROM updates WHERE host_id = ?").bind(host_id).execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM updates WHERE host_id = ?")
+        .bind(host_id)
+        .execute(&mut *tx)
+        .await?;
     for chunk in inv.updates.chunks(500) {
         let mut qb = QueryBuilder::new(
-            "INSERT INTO updates (host_id, update_id, name, current_version, new_version, source, security, kb, severity, origin, category) ",
+            "INSERT INTO updates (host_id, update_id, name, current_version, new_version, source, security, kb, severity, origin, category, held) ",
         );
         qb.push_values(chunk, |mut b, u| {
             b.push_bind(host_id)
@@ -328,14 +466,19 @@ pub async fn save_inventory(db: &crate::db::Db, host_id: &str, inv: &Inventory) 
                 .push_bind(&u.kb)
                 .push_bind(&u.severity)
                 .push_bind(&u.origin)
-                .push_bind(&u.category);
+                .push_bind(&u.category)
+                .push_bind(u.held as i64);
         });
         qb.build().execute(&mut *tx).await?;
     }
     tx.commit().await
 }
 
-async fn job_start(State(st): State<Shared>, host: AgentHost, Path(id): Path<i64>) -> ApiResult<StatusCode> {
+async fn job_start(
+    State(st): State<Shared>,
+    host: AgentHost,
+    Path(id): Path<i64>,
+) -> ApiResult<StatusCode> {
     crate::policy::expire_windows(&st.db, Some(&host.id), chrono::Utc::now()).await?;
     let r = sqlx::query("UPDATE jobs SET status = 'running', started_at = ? WHERE id = ? AND host_id = ? AND status IN ('sent','queued')")
         .bind(db::now())
@@ -357,11 +500,13 @@ async fn job_result(
     Json(res): Json<JobResult>,
 ) -> ApiResult<StatusCode> {
     // Seul un job encore en cours pour CET hôte peut recevoir un résultat.
-    let kind: Option<String> = sqlx::query_scalar("SELECT kind FROM jobs WHERE id = ? AND host_id = ? AND status IN ('sent','running')")
-        .bind(id)
-        .bind(&host.id)
-        .fetch_optional(&st.db)
-        .await?;
+    let kind: Option<String> = sqlx::query_scalar(
+        "SELECT kind FROM jobs WHERE id = ? AND host_id = ? AND status IN ('sent','running')",
+    )
+    .bind(id)
+    .bind(&host.id)
+    .fetch_optional(&st.db)
+    .await?;
     let Some(kind) = kind else {
         tracing::info!(host = %host.name, job = id, "résultat ignoré : job inconnu, annulé ou déjà clôturé");
         return Err(ApiError::conflict("job inconnu, annulé ou déjà clôturé"));
@@ -401,10 +546,22 @@ async fn job_result(
             "agent",
             if ok { "job.success" } else { "job.failed" },
             &host.name,
-            format!("job #{id} {kind}: {} appliquée(s), {} en échec", res.applied.len(), res.failed.len()),
+            format!(
+                "job #{id} {kind}: {} appliquée(s), {} en échec",
+                res.applied.len(),
+                res.failed.len()
+            ),
         )
         .await;
-        notify::job_finished(&st, &host.name, id, &kind, ok, res.applied.len(), error.as_deref());
+        notify::job_finished(
+            &st,
+            &host.name,
+            id,
+            &kind,
+            ok,
+            res.applied.len(),
+            error.as_deref(),
+        );
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -417,16 +574,31 @@ pub fn result_error(res: &JobResult) -> Option<String> {
         return None;
     }
     let from_log = || {
-        let lines: Vec<&str> = res.output.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+        let lines: Vec<&str> = res
+            .output
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
         lines
             .iter()
             .rev()
             .find_map(|l| l.strip_prefix("ERREUR : "))
-            .or_else(|| lines.iter().rev().find(|l| !l.starts_with("Redémarrage")).copied())
+            .or_else(|| {
+                lines
+                    .iter()
+                    .rev()
+                    .find(|l| !l.starts_with("Redémarrage"))
+                    .copied()
+            })
             .unwrap_or("échec")
             .to_string()
     };
-    let e = res.error.clone().filter(|e| !e.trim().is_empty()).unwrap_or_else(from_log);
+    let e = res
+        .error
+        .clone()
+        .filter(|e| !e.trim().is_empty())
+        .unwrap_or_else(from_log);
     Some(e.chars().take(1000).collect())
 }
 
@@ -439,7 +611,12 @@ mod tests {
         Inventory {
             hostname: "h1".into(),
             os: OsKind::Debian,
-            os_info: OsInfo { name: "Debian 13".into(), version: "13.6".into(), kernel: "6.12".into(), arch: "x86_64".into() },
+            os_info: OsInfo {
+                name: "Debian 13".into(),
+                version: "13.6".into(),
+                kernel: "6.12".into(),
+                arch: "x86_64".into(),
+            },
             ip_addresses: vec![],
             packages: vec![],
             updates,
@@ -449,6 +626,7 @@ mod tests {
             warnings: vec![],
             update_error: update_error.map(String::from),
             refreshed: true,
+            disks: vec![],
         }
     }
 
@@ -464,6 +642,7 @@ mod tests {
             severity: None,
             origin: None,
             category: None,
+            held: false,
         }
     }
 
@@ -480,21 +659,33 @@ mod tests {
     #[tokio::test]
     async fn unreachable_repos_keep_last_list() {
         let db = test_db::new("inventory").await;
-        save_inventory(&db, "h1", &inv((0..32).map(|i| up(&format!("p{i}"))).collect(), None)).await.unwrap();
+        save_inventory(
+            &db,
+            "h1",
+            &inv((0..32).map(|i| up(&format!("p{i}"))).collect(), None),
+        )
+        .await
+        .unwrap();
         assert_eq!(host_state(&db).await, (32, None, None));
 
-        save_inventory(&db, "h1", &inv(vec![], Some("dépôts injoignables"))).await.unwrap();
+        save_inventory(&db, "h1", &inv(vec![], Some("dépôts injoignables")))
+            .await
+            .unwrap();
         let (n, err, since) = host_state(&db).await;
         assert_eq!(n, 32, "la liste ne doit pas être vidée");
         assert_eq!(err.as_deref(), Some("dépôts injoignables"));
         let since = since.unwrap();
 
         // Erreur persistante : la date du début est conservée.
-        save_inventory(&db, "h1", &inv(vec![], Some("toujours injoignables"))).await.unwrap();
+        save_inventory(&db, "h1", &inv(vec![], Some("toujours injoignables")))
+            .await
+            .unwrap();
         assert_eq!(host_state(&db).await.2.as_deref(), Some(since.as_str()));
 
         // Retour à la normale : liste remplacée, erreur effacée.
-        save_inventory(&db, "h1", &inv(vec![up("a")], None)).await.unwrap();
+        save_inventory(&db, "h1", &inv(vec![up("a")], None))
+            .await
+            .unwrap();
         assert_eq!(host_state(&db).await, (1, None, None));
     }
 
@@ -503,26 +694,129 @@ mod tests {
     #[tokio::test]
     async fn unrefreshed_inventory_keeps_error() {
         let db = test_db::new("inventory-unrefreshed").await;
-        save_inventory(&db, "h1", &inv((0..32).map(|i| up(&format!("p{i}"))).collect(), None)).await.unwrap();
-        save_inventory(&db, "h1", &inv(vec![], Some("dépôts injoignables"))).await.unwrap();
+        save_inventory(
+            &db,
+            "h1",
+            &inv((0..32).map(|i| up(&format!("p{i}"))).collect(), None),
+        )
+        .await
+        .unwrap();
+        save_inventory(&db, "h1", &inv(vec![], Some("dépôts injoignables")))
+            .await
+            .unwrap();
         let (_, _, since) = host_state(&db).await;
 
         // URL du dépôt changée : sans `apt-get update`, la liste calculée est vide.
-        let post_patch = Inventory { refreshed: false, ..inv(vec![], None) };
+        let post_patch = Inventory {
+            refreshed: false,
+            ..inv(vec![], None)
+        };
         save_inventory(&db, "h1", &post_patch).await.unwrap();
-        assert_eq!(host_state(&db).await, (32, Some("dépôts injoignables".into()), since.clone()));
+        assert_eq!(
+            host_state(&db).await,
+            (32, Some("dépôts injoignables".into()), since.clone())
+        );
 
         // Une erreur constatée sans rafraîchir (apt cassé) reste prise en compte.
-        save_inventory(&db, "h1", &Inventory { refreshed: false, ..inv(vec![], Some("simulation échouée")) }).await.unwrap();
-        assert_eq!(host_state(&db).await, (32, Some("simulation échouée".into()), since));
+        save_inventory(
+            &db,
+            "h1",
+            &Inventory {
+                refreshed: false,
+                ..inv(vec![], Some("simulation échouée"))
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            host_state(&db).await,
+            (32, Some("simulation échouée".into()), since)
+        );
 
         // Seul un inventaire rafraîchi sans erreur lève l'alerte.
-        save_inventory(&db, "h1", &inv(vec![up("a")], None)).await.unwrap();
+        save_inventory(&db, "h1", &inv(vec![up("a")], None))
+            .await
+            .unwrap();
         assert_eq!(host_state(&db).await, (1, None, None));
 
         // Sans erreur en cours, l'inventaire post-patch met la liste à jour.
-        save_inventory(&db, "h1", &Inventory { refreshed: false, ..inv(vec![], None) }).await.unwrap();
+        save_inventory(
+            &db,
+            "h1",
+            &Inventory {
+                refreshed: false,
+                ..inv(vec![], None)
+            },
+        )
+        .await
+        .unwrap();
         assert_eq!(host_state(&db).await, (0, None, None));
+    }
+
+    /// Points 10 et 11 : espace disque gardé ; MAJ retenue enregistrée et jamais comptée comme en attente.
+    #[tokio::test]
+    async fn held_updates_and_disks() {
+        let db = test_db::new("inventory-held").await;
+        let disks = vec![DiskUsage {
+            mount: "/".into(),
+            total_bytes: 10 << 30,
+            free_bytes: 1 << 30,
+        }];
+        let held = AvailableUpdate {
+            held: true,
+            ..up("libc6")
+        };
+        save_inventory(
+            &db,
+            "h1",
+            &Inventory {
+                disks: disks.clone(),
+                ..inv(vec![up("curl"), held], None)
+            },
+        )
+        .await
+        .unwrap();
+        crate::policy::refresh_banned(&db, "h1", None)
+            .await
+            .unwrap();
+        let rows: Vec<(String, i64, Option<String>)> = sqlx::query_as(
+            "SELECT update_id, held, banned FROM updates WHERE host_id = 'h1' ORDER BY update_id",
+        )
+        .fetch_all(&db)
+        .await
+        .unwrap();
+        assert_eq!(rows[0], ("curl".into(), 0, None));
+        assert_eq!(
+            rows[1],
+            (
+                "libc6".into(),
+                1,
+                Some("retenue sur la machine (apt-mark hold)".into())
+            )
+        );
+        let p = crate::policy::effective(&db, "h1", None).await.unwrap();
+        assert_eq!(
+            crate::policy::relevant_pending(&db, "h1", &p)
+                .await
+                .unwrap(),
+            1,
+            "la MAJ retenue ne déclenche pas de patch"
+        );
+        let stored: String = sqlx::query_scalar("SELECT disks FROM hosts WHERE id = 'h1'")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Vec<DiskUsage>>(&stored).unwrap(),
+            disks
+        );
+        // Agent antérieur (sans relevé) : le dernier relevé est gardé.
+        save_inventory(&db, "h1", &inv(vec![], None)).await.unwrap();
+        let kept: String = sqlx::query_scalar("SELECT disks FROM hosts WHERE id = 'h1'")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(kept, stored);
     }
 
     /// Point 7 : l'erreur affichée est la vraie, pas « Redémarrage programmé… ».
@@ -538,10 +832,22 @@ mod tests {
             error: None,
             removed: vec![],
         };
-        assert_eq!(result_error(&base).as_deref(), Some("apt-get a échoué (code 100)"));
-        let with = JobResult { error: Some("E: Sub-process /usr/bin/dpkg returned an error code (1)".into()), ..base.clone() };
-        assert_eq!(result_error(&with).as_deref(), Some("E: Sub-process /usr/bin/dpkg returned an error code (1)"));
-        let ok = JobResult { outcome: JobOutcome::Success, ..base };
+        assert_eq!(
+            result_error(&base).as_deref(),
+            Some("apt-get a échoué (code 100)")
+        );
+        let with = JobResult {
+            error: Some("E: Sub-process /usr/bin/dpkg returned an error code (1)".into()),
+            ..base.clone()
+        };
+        assert_eq!(
+            result_error(&with).as_deref(),
+            Some("E: Sub-process /usr/bin/dpkg returned an error code (1)")
+        );
+        let ok = JobResult {
+            outcome: JobOutcome::Success,
+            ..base
+        };
         assert!(result_error(&ok).is_none());
     }
 }

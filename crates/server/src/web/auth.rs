@@ -4,7 +4,9 @@ use crate::config::{LdapAuth, OidcAuth};
 use crate::db;
 use crate::state::{ApiError, ApiResult, AppState, Shared};
 use crate::tlsserve::ClientAddr;
-use argon2::password_hash::{rand_core::OsRng, PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use argon2::password_hash::{
+    rand_core::OsRng, PasswordHash, PasswordHasher, PasswordVerifier, SaltString,
+};
 use argon2::Argon2;
 use axum::extract::{FromRequestParts, Query, State};
 use axum::http::request::Parts;
@@ -112,11 +114,16 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 
 pub fn hash_password(pw: &str) -> anyhow::Result<String> {
     let salt = SaltString::generate(&mut OsRng);
-    Ok(Argon2::default().hash_password(pw.as_bytes(), &salt).map_err(|e| anyhow::anyhow!("{e}"))?.to_string())
+    Ok(Argon2::default()
+        .hash_password(pw.as_bytes(), &salt)
+        .map_err(|e| anyhow::anyhow!("{e}"))?
+        .to_string())
 }
 
 pub fn verify_password(pw: &str, hash: &str) -> bool {
-    PasswordHash::new(hash).map(|h| Argon2::default().verify_password(pw.as_bytes(), &h).is_ok()).unwrap_or(false)
+    PasswordHash::new(hash)
+        .map(|h| Argon2::default().verify_password(pw.as_bytes(), &h).is_ok())
+        .unwrap_or(false)
 }
 
 pub fn check_password_strength(pw: &str, username: &str) -> ApiResult<()> {
@@ -131,9 +138,23 @@ impl FromRequestParts<Shared> for CurrentUser {
 
     async fn from_request_parts(parts: &mut Parts, st: &Shared) -> Result<Self, Self::Rejection> {
         let jar = CookieJar::from_headers(&parts.headers);
-        let token = jar.get(session_cookie_name(st)).map(|c| c.value().to_string()).ok_or_else(ApiError::unauthorized)?;
+        let token = jar
+            .get(session_cookie_name(st))
+            .map(|c| c.value().to_string())
+            .ok_or_else(ApiError::unauthorized)?;
         let token_hash = sha256_hex(&token);
-        type Row = (i64, String, String, String, String, String, String, Option<String>, i64, i64);
+        type Row = (
+            i64,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+            i64,
+            i64,
+        );
         let row: Option<Row> = sqlx::query_as(
             "SELECT u.id, u.username, u.display_name, u.source, u.role, s.csrf, s.expires_at, s.last_used, u.disabled, u.must_change_password
              FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?",
@@ -141,39 +162,85 @@ impl FromRequestParts<Shared> for CurrentUser {
         .bind(&token_hash)
         .fetch_optional(&st.db)
         .await?;
-        let Some((id, username, display_name, source, role, csrf, expires, last_used, disabled, must_change)) = row else {
+        let Some((
+            id,
+            username,
+            display_name,
+            source,
+            role,
+            csrf,
+            expires,
+            last_used,
+            disabled,
+            must_change,
+        )) = row
+        else {
             return Err(ApiError::unauthorized());
         };
         let now = Utc::now();
         let last = last_used.as_deref().and_then(db::parse);
         let idle = st.cfg.web.session_idle_minutes;
-        let idle_expired = idle > 0 && last.map(|l| now - l > Duration::minutes(idle)).unwrap_or(false);
+        let idle_expired = idle > 0
+            && last
+                .map(|l| now - l > Duration::minutes(idle))
+                .unwrap_or(false);
         if disabled != 0 || idle_expired || db::parse(&expires).map(|e| e < now).unwrap_or(true) {
-            sqlx::query("DELETE FROM sessions WHERE token_hash = ?").bind(&token_hash).execute(&st.db).await?;
+            sqlx::query("DELETE FROM sessions WHERE token_hash = ?")
+                .bind(&token_hash)
+                .execute(&st.db)
+                .await?;
             return Err(ApiError::unauthorized());
         }
         if parts.method != Method::GET && parts.method != Method::HEAD {
-            let sent = parts.headers.get("x-csrf-token").and_then(|v| v.to_str().ok()).unwrap_or("");
+            let sent = parts
+                .headers
+                .get("x-csrf-token")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
             if !constant_time_eq(sent.as_bytes(), csrf.as_bytes()) {
-                return Err(ApiError(StatusCode::FORBIDDEN, "jeton CSRF invalide".into()));
+                return Err(ApiError(
+                    StatusCode::FORBIDDEN,
+                    "jeton CSRF invalide".into(),
+                ));
             }
         }
         // Activité réelle : prolonge la session (écriture au plus toutes les 30 s).
         let background = parts.headers.contains_key(BACKGROUND_HEADER);
-        if !background && last.map(|l| now - l > Duration::seconds(30)).unwrap_or(true) {
-            sqlx::query("UPDATE sessions SET last_used = ? WHERE token_hash = ?").bind(db::fmt(now)).bind(&token_hash).execute(&st.db).await?;
+        if !background
+            && last
+                .map(|l| now - l > Duration::seconds(30))
+                .unwrap_or(true)
+        {
+            sqlx::query("UPDATE sessions SET last_used = ? WHERE token_hash = ?")
+                .bind(db::fmt(now))
+                .bind(&token_hash)
+                .execute(&st.db)
+                .await?;
         }
         let must_change_password = must_change != 0;
         if must_change_password && !password_change_allowed(parts.uri.path()) {
-            return Err(ApiError(StatusCode::FORBIDDEN, "changement de mot de passe obligatoire avant toute autre action".into()));
+            return Err(ApiError(
+                StatusCode::FORBIDDEN,
+                "changement de mot de passe obligatoire avant toute autre action".into(),
+            ));
         }
-        Ok(CurrentUser { id, username, display_name, source, role, csrf, must_change_password })
+        Ok(CurrentUser {
+            id,
+            username,
+            display_name,
+            source,
+            role,
+            csrf,
+            must_change_password,
+        })
     }
 }
 
 /// Routes accessibles tant que le mot de passe initial n'a pas été changé.
 pub fn password_change_allowed(path: &str) -> bool {
-    ["/auth/me", "/auth/logout", "/me/password"].iter().any(|p| path.ends_with(p))
+    ["/auth/me", "/auth/logout", "/me/password"]
+        .iter()
+        .any(|p| path.ends_with(p))
 }
 
 async fn create_session(st: &AppState, user_id: i64) -> ApiResult<(String, String)> {
@@ -189,7 +256,11 @@ async fn create_session(st: &AppState, user_id: i64) -> ApiResult<(String, Strin
         .bind(db::fmt(now))
         .execute(&st.db)
         .await?;
-    sqlx::query("UPDATE users SET last_login = ? WHERE id = ?").bind(db::now()).bind(user_id).execute(&st.db).await?;
+    sqlx::query("UPDATE users SET last_login = ? WHERE id = ?")
+        .bind(db::now())
+        .bind(user_id)
+        .execute(&st.db)
+        .await?;
     Ok((token, csrf))
 }
 
@@ -217,7 +288,12 @@ pub struct Providers {
 
 pub async fn providers(State(st): State<Shared>) -> Json<Providers> {
     let a = &st.cfg.auth;
-    Json(Providers { local: a.local.enabled, ldap: a.ldap.enabled, oidc: a.oidc.enabled, oidc_label: a.oidc.label.clone() })
+    Json(Providers {
+        local: a.local.enabled,
+        ldap: a.ldap.enabled,
+        oidc: a.oidc.enabled,
+        oidc_label: a.oidc.label.clone(),
+    })
 }
 
 #[derive(Deserialize)]
@@ -244,15 +320,22 @@ pub async fn login(
     let user_key = username.to_lowercase();
     let user_ip_key = format!("{user_key}|{ip}");
     let g = &st.guards;
-    let wait = [g.login_user_ip.blocked(&user_ip_key), g.login_ip.blocked(&ip.to_string()), g.login_user.blocked(&user_key)]
-        .into_iter()
-        .flatten()
-        .max();
+    let wait = [
+        g.login_user_ip.blocked(&user_ip_key),
+        g.login_ip.blocked(&ip.to_string()),
+        g.login_user.blocked(&user_key),
+    ]
+    .into_iter()
+    .flatten()
+    .max();
     if let Some(secs) = wait {
         tracing::warn!(user = %username, %ip, "connexion refusée : trop de tentatives");
         return Err(ApiError(
             StatusCode::TOO_MANY_REQUESTS,
-            format!("trop de tentatives échouées, réessayez dans {} min", secs.div_ceil(60)),
+            format!(
+                "trop de tentatives échouées, réessayez dans {} min",
+                secs.div_ceil(60)
+            ),
         ));
     }
     let existing: Option<(i64, Option<String>, String, i64)> =
@@ -264,7 +347,9 @@ pub async fn login(
     let mut user_id: Option<i64> = None;
     let mut method = "local";
     match &existing {
-        Some((id, Some(hash), source, disabled)) if source == "local" && st.cfg.auth.local.enabled => {
+        Some((id, Some(hash), source, disabled))
+            if source == "local" && st.cfg.auth.local.enabled =>
+        {
             // Vérification toujours effectuée (même compte désactivé) : durée constante.
             if verify_password(&req.password, hash) && *disabled == 0 {
                 user_id = Some(*id);
@@ -289,17 +374,41 @@ pub async fn login(
     let Some(uid) = user_id else {
         tracing::warn!(user = %username, %ip, "échec de connexion");
         db::audit(&st.db, &username, "login.failed", "", format!("ip={ip}")).await;
-        let locked = [g.login_user_ip.fail(&user_ip_key), g.login_ip.fail(&ip.to_string()), g.login_user.fail(&user_key)];
+        let locked = [
+            g.login_user_ip.fail(&user_ip_key),
+            g.login_ip.fail(&ip.to_string()),
+            g.login_user.fail(&user_key),
+        ];
         if locked.iter().any(|l| *l) {
             tracing::warn!(user = %username, %ip, "SÉCURITÉ : blocage temporaire après échecs de connexion répétés");
-            db::audit(&st.db, "system", "login.locked", &username, format!("ip={ip}")).await;
+            db::audit(
+                &st.db,
+                "system",
+                "login.locked",
+                &username,
+                format!("ip={ip}"),
+            )
+            .await;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(300 + (rand::random::<u64>() % 400))).await;
-        return Err(ApiError(StatusCode::UNAUTHORIZED, "identifiants invalides".into()));
+        tokio::time::sleep(std::time::Duration::from_millis(
+            300 + (rand::random::<u64>() % 400),
+        ))
+        .await;
+        return Err(ApiError(
+            StatusCode::UNAUTHORIZED,
+            "identifiants invalides".into(),
+        ));
     };
     g.login_user_ip.reset(&user_ip_key);
     let (token, csrf) = create_session(&st, uid).await?;
-    db::audit(&st.db, &username, "login", "", format!("méthode={method} ip={ip}")).await;
+    db::audit(
+        &st.db,
+        &username,
+        "login",
+        "",
+        format!("méthode={method} ip={ip}"),
+    )
+    .await;
     let user = load_user(&st, uid, csrf).await?;
     Ok((jar.add(session_cookie(&st, token)), Json(user)))
 }
@@ -310,33 +419,60 @@ async fn load_user(st: &AppState, id: i64, csrf: String) -> ApiResult<CurrentUse
             .bind(id)
             .fetch_one(&st.db)
             .await?;
-    Ok(CurrentUser { id, username, display_name, source, role, csrf, must_change_password: must_change != 0 })
+    Ok(CurrentUser {
+        id,
+        username,
+        display_name,
+        source,
+        role,
+        csrf,
+        must_change_password: must_change != 0,
+    })
 }
 
-pub async fn logout(State(st): State<Shared>, jar: CookieJar, user: CurrentUser) -> ApiResult<(CookieJar, StatusCode)> {
+pub async fn logout(
+    State(st): State<Shared>,
+    jar: CookieJar,
+    user: CurrentUser,
+) -> ApiResult<(CookieJar, StatusCode)> {
     let name = session_cookie_name(&st);
     if let Some(c) = jar.get(name) {
-        sqlx::query("DELETE FROM sessions WHERE token_hash = ?").bind(sha256_hex(c.value())).execute(&st.db).await?;
+        sqlx::query("DELETE FROM sessions WHERE token_hash = ?")
+            .bind(sha256_hex(c.value()))
+            .execute(&st.db)
+            .await?;
     }
     db::audit(&st.db, &user.username, "logout", "", "").await;
-    Ok((jar.remove(Cookie::build(name).path("/").build()), StatusCode::NO_CONTENT))
+    Ok((
+        jar.remove(Cookie::build(name).path("/").build()),
+        StatusCode::NO_CONTENT,
+    ))
 }
 
 pub async fn me(user: CurrentUser) -> Json<CurrentUser> {
     Json(user)
 }
 
-async fn upsert_external(st: &AppState, username: &str, display: &str, source: &str, role: Role) -> ApiResult<i64> {
-    let existing: Option<(i64, String, i64)> = sqlx::query_as("SELECT id, source, disabled FROM users WHERE username = ?")
-        .bind(username)
-        .fetch_optional(&st.db)
-        .await?;
+async fn upsert_external(
+    st: &AppState,
+    username: &str,
+    display: &str,
+    source: &str,
+    role: Role,
+) -> ApiResult<i64> {
+    let existing: Option<(i64, String, i64)> =
+        sqlx::query_as("SELECT id, source, disabled FROM users WHERE username = ?")
+            .bind(username)
+            .fetch_optional(&st.db)
+            .await?;
     match existing {
         Some((_, s, _)) if s != source => Err(ApiError(
             StatusCode::CONFLICT,
             format!("un compte « {username} » existe déjà avec la source {s}"),
         )),
-        Some((_, _, disabled)) if disabled != 0 => Err(ApiError(StatusCode::FORBIDDEN, "compte désactivé".into())),
+        Some((_, _, disabled)) if disabled != 0 => {
+            Err(ApiError(StatusCode::FORBIDDEN, "compte désactivé".into()))
+        }
         Some((id, _, _)) => {
             sqlx::query("UPDATE users SET display_name = ?, role = ? WHERE id = ?")
                 .bind(display)
@@ -356,21 +492,40 @@ async fn upsert_external(st: &AppState, username: &str, display: &str, source: &
             .bind(role.as_str())
             .fetch_one(&st.db)
             .await?;
-            db::audit(&st.db, "system", "user.provisioned", username, format!("source={source} rôle={}", role.as_str())).await;
+            db::audit(
+                &st.db,
+                "system",
+                "user.provisioned",
+                username,
+                format!("source={source} rôle={}", role.as_str()),
+            )
+            .await;
             Ok(id)
         }
     }
 }
 
 /// Correspondance groupes → rôle. Les groupes sont comparés au DN complet ou au CN.
-pub fn map_role(groups: &[String], admin: &[String], operator: &[String], viewer: &[String], default: &str) -> Option<Role> {
+pub fn map_role(
+    groups: &[String],
+    admin: &[String],
+    operator: &[String],
+    viewer: &[String],
+    default: &str,
+) -> Option<Role> {
     let norm = |s: &str| s.trim().to_ascii_lowercase();
     let cn = |s: &str| {
         let l = norm(s);
-        l.strip_prefix("cn=").map(|r| r.split(',').next().unwrap_or("").to_string()).unwrap_or(l)
+        l.strip_prefix("cn=")
+            .map(|r| r.split(',').next().unwrap_or("").to_string())
+            .unwrap_or(l)
     };
     let member = |list: &[String]| {
-        list.iter().any(|want| groups.iter().any(|g| norm(g) == norm(want) || cn(g) == cn(want)))
+        list.iter().any(|want| {
+            groups
+                .iter()
+                .any(|g| norm(g) == norm(want) || cn(g) == cn(want))
+        })
     };
     if member(admin) {
         Some(Role::Admin)
@@ -387,7 +542,11 @@ pub fn map_role(groups: &[String], admin: &[String], operator: &[String], viewer
 // LDAP / Active Directory
 // ---------------------------------------------------------------------------
 
-async fn ldap_authenticate(cfg: &LdapAuth, username: &str, password: &str) -> anyhow::Result<Option<(String, Role)>> {
+async fn ldap_authenticate(
+    cfg: &LdapAuth,
+    username: &str,
+    password: &str,
+) -> anyhow::Result<Option<(String, Role)>> {
     use ldap3::{ldap_escape, LdapConnAsync, LdapConnSettings, Scope, SearchEntry};
     if password.is_empty() {
         return Ok(None); // un bind avec mot de passe vide serait anonyme
@@ -398,10 +557,19 @@ async fn ldap_authenticate(cfg: &LdapAuth, username: &str, password: &str) -> an
         .set_conn_timeout(std::time::Duration::from_secs(10));
     let (conn, mut ldap) = LdapConnAsync::with_settings(settings, &cfg.url).await?;
     ldap3::drive!(conn);
-    ldap.simple_bind(&cfg.bind_dn, &cfg.bind_password).await?.success()?;
-    let filter = cfg.user_filter.replace("{username}", &ldap_escape(username));
+    ldap.simple_bind(&cfg.bind_dn, &cfg.bind_password)
+        .await?
+        .success()?;
+    let filter = cfg
+        .user_filter
+        .replace("{username}", &ldap_escape(username));
     let (entries, _) = ldap
-        .search(&cfg.user_base_dn, Scope::Subtree, &filter, vec![cfg.display_name_attr.as_str(), cfg.group_attr.as_str()])
+        .search(
+            &cfg.user_base_dn,
+            Scope::Subtree,
+            &filter,
+            vec![cfg.display_name_attr.as_str(), cfg.group_attr.as_str()],
+        )
         .await?
         .success()?;
     if entries.len() != 1 {
@@ -409,17 +577,38 @@ async fn ldap_authenticate(cfg: &LdapAuth, username: &str, password: &str) -> an
         return Ok(None);
     }
     let entry = SearchEntry::construct(entries.into_iter().next().unwrap());
-    let ok = ldap.simple_bind(&entry.dn, password).await?.success().is_ok();
+    let ok = ldap
+        .simple_bind(&entry.dn, password)
+        .await?
+        .success()
+        .is_ok();
     let _ = ldap.unbind().await;
     if !ok {
         return Ok(None);
     }
-    let groups = entry.attrs.get(&cfg.group_attr).cloned().unwrap_or_default();
-    let display = entry.attrs.get(&cfg.display_name_attr).and_then(|v| v.first().cloned()).unwrap_or_else(|| username.to_string());
-    match map_role(&groups, &cfg.admin_groups, &cfg.operator_groups, &cfg.viewer_groups, &cfg.default_role) {
+    let groups = entry
+        .attrs
+        .get(&cfg.group_attr)
+        .cloned()
+        .unwrap_or_default();
+    let display = entry
+        .attrs
+        .get(&cfg.display_name_attr)
+        .and_then(|v| v.first().cloned())
+        .unwrap_or_else(|| username.to_string());
+    match map_role(
+        &groups,
+        &cfg.admin_groups,
+        &cfg.operator_groups,
+        &cfg.viewer_groups,
+        &cfg.default_role,
+    ) {
         Some(r) => Ok(Some((display, r))),
         None => {
-            tracing::warn!(user = username, "LDAP: authentifié mais dans aucun groupe autorisé");
+            tracing::warn!(
+                user = username,
+                "LDAP: authentifié mais dans aucun groupe autorisé"
+            );
             Ok(None)
         }
     }
@@ -438,8 +627,18 @@ struct Discovery {
 }
 
 async fn discover(st: &AppState, cfg: &OidcAuth) -> anyhow::Result<Discovery> {
-    let url = format!("{}/.well-known/openid-configuration", cfg.issuer_url.trim_end_matches('/'));
-    Ok(st.http.get(url).send().await?.error_for_status()?.json().await?)
+    let url = format!(
+        "{}/.well-known/openid-configuration",
+        cfg.issuer_url.trim_end_matches('/')
+    );
+    Ok(st
+        .http
+        .get(url)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?)
 }
 
 fn redirect_url(st: &AppState, peer: std::net::SocketAddr, headers: &HeaderMap) -> String {
@@ -460,11 +659,20 @@ pub fn public_base(st: &AppState, peer: std::net::SocketAddr, headers: &HeaderMa
         .proxies
         .forwarded(peer, headers, "x-forwarded-host")
         .or_else(|| headers.get("host").and_then(|v| v.to_str().ok()))
-        .filter(|h| h.chars().all(|c| c.is_ascii_alphanumeric() || "-.:[]".contains(c)))
+        .filter(|h| {
+            h.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-.:[]".contains(c))
+        })
         .unwrap_or("localhost:7272");
-    let proto = st.proxies.forwarded(peer, headers, "x-forwarded-proto").filter(|p| *p == "http" || *p == "https").unwrap_or(
-        if st.cfg.web.tls == crate::config::WebTls::Off { "http" } else { "https" },
-    );
+    let proto = st
+        .proxies
+        .forwarded(peer, headers, "x-forwarded-proto")
+        .filter(|p| *p == "http" || *p == "https")
+        .unwrap_or(if st.cfg.web.tls == crate::config::WebTls::Off {
+            "http"
+        } else {
+            "https"
+        });
     format!("{proto}://{host}")
 }
 
@@ -478,7 +686,9 @@ pub async fn oidc_login(
     if !o.enabled {
         return Err(ApiError::not_found());
     }
-    let d = discover(&st, o).await.map_err(|e| ApiError(StatusCode::BAD_GATEWAY, format!("OIDC discovery: {e}")))?;
+    let d = discover(&st, o)
+        .await
+        .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, format!("OIDC discovery: {e}")))?;
     let state = random_token(24);
     let nonce = random_token(24);
     let verifier = random_token(48);
@@ -490,7 +700,8 @@ pub async fn oidc_login(
         .bind(db::now())
         .execute(&st.db)
         .await?;
-    let mut url = url::Url::parse(&d.authorization_endpoint).map_err(|e| ApiError::bad(e.to_string()))?;
+    let mut url =
+        url::Url::parse(&d.authorization_endpoint).map_err(|e| ApiError::bad(e.to_string()))?;
     url.query_pairs_mut()
         .append_pair("response_type", "code")
         .append_pair("client_id", &o.client_id)
@@ -537,7 +748,9 @@ pub async fn oidc_callback(
     let jar = jar.remove(Cookie::build(OIDC_COOKIE).path("/auth/oidc").build());
     match oidc_callback_inner(&st, addr.0, &headers, browser_state, q).await {
         Ok(uid) => match create_session(&st, uid).await {
-            Ok((token, _)) => (jar.add(session_cookie(&st, token)), Redirect::to("/")).into_response(),
+            Ok((token, _)) => {
+                (jar.add(session_cookie(&st, token)), Redirect::to("/")).into_response()
+            }
             Err(e) => e.into_response(),
         },
         Err(e) => {
@@ -569,14 +782,18 @@ async fn oidc_callback_inner(
         browser_state.map(|b| constant_time_eq(b.as_bytes(), state.as_bytes())).unwrap_or(false),
         "session de connexion SSO absente ou différente : relancez la connexion depuis la page d'accueil"
     );
-    let row: Option<(String, String, String)> =
-        sqlx::query_as("DELETE FROM oidc_states WHERE state = ? RETURNING nonce, verifier, created_at")
-            .bind(&state)
-            .fetch_optional(&st.db)
-            .await?;
-    let (nonce, verifier, created) = row.ok_or_else(|| anyhow::anyhow!("state inconnu ou expiré"))?;
+    let row: Option<(String, String, String)> = sqlx::query_as(
+        "DELETE FROM oidc_states WHERE state = ? RETURNING nonce, verifier, created_at",
+    )
+    .bind(&state)
+    .fetch_optional(&st.db)
+    .await?;
+    let (nonce, verifier, created) =
+        row.ok_or_else(|| anyhow::anyhow!("state inconnu ou expiré"))?;
     anyhow::ensure!(
-        db::parse(&created).map(|c| Utc::now() - c < Duration::minutes(10)).unwrap_or(false),
+        db::parse(&created)
+            .map(|c| Utc::now() - c < Duration::minutes(10))
+            .unwrap_or(false),
         "connexion SSO expirée, recommencez"
     );
 
@@ -597,24 +814,50 @@ async fn oidc_callback_inner(
         .error_for_status()?
         .json()
         .await?;
-    let id_token = tok.id_token.ok_or_else(|| anyhow::anyhow!("id_token absent"))?;
+    let id_token = tok
+        .id_token
+        .ok_or_else(|| anyhow::anyhow!("id_token absent"))?;
     // L'id_token est reçu directement du token endpoint en TLS avec authentification
     // client : la validation TLS remplace la vérification de signature (OIDC Core §3.1.3.7).
-    let payload = id_token.split('.').nth(1).ok_or_else(|| anyhow::anyhow!("id_token mal formé"))?;
-    let mut claims: serde_json::Value = serde_json::from_slice(&B64URL.decode(payload.trim_end_matches('='))?)?;
-    anyhow::ensure!(claims["iss"].as_str() == Some(d.issuer.as_str()), "issuer inattendu");
+    let payload = id_token
+        .split('.')
+        .nth(1)
+        .ok_or_else(|| anyhow::anyhow!("id_token mal formé"))?;
+    let mut claims: serde_json::Value =
+        serde_json::from_slice(&B64URL.decode(payload.trim_end_matches('='))?)?;
+    anyhow::ensure!(
+        claims["iss"].as_str() == Some(d.issuer.as_str()),
+        "issuer inattendu"
+    );
     let aud_ok = match &claims["aud"] {
         serde_json::Value::String(a) => a == &o.client_id,
         serde_json::Value::Array(v) => v.iter().any(|a| a.as_str() == Some(&o.client_id)),
         _ => false,
     };
     anyhow::ensure!(aud_ok, "audience inattendue");
-    anyhow::ensure!(claims["nonce"].as_str() == Some(nonce.as_str()), "nonce invalide");
-    anyhow::ensure!(claims["exp"].as_i64().map(|e| e > Utc::now().timestamp()).unwrap_or(false), "id_token expiré");
+    anyhow::ensure!(
+        claims["nonce"].as_str() == Some(nonce.as_str()),
+        "nonce invalide"
+    );
+    anyhow::ensure!(
+        claims["exp"]
+            .as_i64()
+            .map(|e| e > Utc::now().timestamp())
+            .unwrap_or(false),
+        "id_token expiré"
+    );
 
     if claims.get(&o.groups_claim).is_none() || claims.get(&o.username_claim).is_none() {
         if let (Some(ui), Some(at)) = (&d.userinfo_endpoint, &tok.access_token) {
-            let info: serde_json::Value = st.http.get(ui).bearer_auth(at).send().await?.error_for_status()?.json().await?;
+            let info: serde_json::Value = st
+                .http
+                .get(ui)
+                .bearer_auth(at)
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
             if info["sub"] == claims["sub"] {
                 if let (Some(c), Some(i)) = (claims.as_object_mut(), info.as_object()) {
                     for (k, v) in i {
@@ -632,13 +875,24 @@ async fn oidc_callback_inner(
         .to_string();
     let display = claims["name"].as_str().unwrap_or(&username).to_string();
     let groups: Vec<String> = match &claims[&o.groups_claim] {
-        serde_json::Value::Array(v) => v.iter().filter_map(|g| g.as_str().map(String::from)).collect(),
+        serde_json::Value::Array(v) => v
+            .iter()
+            .filter_map(|g| g.as_str().map(String::from))
+            .collect(),
         serde_json::Value::String(s) => vec![s.clone()],
         _ => vec![],
     };
-    let role = map_role(&groups, &o.admin_groups, &o.operator_groups, &o.viewer_groups, &o.default_role)
-        .ok_or_else(|| anyhow::anyhow!("utilisateur {username} non autorisé (aucun groupe mappé)"))?;
-    let uid = upsert_external(st, &username, &display, "oidc", role).await.map_err(|e| anyhow::anyhow!(e.1))?;
+    let role = map_role(
+        &groups,
+        &o.admin_groups,
+        &o.operator_groups,
+        &o.viewer_groups,
+        &o.default_role,
+    )
+    .ok_or_else(|| anyhow::anyhow!("utilisateur {username} non autorisé (aucun groupe mappé)"))?;
+    let uid = upsert_external(st, &username, &display, "oidc", role)
+        .await
+        .map_err(|e| anyhow::anyhow!(e.1))?;
     db::audit(&st.db, &username, "login", "", "méthode=oidc").await;
     Ok(uid)
 }
@@ -660,7 +914,10 @@ mod tests {
     #[test]
     fn roles_from_groups() {
         let g = vec!["CN=PW-Admins,OU=Groups,DC=corp,DC=lan".to_string()];
-        assert_eq!(map_role(&g, &["PW-Admins".into()], &[], &[], "none"), Some(Role::Admin));
+        assert_eq!(
+            map_role(&g, &["PW-Admins".into()], &[], &[], "none"),
+            Some(Role::Admin)
+        );
         assert_eq!(map_role(&g, &[], &[], &[], "viewer"), Some(Role::Viewer));
         assert_eq!(map_role(&g, &[], &[], &[], "none"), None);
     }

@@ -47,8 +47,15 @@ pub async fn serve(
         };
         // Plafond de connexions simultanées : au-delà, la connexion est fermée aussitôt.
         let Ok(permit) = slots.clone().try_acquire_owned() else {
-            if last_full_warn.map(|t| t.elapsed() > Duration::from_secs(60)).unwrap_or(true) {
-                tracing::warn!(listener = name, max = max_connections, "trop de connexions simultanées, nouvelles connexions refusées");
+            if last_full_warn
+                .map(|t| t.elapsed() > Duration::from_secs(60))
+                .unwrap_or(true)
+            {
+                tracing::warn!(
+                    listener = name,
+                    max = max_connections,
+                    "trop de connexions simultanées, nouvelles connexions refusées"
+                );
                 last_full_warn = Some(std::time::Instant::now());
             }
             drop(tcp);
@@ -61,7 +68,9 @@ pub async fn serve(
             let _permit = permit;
             match acceptor {
                 Some(acc) => {
-                    let tls = match tokio::time::timeout(Duration::from_secs(15), acc.accept(tcp)).await {
+                    let tls = match tokio::time::timeout(Duration::from_secs(15), acc.accept(tcp))
+                        .await
+                    {
                         Ok(Ok(s)) => s,
                         Ok(Err(e)) => {
                             tracing::debug!(%addr, "poignée de main TLS échouée: {e}");
@@ -69,7 +78,12 @@ pub async fn serve(
                         }
                         Err(_) => return,
                     };
-                    let peer = tls.get_ref().1.peer_certificates().and_then(|c| c.first()).map(|c| c.to_vec());
+                    let peer = tls
+                        .get_ref()
+                        .1
+                        .peer_certificates()
+                        .and_then(|c| c.first())
+                        .map(|c| c.to_vec());
                     serve_conn(TokioIo::new(tls), app, addr, PeerCert(peer)).await;
                 }
                 None => serve_conn(TokioIo::new(tcp), app, addr, PeerCert(None)).await,
@@ -88,8 +102,15 @@ where
         app.clone().oneshot(req)
     });
     let mut builder = Builder::new(TokioExecutor::new());
-    builder.http1().timer(TokioTimer::new()).header_read_timeout(HEADER_READ_TIMEOUT);
-    builder.http2().timer(TokioTimer::new()).max_concurrent_streams(64).keep_alive_interval(Duration::from_secs(60));
+    builder
+        .http1()
+        .timer(TokioTimer::new())
+        .header_read_timeout(HEADER_READ_TIMEOUT);
+    builder
+        .http2()
+        .timer(TokioTimer::new())
+        .max_concurrent_streams(64)
+        .keep_alive_interval(Duration::from_secs(60));
     if let Err(e) = builder.serve_connection_with_upgrades(io, svc).await {
         tracing::debug!(%addr, "connexion: {e}");
     }

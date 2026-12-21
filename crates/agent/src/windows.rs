@@ -23,12 +23,21 @@ fn powershell() -> String {
 }
 
 /// Exécute un script PowerShell embarqué ; `params` est exposé dans `$PW`.
-async fn run_ps(paths: &Paths, name: &str, script: &str, params: &serde_json::Value, timeout: Duration) -> Result<(String, serde_json::Value)> {
+async fn run_ps(
+    paths: &Paths,
+    name: &str,
+    script: &str,
+    params: &serde_json::Value,
+    timeout: Duration,
+) -> Result<(String, serde_json::Value)> {
     let dir = paths.tmp();
     std::fs::create_dir_all(&dir)?;
     // Nom imprévisible + création exclusive : un fichier déposé à l'avance ne peut pas
     // être exécuté à la place du script (le dossier est de plus réservé à SYSTEM/Admins).
-    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
     let file = dir.join(format!("{name}-{}-{nonce:x}.ps1", std::process::id()));
     let body = format!(
         "$PW = ConvertFrom-Json @'\n{}\n'@\n{}",
@@ -40,11 +49,27 @@ async fn run_ps(paths: &Paths, name: &str, script: &str, params: &serde_json::Va
     bytes.extend_from_slice(body.as_bytes());
     {
         use std::io::Write;
-        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&file)?;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&file)?;
         f.write_all(&bytes)?;
     }
     let f = file.to_string_lossy().to_string();
-    let out = run(&powershell(), &["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", &f], &[], timeout).await;
+    let out = run(
+        &powershell(),
+        &[
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            &f,
+        ],
+        &[],
+        timeout,
+    )
+    .await;
     let _ = std::fs::remove_file(&file);
     let out = out?;
     let mut log = String::new();
@@ -72,56 +97,148 @@ async fn run_ps(paths: &Paths, name: &str, script: &str, params: &serde_json::Va
 
 pub fn os_info() -> OsInfo {
     let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
-    let cv = hklm.open_subkey(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion").ok();
-    let get = |k: &str| cv.as_ref().and_then(|c| c.get_value::<String, _>(k).ok()).unwrap_or_default();
-    let ubr: u32 = cv.as_ref().and_then(|c| c.get_value("UBR").ok()).unwrap_or(0);
+    let cv = hklm
+        .open_subkey(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion")
+        .ok();
+    let get = |k: &str| {
+        cv.as_ref()
+            .and_then(|c| c.get_value::<String, _>(k).ok())
+            .unwrap_or_default()
+    };
+    let ubr: u32 = cv
+        .as_ref()
+        .and_then(|c| c.get_value("UBR").ok())
+        .unwrap_or(0);
     let build = get("CurrentBuild");
     let mut name = get("ProductName");
     if build.parse::<u32>().unwrap_or(0) >= 22000 && name.contains("Windows 10") {
         name = name.replace("Windows 10", "Windows 11");
     }
     let display = get("DisplayVersion");
-    let major: u32 = cv.as_ref().and_then(|c| c.get_value("CurrentMajorVersionNumber").ok()).unwrap_or(10);
-    let minor: u32 = cv.as_ref().and_then(|c| c.get_value("CurrentMinorVersionNumber").ok()).unwrap_or(0);
+    let major: u32 = cv
+        .as_ref()
+        .and_then(|c| c.get_value("CurrentMajorVersionNumber").ok())
+        .unwrap_or(10);
+    let minor: u32 = cv
+        .as_ref()
+        .and_then(|c| c.get_value("CurrentMinorVersionNumber").ok())
+        .unwrap_or(0);
     OsInfo {
-        name: if display.is_empty() { name } else { format!("{name} {display}") },
+        name: if display.is_empty() {
+            name
+        } else {
+            format!("{name} {display}")
+        },
         version: format!("{build}.{ubr}"),
         kernel: format!("NT {major}.{minor}.{build}"),
         arch: std::env::consts::ARCH.to_string(),
     }
 }
 
+fn read_uninstall(
+    root: &RegKey,
+    flag: u32,
+    arch: &str,
+    user: Option<&str>,
+    seen: &mut HashSet<(String, String)>,
+    out: &mut Vec<InstalledPackage>,
+) {
+    for sub in root.enum_keys().filter_map(|k| k.ok()) {
+        let Ok(k) = root.open_subkey_with_flags(&sub, KEY_READ | flag) else {
+            continue;
+        };
+        let Ok(name) = k.get_value::<String, _>("DisplayName") else {
+            continue;
+        };
+        let sys: u32 = k.get_value("SystemComponent").unwrap_or(0);
+        let parent: Result<String, _> = k.get_value("ParentKeyName");
+        if name.trim().is_empty() || sys == 1 || parent.is_ok() {
+            continue;
+        }
+        let version: String = k.get_value("DisplayVersion").unwrap_or_default();
+        if !seen.insert((name.clone(), version.clone())) {
+            continue;
+        }
+        out.push(InstalledPackage {
+            name,
+            version,
+            source: PackageSource::Registry,
+            publisher: k
+                .get_value::<String, _>("Publisher")
+                .ok()
+                .filter(|s| !s.is_empty()),
+            arch: Some(arch.into()),
+            user: user.map(String::from),
+        });
+    }
+}
+
+/// Applications installées : pour la machine (`HKLM`, vues 64 et 32 bits) et pour
+/// chaque utilisateur dont la ruche est chargée (`HKEY_USERS\<SID>`, session ouverte).
 fn registry_apps() -> Vec<InstalledPackage> {
     let mut out = vec![];
     let mut seen = HashSet::new();
     let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
     for flag in [KEY_WOW64_64KEY, KEY_WOW64_32KEY] {
-        let Ok(root) = hklm.open_subkey_with_flags(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall", KEY_READ | flag) else {
+        let Ok(root) = hklm.open_subkey_with_flags(
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+            KEY_READ | flag,
+        ) else {
             continue;
         };
-        for sub in root.enum_keys().filter_map(|k| k.ok()) {
-            let Ok(k) = root.open_subkey_with_flags(&sub, KEY_READ | flag) else { continue };
-            let Ok(name) = k.get_value::<String, _>("DisplayName") else { continue };
-            let sys: u32 = k.get_value("SystemComponent").unwrap_or(0);
-            let parent: Result<String, _> = k.get_value("ParentKeyName");
-            if name.trim().is_empty() || sys == 1 || parent.is_ok() {
-                continue;
-            }
-            let version: String = k.get_value("DisplayVersion").unwrap_or_default();
-            if !seen.insert((name.clone(), version.clone())) {
-                continue;
-            }
-            out.push(InstalledPackage {
-                name,
-                version,
-                source: PackageSource::Registry,
-                publisher: k.get_value::<String, _>("Publisher").ok().filter(|s| !s.is_empty()),
-                arch: Some(if flag == KEY_WOW64_32KEY { "x86".into() } else { "x64".into() }),
-            });
-        }
+        read_uninstall(
+            &root,
+            flag,
+            if flag == KEY_WOW64_32KEY {
+                "x86"
+            } else {
+                "x64"
+            },
+            None,
+            &mut seen,
+            &mut out,
+        );
+    }
+    let hku = RegKey::predef(HKEY_USERS);
+    let profiles = hklm
+        .open_subkey(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList")
+        .ok();
+    for sid in hku
+        .enum_keys()
+        .filter_map(|k| k.ok())
+        .filter(|s| s.starts_with("S-1-5-21-") && !s.ends_with("_Classes"))
+    {
+        let Ok(root) = hku.open_subkey(format!(
+            r"{sid}\Software\Microsoft\Windows\CurrentVersion\Uninstall"
+        )) else {
+            continue;
+        };
+        let user = profiles
+            .as_ref()
+            .and_then(|p| p.open_subkey(&sid).ok())
+            .and_then(|k| k.get_value::<String, _>("ProfileImagePath").ok())
+            .and_then(|p| p.rsplit('\\').next().map(String::from))
+            .unwrap_or_else(|| sid.clone());
+        read_uninstall(&root, 0, "x64", Some(&user), &mut seen, &mut out);
     }
     out.sort_by_key(|p| p.name.to_lowercase());
     out
+}
+
+/// Avertissement : applications par utilisateur, que le winget de SYSTEM ne voit pas.
+pub fn per_user_warning(packages: &[InstalledPackage]) -> Option<String> {
+    let user_apps: Vec<&InstalledPackage> = packages.iter().filter(|p| p.user.is_some()).collect();
+    if user_apps.is_empty() {
+        return None;
+    }
+    let mut users: Vec<&str> = user_apps.iter().filter_map(|p| p.user.as_deref()).collect();
+    users.sort();
+    users.dedup();
+    Some(format!(
+        "{} application(s) installée(s) pour un seul utilisateur ({}) : non mises à jour par Homeostat (winget tourne en SYSTEM)",
+        user_apps.len(),
+        users.join(", ")
+    ))
 }
 
 pub fn reboot_pending_registry() -> bool {
@@ -154,7 +271,14 @@ struct WuUpdate {
 }
 
 async fn wu_scan(paths: &Paths) -> Result<(Vec<AvailableUpdate>, bool)> {
-    let (_log, j) = run_ps(paths, "wu_scan", WU_SCAN, &serde_json::json!({}), Duration::from_secs(1800)).await?;
+    let (_log, j) = run_ps(
+        paths,
+        "wu_scan",
+        WU_SCAN,
+        &serde_json::json!({}),
+        Duration::from_secs(1800),
+    )
+    .await?;
     let s: WuScan = serde_json::from_value(j)?;
     let ups = s
         .updates
@@ -170,6 +294,7 @@ async fn wu_scan(paths: &Paths) -> Result<(Vec<AvailableUpdate>, bool)> {
             severity: Some(u.severity).filter(|s| !s.is_empty()),
             origin: None,
             category: Some(u.category).filter(|c| !c.is_empty()),
+            held: false,
         })
         .collect();
     Ok((ups, s.reboot_required))
@@ -184,7 +309,8 @@ pub fn winget_path() -> Option<PathBuf> {
         .filter_map(|e| e.ok())
         .filter(|e| {
             let n = e.file_name().to_string_lossy().to_string();
-            n.starts_with("Microsoft.DesktopAppInstaller_") && (n.contains("_x64__") || n.contains("_arm64__"))
+            n.starts_with("Microsoft.DesktopAppInstaller_")
+                && (n.contains("_x64__") || n.contains("_arm64__"))
         })
         .map(|e| e.path().join("winget.exe"))
         .filter(|p| p.exists())
@@ -198,17 +324,28 @@ pub fn winget_path() -> Option<PathBuf> {
 }
 
 async fn winget_scan() -> Result<Vec<AvailableUpdate>> {
-    let Some(w) = winget_path() else { bail!("winget introuvable (App Installer non installé)") };
+    let Some(w) = winget_path() else {
+        bail!("winget introuvable (App Installer non installé)")
+    };
     let out = run(
         &w.to_string_lossy(),
-        &["upgrade", "--include-unknown", "--accept-source-agreements", "--disable-interactivity"],
+        &[
+            "upgrade",
+            "--include-unknown",
+            "--accept-source-agreements",
+            "--disable-interactivity",
+        ],
         &[],
         Duration::from_secs(600),
     )
     .await?;
     Ok(parse_upgrade_table(&out.stdout)
         .into_iter()
-        .filter(|r| r.source.is_empty() || r.source.eq_ignore_ascii_case("winget") || r.source.eq_ignore_ascii_case("msstore"))
+        .filter(|r| {
+            r.source.is_empty()
+                || r.source.eq_ignore_ascii_case("winget")
+                || r.source.eq_ignore_ascii_case("msstore")
+        })
         .map(|r| AvailableUpdate {
             id: r.id,
             name: r.name,
@@ -220,6 +357,7 @@ async fn winget_scan() -> Result<Vec<AvailableUpdate>> {
             severity: None,
             origin: Some(r.source).filter(|s| !s.is_empty()),
             category: None,
+            held: false,
         })
         .collect())
 }
@@ -246,7 +384,71 @@ pub async fn collect(paths: &Paths) -> Result<Collected> {
             warnings.push(format!("winget: {e}"));
         }
     }
-    Ok(Collected { os_info: os_info(), packages: registry_apps(), updates, reboot_required: reboot, warnings, update_error })
+    let packages = registry_apps();
+    warnings.extend(per_user_warning(&packages));
+    Ok(Collected {
+        os_info: os_info(),
+        packages,
+        updates,
+        reboot_required: reboot,
+        warnings,
+        update_error,
+        disks: disk_usage().await,
+    })
+}
+
+/// Disques locaux fixes (Win32_LogicalDisk, DriveType 3).
+async fn disk_usage() -> Vec<DiskUsage> {
+    let cmd = "Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' | Select-Object DeviceID,Size,FreeSpace | ConvertTo-Json -Compress";
+    match run(
+        &powershell(),
+        &["-NoProfile", "-NonInteractive", "-Command", cmd],
+        &[],
+        Duration::from_secs(60),
+    )
+    .await
+    {
+        Ok(o) if o.ok() => parse_logical_disks(&o.stdout),
+        Ok(o) => {
+            tracing::warn!("espace disque : {}", o.combined().trim());
+            vec![]
+        }
+        Err(e) => {
+            tracing::warn!("espace disque : {e:#}");
+            vec![]
+        }
+    }
+}
+
+/// Sortie JSON de `Win32_LogicalDisk` : un objet (un seul disque) ou un tableau.
+pub fn parse_logical_disks(json: &str) -> Vec<DiskUsage> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct D {
+        #[serde(rename = "DeviceID")]
+        device_id: String,
+        size: Option<u64>,
+        free_space: Option<u64>,
+    }
+    let v: Vec<D> = match serde_json::from_str::<serde_json::Value>(json.trim()) {
+        Ok(serde_json::Value::Array(a)) => a
+            .into_iter()
+            .filter_map(|x| serde_json::from_value(x).ok())
+            .collect(),
+        Ok(x @ serde_json::Value::Object(_)) => {
+            serde_json::from_value(x).ok().into_iter().collect()
+        }
+        _ => vec![],
+    };
+    v.into_iter()
+        .filter_map(|d| {
+            Some(DiskUsage {
+                mount: d.device_id,
+                total_bytes: d.size?,
+                free_bytes: d.free_space?,
+            })
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -268,15 +470,34 @@ struct WuResult {
 }
 
 /// Retourne (appliquées, en échec, redémarrage requis).
-pub async fn upgrade(paths: &Paths, eligible: &[AvailableUpdate], log: &mut String) -> Result<(Vec<String>, Vec<String>, bool)> {
+pub async fn upgrade(
+    paths: &Paths,
+    eligible: &[AvailableUpdate],
+    log: &mut String,
+) -> Result<(Vec<String>, Vec<String>, bool)> {
     let mut applied = vec![];
     let mut failed = vec![];
     let mut reboot = false;
 
-    let wu_ids: Vec<&str> = eligible.iter().filter(|u| u.source == PackageSource::WindowsUpdate).map(|u| u.id.as_str()).collect();
+    let wu_ids: Vec<&str> = eligible
+        .iter()
+        .filter(|u| u.source == PackageSource::WindowsUpdate)
+        .map(|u| u.id.as_str())
+        .collect();
     if !wu_ids.is_empty() {
-        log.push_str(&format!("== Windows Update : {} mise(s) à jour ==\n", wu_ids.len()));
-        match run_ps(paths, "wu_install", WU_INSTALL, &serde_json::json!({ "ids": wu_ids }), Duration::from_secs(4 * 3600)).await {
+        log.push_str(&format!(
+            "== Windows Update : {} mise(s) à jour ==\n",
+            wu_ids.len()
+        ));
+        match run_ps(
+            paths,
+            "wu_install",
+            WU_INSTALL,
+            &serde_json::json!({ "ids": wu_ids }),
+            Duration::from_secs(4 * 3600),
+        )
+        .await
+        {
             Ok((l, j)) => {
                 log.push_str(&l);
                 let r: WuInstall = serde_json::from_value(j)?;
@@ -296,7 +517,10 @@ pub async fn upgrade(paths: &Paths, eligible: &[AvailableUpdate], log: &mut Stri
         }
     }
 
-    let wg: Vec<&AvailableUpdate> = eligible.iter().filter(|u| u.source == PackageSource::Winget).collect();
+    let wg: Vec<&AvailableUpdate> = eligible
+        .iter()
+        .filter(|u| u.source == PackageSource::Winget)
+        .collect();
     if !wg.is_empty() {
         log.push_str(&format!("== winget : {} application(s) ==\n", wg.len()));
         match winget_path() {
@@ -306,12 +530,22 @@ pub async fn upgrade(paths: &Paths, eligible: &[AvailableUpdate], log: &mut Stri
             }
             Some(w) => {
                 for u in wg {
-                    log.push_str(&format!("$ winget upgrade --id {} --exact --silent\n", u.id));
+                    log.push_str(&format!(
+                        "$ winget upgrade --id {} --exact --silent\n",
+                        u.id
+                    ));
                     let out = run(
                         &w.to_string_lossy(),
                         &[
-                            "upgrade", "--id", &u.id, "--exact", "--silent", "--include-unknown",
-                            "--accept-package-agreements", "--accept-source-agreements", "--disable-interactivity",
+                            "upgrade",
+                            "--id",
+                            &u.id,
+                            "--exact",
+                            "--silent",
+                            "--include-unknown",
+                            "--accept-package-agreements",
+                            "--accept-source-agreements",
+                            "--disable-interactivity",
                         ],
                         &[],
                         Duration::from_secs(3600),
@@ -320,7 +554,14 @@ pub async fn upgrade(paths: &Paths, eligible: &[AvailableUpdate], log: &mut Stri
                     match out {
                         Ok(o) => {
                             let text = o.combined();
-                            log.push_str(&text.lines().map(|l| l.rsplit('\r').next().unwrap_or(l)).filter(|l| !l.trim().is_empty()).collect::<Vec<_>>().join("\n"));
+                            log.push_str(
+                                &text
+                                    .lines()
+                                    .map(|l| l.rsplit('\r').next().unwrap_or(l))
+                                    .filter(|l| !l.trim().is_empty())
+                                    .collect::<Vec<_>>()
+                                    .join("\n"),
+                            );
                             log.push('\n');
                             // 0x8A150109 = redémarrage requis pour terminer
                             if o.code == 0 || o.code as u32 == 0x8A15_0109 {
@@ -348,7 +589,15 @@ pub async fn schedule_reboot(log: &mut String) -> Result<()> {
     let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
     let out = run(
         &format!(r"{root}\System32\shutdown.exe"),
-        &["/r", "/t", "60", "/d", "p:2:17", "/c", "Homeostat : redemarrage apres mises a jour"],
+        &[
+            "/r",
+            "/t",
+            "60",
+            "/d",
+            "p:2:17",
+            "/c",
+            "Homeostat : redemarrage apres mises a jour",
+        ],
         &[],
         Duration::from_secs(30),
     )

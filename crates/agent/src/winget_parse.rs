@@ -37,7 +37,10 @@ fn clean_line(l: &str) -> String {
 /// les paquets « à cibler explicitement », ignorés).
 pub fn parse_upgrade_table(output: &str) -> Vec<WingetRow> {
     let lines: Vec<String> = output.lines().map(clean_line).collect();
-    let Some(sep) = lines.iter().position(|l| l.trim().len() > 10 && l.trim().chars().all(|c| c == '-')) else {
+    let Some(sep) = lines
+        .iter()
+        .position(|l| l.trim().len() > 10 && l.trim().chars().all(|c| c == '-'))
+    else {
         return vec![];
     };
     if sep == 0 {
@@ -64,7 +67,11 @@ pub fn parse_upgrade_table(output: &str) -> Vec<WingetRow> {
         }
         let col = |i: usize| -> String {
             let s = starts[i];
-            let e = starts.get(i + 1).copied().unwrap_or(chars.len()).min(chars.len());
+            let e = starts
+                .get(i + 1)
+                .copied()
+                .unwrap_or(chars.len())
+                .min(chars.len());
             if s >= chars.len() {
                 return String::new();
             }
@@ -75,7 +82,11 @@ pub fn parse_upgrade_table(output: &str) -> Vec<WingetRow> {
             id: col(1),
             version: col(2),
             available: col(3),
-            source: if starts.len() > 4 { col(4) } else { String::new() },
+            source: if starts.len() > 4 {
+                col(4)
+            } else {
+                String::new()
+            },
         };
         if row.id.is_empty() || row.id.contains(' ') {
             break;
@@ -122,6 +133,8 @@ Notepad++ (64-bit x64) Notepad++.Notepad++   8.6.2     8.7.1       winget
 
     #[test]
     fn parse_none() {
-        assert!(parse_upgrade_table("No installed package found matching input criteria.").is_empty());
+        assert!(
+            parse_upgrade_table("No installed package found matching input criteria.").is_empty()
+        );
     }
 }

@@ -32,6 +32,7 @@ pub struct Collected {
     pub warnings: Vec<String>,
     /// Liste des MAJ non rafraîchie ou incomplète (voir `Inventory::update_error`).
     pub update_error: Option<String>,
+    pub disks: Vec<DiskUsage>,
 }
 
 /// Bilan d'un patch, connu même quand il échoue en cours de route.
@@ -66,11 +67,23 @@ pub async fn collect(paths: &Paths, refresh: bool) -> Result<Collected> {
 
 /// Applique les mises à jour. `job` nomme l'unité systemd du patch (Debian).
 #[allow(unused_variables)]
-pub async fn apply(paths: &Paths, eligible: &[AvailableUpdate], full: bool, job: i64, log: &mut String) -> ApplyOutcome {
+pub async fn apply(
+    paths: &Paths,
+    eligible: &[AvailableUpdate],
+    full: bool,
+    job: i64,
+    log: &mut String,
+) -> ApplyOutcome {
     #[cfg(windows)]
     {
         match windows::upgrade(paths, eligible, log).await {
-            Ok((applied, failed, reboot_required)) => ApplyOutcome { applied, failed, removed: vec![], reboot_required, error: None },
+            Ok((applied, failed, reboot_required)) => ApplyOutcome {
+                applied,
+                failed,
+                removed: vec![],
+                reboot_required,
+                error: None,
+            },
             Err(e) => ApplyOutcome {
                 failed: eligible.iter().map(|u| u.id.clone()).collect(),
                 error: Some(format!("{e:#}")),
@@ -94,12 +107,36 @@ pub async fn apply(paths: &Paths, eligible: &[AvailableUpdate], full: bool, job:
     }
 }
 
-/// Réparation du système de paquets : (paquets supprimés ou à supprimer, erreur).
+/// Nettoyage après un patch réussi (Debian : `apt-get autoremove`) : paquets supprimés.
 #[allow(unused_variables, clippy::ptr_arg)]
-pub async fn repair(paths: &Paths, apply: bool, allow_remove: &[String], job: i64, log: &mut String) -> (Vec<String>, Option<String>) {
+pub async fn autoremove(paths: &Paths, job: i64, log: &mut String) -> Result<Vec<String>> {
     #[cfg(windows)]
     {
-        (vec![], Some("réparation non prise en charge sous Windows".into()))
+        log.push_str("Nettoyage après patch : sans objet sous Windows.\n");
+        Ok(vec![])
+    }
+    #[cfg(not(windows))]
+    {
+        let ctx = linux::UnitCtx::new(job, "patch", &paths.tmp());
+        linux::autoremove(Some(&ctx), log).await
+    }
+}
+
+/// Réparation du système de paquets : (paquets supprimés ou à supprimer, erreur).
+#[allow(unused_variables, clippy::ptr_arg)]
+pub async fn repair(
+    paths: &Paths,
+    apply: bool,
+    allow_remove: &[String],
+    job: i64,
+    log: &mut String,
+) -> (Vec<String>, Option<String>) {
+    #[cfg(windows)]
+    {
+        (
+            vec![],
+            Some("réparation non prise en charge sous Windows".into()),
+        )
     }
     #[cfg(not(windows))]
     {
@@ -177,7 +214,11 @@ pub async fn schedule_reboot(log: &mut String) -> Result<()> {
 }
 
 #[derive(Parser)]
-#[command(name = "homeostat-agent", version, about = "Agent Homeostat (inventaire + patch)")]
+#[command(
+    name = "homeostat-agent",
+    version,
+    about = "Agent Homeostat (inventaire + patch)"
+)]
 struct Cli {
     /// Fichier de configuration.
     #[arg(short, long, env = "HOMEOSTAT_AGENT_CONFIG")]
@@ -248,9 +289,14 @@ pub fn init_logging(paths: &Paths, level: &str, stdout: bool) -> Option<WorkerGu
     match file {
         Some(f) => {
             let (nb, guard) = tracing_appender::non_blocking(f);
-            let file_layer = fmt::layer().with_ansi(false).with_target(false).with_writer(nb);
+            let file_layer = fmt::layer()
+                .with_ansi(false)
+                .with_target(false)
+                .with_writer(nb);
             if stdout {
-                reg.with(file_layer).with(fmt::layer().with_target(false)).init();
+                reg.with(file_layer)
+                    .with(fmt::layer().with_target(false))
+                    .init();
             } else {
                 reg.with(file_layer).init();
             }
@@ -317,7 +363,12 @@ fn main() -> Result<()> {
                 }
                 Ok(())
             }
-            Cmd::Enroll { server, token, ca_fingerprint, force } => {
+            Cmd::Enroll {
+                server,
+                token,
+                ca_fingerprint,
+                force,
+            } => {
                 if paths.is_enrolled() && !force {
                     anyhow::bail!("agent déjà enrôlé (utilisez --force pour réenrôler)");
                 }
@@ -325,7 +376,9 @@ fn main() -> Result<()> {
                 cfg.server_url = server;
                 cfg.enroll_token = Some(token);
                 cfg.ca_fingerprint = ca_fingerprint;
-                let id = client::enroll(&mut cfg, &paths, current_os()).await.context("enrôlement")?;
+                let id = client::enroll(&mut cfg, &paths, current_os())
+                    .await
+                    .context("enrôlement")?;
                 println!("Agent enrôlé (hôte {id}). Démarrez le service homeostat-agent.");
                 Ok(())
             }
@@ -344,6 +397,7 @@ fn main() -> Result<()> {
                     warnings: c.warnings,
                     update_error: c.update_error,
                     refreshed: refresh || cfg!(windows),
+                    disks: c.disks,
                 };
                 println!("{}", serde_json::to_string_pretty(&inv)?);
                 Ok(())
@@ -352,8 +406,18 @@ fn main() -> Result<()> {
                 let cfg = AgentConfig::load(&paths.config).unwrap_or_default();
                 println!("Version        : {}", client::AGENT_VERSION);
                 println!("Configuration  : {}", paths.config.display());
-                println!("Serveur        : {}", if cfg.server_url.is_empty() { "(non configuré)" } else { &cfg.server_url });
-                println!("Enrôlé         : {}", if paths.is_enrolled() { "oui" } else { "non" });
+                println!(
+                    "Serveur        : {}",
+                    if cfg.server_url.is_empty() {
+                        "(non configuré)"
+                    } else {
+                        &cfg.server_url
+                    }
+                );
+                println!(
+                    "Enrôlé         : {}",
+                    if paths.is_enrolled() { "oui" } else { "non" }
+                );
                 if let Ok(id) = std::fs::read_to_string(paths.host_id()) {
                     println!("ID hôte        : {}", id.trim());
                 }

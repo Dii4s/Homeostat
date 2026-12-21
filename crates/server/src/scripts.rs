@@ -14,8 +14,24 @@ pub const INSTALL_PS1: &str = include_str!("../../../packaging/scripts/install-a
 
 pub fn public_routes() -> Router<Shared> {
     Router::new()
-        .route("/install.sh", get(|| async { ([(header::CONTENT_TYPE, "text/x-shellscript; charset=utf-8")], INSTALL_SH) }))
-        .route("/install.ps1", get(|| async { ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], INSTALL_PS1) }))
+        .route(
+            "/install.sh",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/x-shellscript; charset=utf-8")],
+                    INSTALL_SH,
+                )
+            }),
+        )
+        .route(
+            "/install.ps1",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+                    INSTALL_PS1,
+                )
+            }),
+        )
         .route("/downloads/{file}", get(download))
         .route("/api/v1/downloads", get(list))
 }
@@ -27,11 +43,16 @@ pub struct DownloadEntry {
 }
 
 pub fn list_downloads(st: &AppState) -> Vec<DownloadEntry> {
-    let Ok(rd) = std::fs::read_dir(&st.cfg.server.downloads_dir) else { return vec![] };
+    let Ok(rd) = std::fs::read_dir(&st.cfg.server.downloads_dir) else {
+        return vec![];
+    };
     let mut v: Vec<DownloadEntry> = rd
         .filter_map(|e| e.ok())
         .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
-        .map(|e| DownloadEntry { name: e.file_name().to_string_lossy().into_owned(), size: e.metadata().map(|m| m.len()).unwrap_or(0) })
+        .map(|e| DownloadEntry {
+            name: e.file_name().to_string_lossy().into_owned(),
+            size: e.metadata().map(|m| m.len()).unwrap_or(0),
+        })
         .collect();
     v.sort_by(|a, b| a.name.cmp(&b.name));
     v
@@ -41,17 +62,27 @@ async fn list(State(st): State<Shared>) -> Json<Vec<DownloadEntry>> {
     Json(list_downloads(&st))
 }
 
-async fn download(State(st): State<Shared>, Path(file): Path<String>) -> ApiResult<impl IntoResponse> {
+async fn download(
+    State(st): State<Shared>,
+    Path(file): Path<String>,
+) -> ApiResult<impl IntoResponse> {
     if file.contains('/') || file.contains('\\') || file.starts_with('.') {
         return Err(ApiError::bad("nom de fichier invalide"));
     }
     let path = st.cfg.server.downloads_dir.join(&file);
-    let data = tokio::fs::read(&path).await.map_err(|_| ApiError::not_found())?;
-    let mime = mime_guess::from_path(&path).first_or_octet_stream().to_string();
+    let data = tokio::fs::read(&path)
+        .await
+        .map_err(|_| ApiError::not_found())?;
+    let mime = mime_guess::from_path(&path)
+        .first_or_octet_stream()
+        .to_string();
     Ok((
         [
             (header::CONTENT_TYPE, mime),
-            (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{file}\"")),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{file}\""),
+            ),
         ],
         data,
     ))
@@ -77,8 +108,13 @@ pub fn install_commands(st: &AppState, token: &str) -> InstallCommands {
     let windows = format!(
         "$fp='{thumb}'; [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; \
 [Net.ServicePointManager]::ServerCertificateValidationCallback={{param($s,$c,$h,$e) (-join ([Security.Cryptography.SHA256]::Create().ComputeHash($c.GetRawCertData())|ForEach-Object {{$_.ToString('X2')}})) -eq $fp}}; \
-iex ((New-Object Net.WebClient).DownloadString('{url}/install.ps1')); \
+$wc=New-Object Net.WebClient; $wc.Encoding=[Text.Encoding]::UTF8; iex $wc.DownloadString('{url}/install.ps1'); \
 Install-HomeostatAgent -Server '{url}' -Token '{token}' -CaFingerprint '{ca}'"
     );
-    InstallCommands { debian, windows, server_url: url, ca_fingerprint: ca.clone() }
+    InstallCommands {
+        debian,
+        windows,
+        server_url: url,
+        ca_fingerprint: ca.clone(),
+    }
 }

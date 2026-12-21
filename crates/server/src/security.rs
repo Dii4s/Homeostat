@@ -29,14 +29,22 @@ pub struct Limiter {
 
 impl Limiter {
     pub fn new(max: u32, window: Duration, lock: Duration) -> Self {
-        Self { max: max.max(1), window, lock, map: Mutex::new(HashMap::new()) }
+        Self {
+            max: max.max(1),
+            window,
+            lock,
+            map: Mutex::new(HashMap::new()),
+        }
     }
 
     /// `Some(secondes restantes)` si la clé est bloquée.
     pub fn blocked(&self, key: &str) -> Option<u64> {
         let now = Instant::now();
         let map = self.map.lock().unwrap();
-        map.get(key).and_then(|e| e.locked_until).filter(|t| *t > now).map(|t| (t - now).as_secs().max(1))
+        map.get(key)
+            .and_then(|e| e.locked_until)
+            .filter(|t| *t > now)
+            .map(|t| (t - now).as_secs().max(1))
     }
 
     /// Enregistre un échec ; renvoie `true` si la clé vient d'être bloquée.
@@ -46,9 +54,16 @@ impl Limiter {
         if map.len() > 50_000 {
             // Protection mémoire : purge des entrées expirées.
             let w = self.window;
-            map.retain(|_, e| now.duration_since(e.window_start) < w || e.locked_until.map(|t| t > now).unwrap_or(false));
+            map.retain(|_, e| {
+                now.duration_since(e.window_start) < w
+                    || e.locked_until.map(|t| t > now).unwrap_or(false)
+            });
         }
-        let e = map.entry(key.to_string()).or_insert(Entry { failures: 0, window_start: now, locked_until: None });
+        let e = map.entry(key.to_string()).or_insert(Entry {
+            failures: 0,
+            window_start: now,
+            locked_until: None,
+        });
         if now.duration_since(e.window_start) > self.window {
             e.failures = 0;
             e.window_start = now;
@@ -71,10 +86,10 @@ impl Limiter {
     pub fn purge(&self) {
         let now = Instant::now();
         let w = self.window;
-        self.map
-            .lock()
-            .unwrap()
-            .retain(|_, e| now.duration_since(e.window_start) < w || e.locked_until.map(|t| t > now).unwrap_or(false));
+        self.map.lock().unwrap().retain(|_, e| {
+            now.duration_since(e.window_start) < w
+                || e.locked_until.map(|t| t > now).unwrap_or(false)
+        });
     }
 }
 
@@ -124,7 +139,9 @@ impl TrustedProxies {
             let s = s.trim();
             let net = match s.parse::<IpNet>() {
                 Ok(n) => n,
-                Err(_) => IpNet::from(s.parse::<IpAddr>().map_err(|_| anyhow::anyhow!("web.trusted_proxies : « {s} » n'est ni une IP ni un CIDR"))?),
+                Err(_) => IpNet::from(s.parse::<IpAddr>().map_err(|_| {
+                    anyhow::anyhow!("web.trusted_proxies : « {s} » n'est ni une IP ni un CIDR")
+                })?),
             };
             v.push(net);
         }
@@ -156,15 +173,27 @@ impl TrustedProxies {
             .filter_map(|s| s.trim().parse::<IpAddr>().ok())
             .map(canonical)
             .collect();
-        chain.into_iter().rev().find(|ip| !self.contains(*ip)).unwrap_or(peer)
+        chain
+            .into_iter()
+            .rev()
+            .find(|ip| !self.contains(*ip))
+            .unwrap_or(peer)
     }
 
     /// En-tête X-Forwarded-* utilisable seulement si la connexion vient d'un proxy de confiance.
-    pub fn forwarded<'a>(&self, peer: SocketAddr, headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    pub fn forwarded<'a>(
+        &self,
+        peer: SocketAddr,
+        headers: &'a HeaderMap,
+        name: &str,
+    ) -> Option<&'a str> {
         if !self.contains(peer.ip()) {
             return None;
         }
-        headers.get(name).and_then(|v| v.to_str().ok()).map(|v| v.split(',').next().unwrap_or(v).trim())
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(|v| v.split(',').next().unwrap_or(v).trim())
     }
 }
 
@@ -186,7 +215,9 @@ pub const MIN_PASSWORD_LEN: usize = 12;
 /// pas dans la liste des mots de passe les plus courants.
 pub fn password_problem(pw: &str, username: &str) -> Option<String> {
     if pw.chars().count() < MIN_PASSWORD_LEN {
-        return Some(format!("le mot de passe doit contenir au moins {MIN_PASSWORD_LEN} caractères"));
+        return Some(format!(
+            "le mot de passe doit contenir au moins {MIN_PASSWORD_LEN} caractères"
+        ));
     }
     if pw.chars().count() > 256 {
         return Some("mot de passe trop long (256 caractères maximum)".into());
@@ -203,11 +234,24 @@ pub fn password_problem(pw: &str, username: &str) -> Option<String> {
         return Some("le mot de passe est trop répétitif".into());
     }
     const COMMON: &[&str] = &[
-        "password", "motdepasse", "azerty", "qwerty", "123456", "admin", "homeostat", "changeme", "changeMoi", "welcome",
-        "letmein", "bonjour", "soleil",
+        "password",
+        "motdepasse",
+        "azerty",
+        "qwerty",
+        "123456",
+        "admin",
+        "homeostat",
+        "changeme",
+        "changeMoi",
+        "welcome",
+        "letmein",
+        "bonjour",
+        "soleil",
     ];
     let stripped: String = lower.chars().filter(|c| c.is_alphabetic()).collect();
-    if COMMON.iter().any(|c| stripped == c.to_lowercase() || lower.starts_with(&c.to_lowercase()) && lower.len() < 16) {
+    if COMMON.iter().any(|c| {
+        stripped == c.to_lowercase() || lower.starts_with(&c.to_lowercase()) && lower.len() < 16
+    }) {
         return Some("mot de passe trop courant".into());
     }
     None
@@ -237,10 +281,16 @@ mod tests {
         h.insert("x-forwarded-for", "203.0.113.9, 10.1.1.1".parse().unwrap());
         // Connexion directe d'un client non fiable : XFF ignoré.
         let direct: SocketAddr = "198.51.100.7:5000".parse().unwrap();
-        assert_eq!(t.client_ip(direct, &h), "198.51.100.7".parse::<IpAddr>().unwrap());
+        assert_eq!(
+            t.client_ip(direct, &h),
+            "198.51.100.7".parse::<IpAddr>().unwrap()
+        );
         // Via proxy de confiance : première IP non fiable en partant de la droite.
         let proxy: SocketAddr = "10.2.2.2:5000".parse().unwrap();
-        assert_eq!(t.client_ip(proxy, &h), "203.0.113.9".parse::<IpAddr>().unwrap());
+        assert_eq!(
+            t.client_ip(proxy, &h),
+            "203.0.113.9".parse::<IpAddr>().unwrap()
+        );
         let mapped: SocketAddr = "[::ffff:192.168.1.5]:443".parse().unwrap();
         assert!(t.contains(mapped.ip()));
         assert!(TrustedProxies::parse(&["nope".into()]).is_err());

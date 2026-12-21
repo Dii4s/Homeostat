@@ -294,7 +294,7 @@ async function pageDashboard() {
       <div class="grid kpis">
         <a class="kpi accent" href="#/hosts"><div class="label">Hosts</div><div class="value">${d.hosts_total}</div><div class="hint">${d.by_os.debian || 0} Debian · ${d.by_os.windows || 0} Windows</div></a>
         <a class="kpi ok" href="#/hosts?state=online"><div class="label">En ligne</div><div class="value">${d.hosts_online}</div><div class="hint">${d.hosts_offline} hors ligne · ${d.hosts_pending} en attente</div></a>
-        <a class="kpi err" href="#/hosts?state=error"><div class="label">Hosts en erreur</div><div class="value">${d.hosts_error}</div><div class="hint">dernier patch en échec</div></a>
+        <a class="kpi err" href="#/hosts?state=error"><div class="label">Hosts en erreur</div><div class="value">${d.hosts_error}</div><div class="hint">dernier patch en échec${d.hosts_disk_low ? ` · <b>${d.hosts_disk_low} disque(s) presque plein(s)</b>` : ''}</div></a>
         <div class="kpi warn"><div class="label">MAJ en attente</div><div class="value">${d.updates_pending}</div><div class="hint">${d.updates_security} de sécurité · ${d.hosts_with_updates} host(s)</div></div>
         <div class="kpi ok"><div class="label">MAJ effectuées (30 j)</div><div class="value">${d.updates_applied_30d}</div><div class="hint">${d.updates_applied_total} au total · ${d.patch_jobs_30d} patch(s)</div></div>
         <div class="kpi"><div class="label">Redémarrage requis</div><div class="value">${d.hosts_reboot_required}</div><div class="hint">${d.jobs_failed_7d} job(s) en échec (7 j)</div></div>
@@ -373,7 +373,7 @@ async function pageHosts() {
         <td><b>${esc(h.name)}</b><div class="small muted">${esc(h.hostname || '')} ${esc(JSON.parse(h.ip_addresses || '[]').slice(0, 2).join(', '))}</div></td>
         <td>${osIcon(h.os)}<div class="small muted">${esc(h.os_name || '')}</div></td>
         <td>${esc(h.group_name || '—')}</td>
-        <td>${statePill(h.state)}${h.active_jobs ? ' <span class="pill accent nodot"><span class="spin"></span>job</span>' : ''}</td>
+        <td>${statePill(h.state)}${h.active_jobs ? ' <span class="pill accent nodot"><span class="spin"></span>job</span>' : ''}${h.disk_alerts && h.disk_alerts.length ? ` <span class="pill warn nodot" title="${esc(h.disk_alerts.join(' ; '))}">disque</span>` : ''}</td>
         <td class="num">${h.status !== 'active' || !h.last_inventory_at ? '<span class="muted">—</span>' : h.pending_updates ? `<span class="badge warn">${h.pending_updates}</span>` : '<span class="badge ok">0</span>'}
           ${h.security_updates ? `<span class="badge err" title="dont sécurité">${h.security_updates}</span>` : ''}</td>
         <td>${h.reboot_required ? '<span class="pill warn">requis</span>' : '—'}</td>
@@ -445,6 +445,16 @@ function addHostModal(onDone) {
   };
 }
 
+const fmtBytes = (b) => (b >= 10 * 2 ** 30 ? `${Math.round(b / 2 ** 30)} Gio` : b >= 2 ** 30 ? `${(b / 2 ** 30).toFixed(1)} Gio` : `${Math.round(b / 2 ** 20)} Mio`);
+function diskList(h) {
+  const d = JSON.parse(h.disks || '[]');
+  if (!d.length) return '—';
+  return d.map((x) => {
+    const low = (h.disk_alerts || []).some((a) => a.startsWith(x.mount + ' :'));
+    return `<span class="${low ? 'pill warn nodot' : ''}"><span class="mono">${esc(x.mount)}</span> ${fmtBytes(x.free_bytes)} / ${fmtBytes(x.total_bytes)}</span>`;
+  }).join(' &nbsp; ');
+}
+
 async function pageHost(id) {
   await loadGroups();
   let tab = sessionStorage.getItem('hostTab') || 'updates';
@@ -464,6 +474,7 @@ async function pageHost(id) {
           <button class="btn danger" id="del">Supprimer</button>` : ''}</div></div>
       ${h.last_patch_status === 'failed' ? `<div class="alert error"><b>Dernier patch en échec</b> (${fmtDate(h.last_patch_at)}) : ${esc(h.last_patch_error || '')}</div>` : ''}
       ${h.update_error ? `<div class="alert error"><b>Liste des mises à jour non rafraîchie depuis le ${fmtDate(h.update_error_since)}</b> — dernière liste connue affichée.<br>${esc(h.update_error)}</div>` : ''}
+      ${h.disk_alerts && h.disk_alerts.length ? `<div class="alert warn"><b>Disque presque plein</b> — un patch risque d'échouer faute de place :<br>${h.disk_alerts.map(esc).join('<br>')}</div>` : ''}
       ${warns.length ? `<div class="alert warn">${warns.map(esc).join('<br>')}</div>` : ''}
       ${h.status === 'pending' ? '<div class="alert warn">Agent pas encore enrôlé : exécutez la commande d\'installation sur la machine.</div>' : ''}
       <div class="grid two">
@@ -476,6 +487,7 @@ async function pageHost(id) {
           <dt>Dernier contact</dt><dd>${ago(h.last_seen)} <span class="muted small">${fmtDate(h.last_seen)}</span></dd>
           <dt>Dernier inventaire</dt><dd>${fmtDate(h.last_inventory_at)}</dd>
           <dt>Redémarrage requis</dt><dd>${h.reboot_required ? '<span class="pill warn">oui</span>' : 'non'}</dd>
+          <dt>Espace libre</dt><dd>${diskList(h)}</dd>
           <dt>Groupe</dt><dd>${can('operator') ? `<select id="grp">${groupOptions(h.group_id)}</select>` : esc(h.group_name || '—')}</dd>
         </dl></div>
         <div class="panel"><h3>Politique de mise à jour</h3>
@@ -483,13 +495,14 @@ async function pageHost(id) {
           <p class="small muted">Source : ${policy_source === 'host' ? 'spécifique à ce host' : policy_source === 'group' ? 'héritée du groupe' : 'politique globale'}
             ${next_run ? `<br>Prochaine exécution : <b>${fmtDate(next_run)}</b>` : ''}
             <br>Redémarrage : ${{ never: 'jamais', if_required: 'si nécessaire', always: 'toujours' }[policy.reboot]}
+            ${h.os === 'debian' ? `<br>Nettoyage après patch : ${policy.autoremove ? 'oui (apt-get autoremove)' : 'non'}` : ''}
             <br>Bannies : ${blockedList(policy.blocked).length ? blockedList(policy.blocked).map((b) => `<span class="pill nodot">${esc(BLOCK_LABEL[b] || b)}</span>`).join(' ') : '<span class="muted">aucune catégorie</span>'}
             ${policy.exclusions ? `<br>Exclusions : <span class="mono">${esc(policy.exclusions)}</span>` : ''}</p>
           <label>Notes<textarea id="notes" ${can('operator') ? '' : 'disabled'}>${esc(h.notes)}</textarea></label>
         </div>
       </div>
       <div class="tabs">
-        <button data-tab="updates">Mises à jour (${h.pending_updates}${h.banned_updates ? ` + ${h.banned_updates} bannie${h.banned_updates > 1 ? 's' : ''}` : ''})</button>
+        <button data-tab="updates">Mises à jour (${h.pending_updates}${h.banned_updates ? ` + ${h.banned_updates} bannie${h.banned_updates > 1 ? 's' : ''}` : ''}${h.held_updates ? ` + ${h.held_updates} retenue${h.held_updates > 1 ? 's' : ''}` : ''})</button>
         <button data-tab="packages">Applications installées (${h.package_count})</button>
         <button data-tab="jobs">Historique</button>
         <button data-tab="policy">Politique</button>
@@ -530,11 +543,12 @@ async function pageHost(id) {
         <th>Mise à jour</th><th>Source</th><th>Version actuelle</th><th>Nouvelle version</th><th>Type</th>${op ? '<th></th>' : ''}</tr></thead><tbody>
         ${ups.map((u) => { const own = banOf(u); return `<tr class="${u.banned ? 'banned' : ''}">${op ? `<td>${u.banned ? '' : `<input type="checkbox" class="u-sel" value="${esc(u.id)}">`}</td>` : ''}
           <td><b>${esc(u.name)}</b>${u.kb ? ` <span class="muted small">${esc(u.kb)}</span>` : ''} ${cats(u)}
-            ${u.banned ? `<div class="small"><span class="pill err nodot">bannie</span> <span class="muted">${esc(u.banned)}</span></div>` : ''}</td>
+            ${u.held ? '<div class="small"><span class="pill warn nodot">retenue sur la machine</span> <span class="muted">apt-mark hold : jamais installée par Homeostat (<code>apt-mark unhold</code> sur la machine pour la libérer)</span></div>'
+              : u.banned ? `<div class="small"><span class="pill err nodot">bannie</span> <span class="muted">${esc(u.banned)}</span></div>` : ''}</td>
           <td>${SOURCE[u.source] || esc(u.source)}${u.origin ? `<div class="muted small">${esc(u.origin)}</div>` : ''}</td>
           <td class="mono">${esc(u.current_version || '')}</td><td class="mono">${esc(u.new_version || '')}</td>
           <td>${u.security ? `<span class="pill err">Sécurité${u.severity && u.source !== 'apt' ? ' · ' + esc(u.severity) : ''}</span>` : '<span class="pill">Standard</span>'}</td>
-          ${op ? `<td class="num">${own ? `<button class="btn small" data-unban="${own.id}">Autoriser</button>`
+          ${op ? `<td class="num">${u.held ? '' : own ? `<button class="btn small" data-unban="${own.id}">Autoriser</button>`
             : u.banned ? '' : `<button class="btn small" data-ban="${esc(banId(u))}" data-name="${esc(u.name)}">Bannir</button>`}</td>` : ''}</tr>`; }).join('')}
         </tbody></table></div></div>` : '<div class="panel empty">Aucune mise à jour en attente ✔</div>'}
         <div class="panel" style="margin-top:16px"><h3>Bannissements propres à ce host</h3>
@@ -573,7 +587,7 @@ async function pageHost(id) {
         const q = new URLSearchParams({ search: $('#p-q').value, source: $('#p-src').value });
         const ps = await api('GET', `/hosts/${id}/packages?${q}`);
         $('#p-list').innerHTML = ps.length ? `<table><thead><tr><th>Nom</th><th>Version</th><th>Éditeur / mainteneur</th><th>Arch.</th><th>Source</th></tr></thead><tbody>
-          ${ps.map((p) => `<tr><td><b>${esc(p.name)}</b></td><td class="mono">${esc(p.version)}</td><td class="small muted">${esc(p.publisher || '')}</td>
+          ${ps.map((p) => `<tr><td><b>${esc(p.name)}</b>${p.user ? ` <span class="pill warn nodot small" title="Installée pour ce seul utilisateur : non mise à jour par Homeostat (winget tourne en SYSTEM)">utilisateur ${esc(p.user)}</span>` : ''}</td><td class="mono">${esc(p.version)}</td><td class="small muted">${esc(p.publisher || '')}</td>
           <td class="small">${esc(p.arch || '')}</td><td class="small">${SOURCE[p.source] || esc(p.source)}</td></tr>`).join('')}</tbody></table>`
           : '<div class="empty">Aucune application (inventaire non reçu ?)</div>';
       };
@@ -662,6 +676,8 @@ function policyEditor(el, p, { save, reset, os, after }) {
         <option value="always" ${p.reboot === 'always' ? 'selected' : ''}>Toujours</option></select></label>
       <label>Scan d'inventaire (minutes)<input type="number" name="scan_interval" min="5" max="10080" value="${p.scan_interval}"></label>
     </div>
+    ${os === 'windows' ? '' : `<label class="inline"><input type="checkbox" name="autoremove" ${p.autoremove ? 'checked' : ''}><span>Nettoyer après un patch réussi
+      <br><span class="muted small">Debian : <code>apt-get autoremove</code> supprime les paquets devenus inutiles, dont les anciens noyaux (le noyau en cours et le plus récent sont toujours gardés).</span></span></label>`}
     <div style="font-weight:600;margin-bottom:6px">Sources concernées <span class="muted small">(aucune cochée = toutes)</span></div>
     <div class="checks">${srcOpts.map(([k, v]) => `<label class="inline"><input type="checkbox" name="src" value="${k}" ${srcs.includes(k) ? 'checked' : ''}>${v}</label>`).join('')}</div>
     <div style="font-weight:600;margin-bottom:6px">Catégories bannies <span class="muted small">(jamais installées, même en sélection manuelle)</span></div>
@@ -699,6 +715,7 @@ function policyEditor(el, p, { save, reset, os, after }) {
       blocked: [...$$('input[name=blk]:checked', f).map((c) => c.value), ...blocked.filter((b) => !$(`input[name=blk][value=${b}]`, f))],
       scan_interval: +f.scan_interval.value || 60,
       window_minutes: +f.window_minutes.value || 120,
+      autoremove: f.autoremove ? f.autoremove.checked : !!p.autoremove,
     };
     await run(() => save(body), 'Politique enregistrée');
     if (after) after();

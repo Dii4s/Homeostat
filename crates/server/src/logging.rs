@@ -44,7 +44,12 @@ pub fn init(cfg: &LogSection) -> anyhow::Result<Option<WorkerGuard>> {
         (Some((nb, guard)), false) => {
             registry
                 .with(stdout)
-                .with(fmt::layer().with_ansi(false).with_target(false).with_writer(nb))
+                .with(
+                    fmt::layer()
+                        .with_ansi(false)
+                        .with_target(false)
+                        .with_writer(nb),
+                )
                 .init();
             Ok(Some(guard))
         }
@@ -61,14 +66,23 @@ pub fn init(cfg: &LogSection) -> anyhow::Result<Option<WorkerGuard>> {
 
 /// Renvoie les `lines` dernières lignes du journal fichier le plus récent.
 pub fn tail(cfg: &LogSection, lines: usize) -> Vec<String> {
-    let Ok(rd) = std::fs::read_dir(&cfg.dir) else { return vec![] };
+    let Ok(rd) = std::fs::read_dir(&cfg.dir) else {
+        return vec![];
+    };
     let mut files: Vec<_> = rd
         .filter_map(|e| e.ok())
         .filter(|e| e.file_name().to_string_lossy().starts_with(LOG_PREFIX))
         .collect();
     files.sort_by_key(|e| e.file_name());
-    let Some(last) = files.last() else { return vec![] };
-    let Ok(content) = std::fs::read_to_string(last.path()) else { return vec![] };
+    let Some(last) = files.last() else {
+        return vec![];
+    };
+    let Ok(content) = std::fs::read_to_string(last.path()) else {
+        return vec![];
+    };
     let all: Vec<&str> = content.lines().collect();
-    all[all.len().saturating_sub(lines)..].iter().map(|s| s.to_string()).collect()
+    all[all.len().saturating_sub(lines)..]
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
 }

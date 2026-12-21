@@ -23,6 +23,9 @@ pub fn spawn(st: Shared) {
             if let Err(e) = evaluate_policies(&st).await {
                 tracing::error!("scheduler/policies: {e:#}");
             }
+            if let Err(e) = crate::health::check_presence(&st).await {
+                tracing::error!("scheduler/presence: {e:#}");
+            }
             if n.is_multiple_of(120) {
                 if let Err(e) = cleanup(&st).await {
                     tracing::error!("scheduler/cleanup: {e:#}");
@@ -57,7 +60,9 @@ async fn expire_jobs(st: &Shared) -> anyhow::Result<()> {
     }
     let n = policy::expire_windows(&st.db, None, now).await?;
     if n > 0 {
-        tracing::warn!("{n} patch(s) planifié(s) hors fenêtre de maintenance : reportés au prochain créneau");
+        tracing::warn!(
+            "{n} patch(s) planifié(s) hors fenêtre de maintenance : reportés au prochain créneau"
+        );
     }
     // Patchs automatiques restés en file plus de 24 h (hôte éteint) : annulés.
     sqlx::query(
@@ -81,10 +86,11 @@ struct HostRow {
 
 async fn evaluate_policies(st: &Shared) -> anyhow::Result<()> {
     let now = Utc::now();
-    let hosts: Vec<HostRow> =
-        sqlx::query_as("SELECT id, name, group_id, last_schedule_slot FROM hosts WHERE status = 'active'")
-            .fetch_all(&st.db)
-            .await?;
+    let hosts: Vec<HostRow> = sqlx::query_as(
+        "SELECT id, name, group_id, last_schedule_slot FROM hosts WHERE status = 'active'",
+    )
+    .fetch_all(&st.db)
+    .await?;
 
     for h in hosts {
         let p = policy::effective(&st.db, &h.id, h.group_id).await?;
@@ -114,13 +120,32 @@ async fn evaluate_policies(st: &Shared) -> anyhow::Result<()> {
                 if recent_fail > 0 || recent_ok > 0 {
                     continue;
                 }
-                if policy::create_job(st, &h.id, &p.job_kind(&policy::host_bans(&st.db, &h.id).await?), "instant", "system").await.is_ok() {
-                    db::audit(&st.db, "system", "patch.instant", &h.name, format!("{pending} MAJ en attente")).await;
+                if policy::create_job(
+                    st,
+                    &h.id,
+                    &p.job_kind(&policy::host_bans(&st.db, &h.id).await?),
+                    "instant",
+                    "system",
+                )
+                .await
+                .is_ok()
+                {
+                    db::audit(
+                        &st.db,
+                        "system",
+                        "patch.instant",
+                        &h.name,
+                        format!("{pending} MAJ en attente"),
+                    )
+                    .await;
                 }
             }
             "scheduled" => {
                 // Rattrapage limité à la fenêtre de maintenance.
-                let Some(slot) = p.current_slot(now, SCHEDULE_WINDOW_MIN.min(p.window_minutes)) else { continue };
+                let Some(slot) = p.current_slot(now, SCHEDULE_WINDOW_MIN.min(p.window_minutes))
+                else {
+                    continue;
+                };
                 if h.last_schedule_slot.as_deref() == Some(slot.as_str()) {
                     continue;
                 }
@@ -131,9 +156,25 @@ async fn evaluate_policies(st: &Shared) -> anyhow::Result<()> {
                     .await?;
                 let kind = p.job_kind(&policy::host_bans(&st.db, &h.id).await?);
                 let not_after = now + Duration::minutes(p.window_minutes);
-                match policy::create_job_until(st, &h.id, &kind, "schedule", "system", Some(not_after)).await {
+                match policy::create_job_until(
+                    st,
+                    &h.id,
+                    &kind,
+                    "schedule",
+                    "system",
+                    Some(not_after),
+                )
+                .await
+                {
                     Ok(id) => {
-                        db::audit(&st.db, "system", "patch.schedule", &h.name, format!("créneau {slot} → job #{id}")).await
+                        db::audit(
+                            &st.db,
+                            "system",
+                            "patch.schedule",
+                            &h.name,
+                            format!("créneau {slot} → job #{id}"),
+                        )
+                        .await
                     }
                     Err(e) => tracing::info!(host = %h.name, "créneau {slot} ignoré: {}", e.1),
                 }
@@ -146,10 +187,15 @@ async fn evaluate_policies(st: &Shared) -> anyhow::Result<()> {
 
 async fn cleanup(st: &Shared) -> anyhow::Result<()> {
     let now = Utc::now();
-    sqlx::query("DELETE FROM sessions WHERE expires_at < ?").bind(db::now()).execute(&st.db).await?;
+    sqlx::query("DELETE FROM sessions WHERE expires_at < ?")
+        .bind(db::now())
+        .execute(&st.db)
+        .await?;
     if st.cfg.web.session_idle_minutes > 0 {
         sqlx::query("DELETE FROM sessions WHERE last_used < ?")
-            .bind(db::fmt(now - Duration::minutes(st.cfg.web.session_idle_minutes)))
+            .bind(db::fmt(
+                now - Duration::minutes(st.cfg.web.session_idle_minutes),
+            ))
             .execute(&st.db)
             .await?;
     }
@@ -159,10 +205,20 @@ async fn cleanup(st: &Shared) -> anyhow::Result<()> {
         .execute(&st.db)
         .await?;
     let limit = db::fmt(now - Duration::days(st.cfg.log.history_days as i64));
-    let j = sqlx::query("DELETE FROM jobs WHERE finished_at IS NOT NULL AND finished_at < ?").bind(&limit).execute(&st.db).await?;
-    let a = sqlx::query("DELETE FROM audit_log WHERE ts < ?").bind(&limit).execute(&st.db).await?;
+    let j = sqlx::query("DELETE FROM jobs WHERE finished_at IS NOT NULL AND finished_at < ?")
+        .bind(&limit)
+        .execute(&st.db)
+        .await?;
+    let a = sqlx::query("DELETE FROM audit_log WHERE ts < ?")
+        .bind(&limit)
+        .execute(&st.db)
+        .await?;
     if j.rows_affected() + a.rows_affected() > 0 {
-        tracing::info!(jobs = j.rows_affected(), audit = a.rows_affected(), "purge de l'historique");
+        tracing::info!(
+            jobs = j.rows_affected(),
+            audit = a.rows_affected(),
+            "purge de l'historique"
+        );
     }
     Ok(())
 }

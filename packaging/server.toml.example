@@ -53,13 +53,19 @@ job_timeout_minutes = 240
 cert_days = 365             # certificats agents, renouvelés automatiquement au dernier tiers
 retry_after_failure_minutes = 60
 max_connections = 20000     # ≈ 1 connexion long-poll par agent
+# Alerte « disque presque plein » (espace libre minimal, en Mio)
+disk_min_free_mb = 1024     # Linux : / et /var
+boot_min_free_mb = 200      # Linux : /boot
+windows_min_free_mb = 10240 # Windows : disques locaux
 
 [notify]
-# Webhook POST JSON {text, content, event, host, job_id, kind, applied}
+# Webhook POST JSON {text, content, event, host, ...}
 # Compatible Slack / Mattermost / Discord / n8n / Teams (Workflows)
+# Événements : job.success, job.failed, host.offline, host.online, host.disk_low
 webhook_url = ""
 on_failure = true
 on_success = false
+on_host_events = true       # hors ligne / de retour / disque presque plein
 
 # ----------------------------------------------------------------------------
 # Authentification

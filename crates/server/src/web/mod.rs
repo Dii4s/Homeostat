@@ -27,17 +27,33 @@ pub fn router(st: Shared) -> Router {
         .route("/dashboard", get(api::dashboard))
         .route("/hosts", get(api::list_hosts).post(api::create_host))
         .route("/hosts/bulk", post(api::bulk_action))
-        .route("/hosts/{id}", get(api::get_host).patch(api::update_host).delete(api::delete_host))
+        .route(
+            "/hosts/{id}",
+            get(api::get_host)
+                .patch(api::update_host)
+                .delete(api::delete_host),
+        )
         .route("/hosts/{id}/token", post(api::regen_token))
         .route("/hosts/{id}/packages", get(api::host_packages))
         .route("/hosts/{id}/updates", get(api::host_updates))
         .route("/hosts/{id}/actions", post(api::host_action))
         .route("/hosts/{id}/bans", get(api::list_bans).post(api::add_ban))
-        .route("/hosts/{id}/bans/{ban}", axum::routing::delete(api::delete_ban))
+        .route(
+            "/hosts/{id}/bans/{ban}",
+            axum::routing::delete(api::delete_ban),
+        )
         .route("/groups", get(api::list_groups).post(api::create_group))
-        .route("/groups/{id}", put(api::update_group).delete(api::delete_group))
+        .route(
+            "/groups/{id}",
+            put(api::update_group).delete(api::delete_group),
+        )
         .route("/policies", get(api::list_policies))
-        .route("/policies/{scope}/{id}", get(api::get_policy).put(api::put_policy).delete(api::delete_policy))
+        .route(
+            "/policies/{scope}/{id}",
+            get(api::get_policy)
+                .put(api::put_policy)
+                .delete(api::delete_policy),
+        )
         .route("/jobs", get(api::list_jobs))
         .route("/jobs/{id}", get(api::get_job))
         .route("/jobs/{id}/cancel", post(api::cancel_job))
@@ -46,9 +62,15 @@ pub fn router(st: Shared) -> Router {
         .route("/logs", get(api::server_logs))
         .route("/settings", get(api::settings))
         .route("/users", get(users::list).post(users::create))
-        .route("/users/{id}", axum::routing::patch(users::update).delete(users::delete))
+        .route(
+            "/users/{id}",
+            axum::routing::patch(users::update).delete(users::delete),
+        )
         // Réponses API jamais mises en cache (données sensibles, jeton CSRF).
-        .layer(SetResponseHeaderLayer::overriding(header::CACHE_CONTROL, HeaderValue::from_static("no-store")))
+        .layer(SetResponseHeaderLayer::overriding(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store"),
+        ))
         .layer(axum::extract::DefaultBodyLimit::max(1024 * 1024));
 
     let hsts = if st.cfg.web.tls != crate::config::WebTls::Off || st.cfg.secure_cookies() {
@@ -100,8 +122,19 @@ async fn static_handler(uri: Uri) -> Response {
     match Assets::get(path).or_else(|| Assets::get("index.html")) {
         Some(f) => {
             let mime = mime_guess::from_path(path).first_or(mime_guess::mime::TEXT_HTML);
-            let cache = if path.ends_with(".html") { "no-cache" } else { "public, max-age=300" };
-            ([(header::CONTENT_TYPE, mime.as_ref().to_string()), (header::CACHE_CONTROL, cache.to_string())], f.data).into_response()
+            let cache = if path.ends_with(".html") {
+                "no-cache"
+            } else {
+                "public, max-age=300"
+            };
+            (
+                [
+                    (header::CONTENT_TYPE, mime.as_ref().to_string()),
+                    (header::CACHE_CONTROL, cache.to_string()),
+                ],
+                f.data,
+            )
+                .into_response()
         }
         None => (StatusCode::NOT_FOUND, "not found").into_response(),
     }
