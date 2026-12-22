@@ -306,7 +306,7 @@ Toutes les charges utiles sont en JSON ; les types sont définis dans `crates/co
 |---|---|---|---|
 | GET | `/api/v1/ca` | aucune | PEM de la CA |
 | POST | `/api/v1/enroll` | jeton | `EnrollRequest{token, hostname, os, csr_pem, agent_version}` → `EnrollResponse{host_id, cert_pem, ca_pem}` ; **409** `{error, code:"already_enrolled", host_id}` si le jeton a déjà servi |
-| GET | `/api/v1/poll?wait=50` | mTLS | `PollResponse{jobs:[Job{id, kind, not_after?}], settings:{scan_interval_minutes, docker}}` — bloque jusqu'à 55 s s'il n'y a rien |
+| GET | `/api/v1/poll?wait=50&jobs=3,7` | mTLS | `PollResponse{jobs:[Job{id, kind, not_after?}], settings:{scan_interval_minutes, docker}}` — bloque jusqu'à 55 s s'il n'y a rien. `jobs` (agent ≥ 0.3.2) : jobs reçus et pas terminés, voir § 9 |
 | POST | `/api/v1/inventory` | mTLS | `Inventory{hostname, os, os_info, ip_addresses, packages[], updates[], reboot_required, agent_version, collected_at, warnings[], disks[]}` → 204 |
 | POST | `/api/v1/jobs/{id}/start` | mTLS | 204, ou **409** si le job a été annulé entre-temps |
 | POST | `/api/v1/jobs/{id}/progress` | mTLS | `JobProgress{at, text, step?, done, total}` → `ProgressAck{resync}` ; **409** si le job n'est plus en cours |
@@ -660,6 +660,9 @@ queued ──(long-poll)──▶ sent ──(/start)──▶ running ──(/r
   (« reporté au prochain créneau ») au lieu d'être lancé à son retour, par exemple en pleine journée.
 * Un job `running` bloqué peut être **abandonné** (opérateur) : il passe en échec et un nouveau patch
   redevient possible. L'agent peut encore être en train de patcher : vérifier l'état (inventaire, Réparer).
+* **Coupure de la machine** : l'agent écrit le job en cours et son état sur le disque (`fsync`) avant d'agir,
+  puis le reprend ou le met en échec à son retour. S'il l'a perdu, il ne l'annonce plus dans `/poll` : le
+  serveur met en échec tout job `running` non annoncé et démarré depuis plus d'une minute.
 * L'erreur affichée vient du champ dédié `JobResult.error` (et non de la dernière ligne du journal).
 
 * Un seul job **de chaque type** actif par host (doublon refusé : HTTP 409).
@@ -1164,6 +1167,7 @@ bloquée, et garde le fichier en place.
 * **0.3.0** : l'ordre n'a pas d'importance non plus. Les conteneurs demandent des agents 0.3.0 ; sur un
   agent plus ancien, l'onglet le dit et rien n'est envoyé.
 * **0.3.1** : les corrections de conteneurs, d'apt et de Windows Update sont dans l'agent, le mettre à jour aussi.
+* **0.3.2** : un job perdu n'est détecté qu'avec un serveur et un agent 0.3.2.
 
 ### Dépannage
 

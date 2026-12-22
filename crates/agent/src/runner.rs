@@ -1,12 +1,13 @@
 //! Boucles de l'agent : long-poll des jobs, scans périodiques, exécution.
 
 use crate::client::{Api, AGENT_VERSION};
-use crate::config::{AgentConfig, Paths};
+use crate::config::{write_private, AgentConfig, Paths};
 use crate::live::{self, Sent};
 use crate::{collect, current_os, sysinfo, DockerCache};
 use anyhow::Result;
 use chrono::Utc;
 use homeostat_common::*;
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -27,6 +28,8 @@ pub struct Agent {
     docker_cache: DockerCache,
     /// Dernière tentative de renouvellement (au plus une par heure).
     last_renewal: std::sync::Mutex<Option<std::time::Instant>>,
+    /// Jobs reçus dont le résultat n'est pas encore envoyé.
+    jobs: std::sync::Mutex<BTreeSet<i64>>,
 }
 
 impl Agent {
@@ -47,6 +50,7 @@ impl Agent {
             docker: AtomicBool::new(known.is_some_and(|s| s.docker)),
             docker_cache: Default::default(),
             last_renewal: std::sync::Mutex::new(None),
+            jobs: Default::default(),
         }))
     }
 
@@ -89,13 +93,21 @@ impl Agent {
         // repris d'abord ; son marqueur n'est retiré qu'une fois le résultat envoyé,
         // pour qu'un nouvel arrêt pendant la reprise la relance au démarrage suivant.
         let me = self.clone();
-        let interrupted = JobMarker::load(&self.paths);
+        let interrupted = JobMarker::left_over(&self.paths);
+        self.jobs
+            .lock()
+            .unwrap()
+            .extend(interrupted.iter().map(|m| m.id));
         tokio::spawn(async move {
             if let Some(m) = interrupted {
+                let id = m.id;
                 me.recover_interrupted_job(m).await;
+                me.jobs.lock().unwrap().remove(&id);
             }
             while let Some(job) = rx.recv().await {
+                let id = job.id;
                 me.execute(job).await;
+                me.jobs.lock().unwrap().remove(&id);
             }
         });
 
@@ -124,7 +136,8 @@ impl Agent {
         // Long-poll.
         let mut backoff = 5u64;
         loop {
-            match self.api().poll(50).await {
+            let known: Vec<i64> = self.jobs.lock().unwrap().iter().copied().collect();
+            match self.api().poll(50, &known).await {
                 Ok(resp) => {
                     backoff = 5;
                     if resp.settings.renew_cert {
@@ -133,6 +146,7 @@ impl Agent {
                     self.apply_settings(&resp.settings);
                     for job in resp.jobs {
                         tracing::info!(job = job.id, kind = ?job.kind, "job reçu");
+                        self.jobs.lock().unwrap().insert(job.id);
                         let _ = tx.send(job).await;
                     }
                 }
@@ -165,7 +179,7 @@ impl Agent {
             };
             let r = serde_json::to_vec(&known)
                 .map_err(anyhow::Error::from)
-                .and_then(|b| Ok(std::fs::write(self.paths.settings(), b)?));
+                .and_then(|b| write_private(&self.paths.settings(), &b));
             if let Err(e) = r {
                 tracing::warn!("réglages non enregistrés : {e:#}");
             }
@@ -833,11 +847,24 @@ impl JobMarker {
         paths.data.join("current-job.json")
     }
     pub fn save(&self, paths: &Paths) -> Result<()> {
-        std::fs::write(Self::path(paths), serde_json::to_vec(self)?)?;
-        Ok(())
+        write_private(&Self::path(paths), &serde_json::to_vec(self)?)
     }
     pub fn load(paths: &Paths) -> Option<JobMarker> {
         serde_json::from_slice(&std::fs::read(Self::path(paths)).ok()?).ok()
+    }
+    /// Job laissé par l'arrêt précédent. Un marqueur illisible (écrit par un agent antérieur à
+    /// 0.3.2, machine coupée) est retiré : le serveur clôt le job, que l'agent n'annonce plus.
+    fn left_over(paths: &Paths) -> Option<JobMarker> {
+        let m = Self::load(paths);
+        let path = Self::path(paths);
+        if m.is_none() && path.exists() {
+            tracing::warn!(
+                "{} est vide ou illisible : le job en cours à l'arrêt de la machine est perdu",
+                path.display()
+            );
+            Self::clear(paths);
+        }
+        m
     }
     pub fn clear(paths: &Paths) {
         let _ = std::fs::remove_file(Self::path(paths));
@@ -1012,6 +1039,11 @@ mod reboot_tests {
         )
         .unwrap();
         assert_eq!(JobMarker::load(&paths).unwrap().reboot, None);
+        assert_eq!(JobMarker::left_over(&paths).unwrap().id, 3);
+        // Retour 5, point U : marqueur vidé par une coupure.
+        std::fs::write(paths.data.join("current-job.json"), "").unwrap();
+        assert!(JobMarker::left_over(&paths).is_none());
+        assert!(!paths.data.join("current-job.json").exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

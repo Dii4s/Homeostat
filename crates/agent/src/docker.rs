@@ -1019,10 +1019,8 @@ pub async fn resume(
 }
 
 fn save(ctx: &UnitCtx, state: &State) {
-    let r = std::fs::create_dir_all(&ctx.dir)
-        .and_then(|_| std::fs::write(ctx.state(), serde_json::to_vec(state).unwrap_or_default()));
-    if let Err(e) = r {
-        tracing::warn!("état du job {} : {e}", ctx.unit);
+    if let Err(e) = linux::write_state(ctx, state) {
+        tracing::warn!("état du job {} : {e:#}", ctx.unit);
     }
 }
 

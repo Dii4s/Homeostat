@@ -459,6 +459,12 @@ struct JobState {
     allow_remove: Vec<String>,
 }
 
+/// État d'un job, relu à la reprise : il doit survivre à une coupure de la machine.
+pub fn write_state(c: &UnitCtx, state: &impl serde::Serialize) -> Result<()> {
+    std::fs::create_dir_all(&c.dir)?;
+    crate::config::write_private(&c.state(), &serde_json::to_vec(state)?)
+}
+
 fn save_state(
     ctx: Option<&UnitCtx>,
     before: &HashMap<String, String>,
@@ -471,10 +477,8 @@ fn save_state(
         eligible: eligible.to_vec(),
         allow_remove: allow_remove.to_vec(),
     };
-    let r = std::fs::create_dir_all(&c.dir)
-        .and_then(|_| std::fs::write(c.state(), serde_json::to_vec(&st).unwrap_or_default()));
-    if let Err(e) = r {
-        tracing::warn!("état du job {} : {e}", c.unit);
+    if let Err(e) = write_state(c, &st) {
+        tracing::warn!("état du job {} : {e:#}", c.unit);
     }
 }
 

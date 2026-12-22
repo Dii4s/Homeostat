@@ -110,8 +110,9 @@ impl AgentConfig {
     }
 }
 
-/// Écrit un fichier sensible de façon atomique (fichier temporaire + renommage),
-/// créé d'emblée en 0600 sous Unix : jamais lisible par un autre compte, même brièvement.
+/// Écrit un fichier de façon atomique et durable (fichier temporaire, synchronisation,
+/// renommage) : après une coupure, c'est l'ancien contenu ou le nouveau, jamais un fichier vide.
+/// Créé d'emblée en 0600 sous Unix : jamais lisible par un autre compte, même brièvement.
 pub fn write_private(path: &Path, data: &[u8]) -> anyhow::Result<()> {
     use std::io::Write;
     let tmp = path.with_extension(format!(
@@ -133,6 +134,13 @@ pub fn write_private(path: &Path, data: &[u8]) -> anyhow::Result<()> {
     f.sync_all()?;
     drop(f);
     std::fs::rename(&tmp, path).with_context(|| format!("remplacement de {}", path.display()))?;
+    // Le renommage lui-même n'est sur le disque qu'une fois le dossier synchronisé.
+    #[cfg(unix)]
+    if let Some(d) = path.parent() {
+        std::fs::File::open(d)
+            .and_then(|d| d.sync_all())
+            .with_context(|| format!("synchronisation de {}", d.display()))?;
+    }
     Ok(())
 }
 

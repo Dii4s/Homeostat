@@ -30,6 +30,10 @@ cp packaging/scripts/install-agent.ps1 dist/agents/
 echo "==> paquet Debian du serveur (embarque dist/agents)"
 cargo deb -p homeostat-server --no-build -o dist/
 
-(cd dist && sha256sum ./*.deb agents/* > SHA256SUMS)
+# Les fichiers publiés dans la Release, sous le nom où ils se téléchargent.
+{
+  (cd dist && sha256sum -- *.deb)
+  (cd dist/agents && sha256sum -- homeostat-agent-linux-amd64 homeostat-agent-windows-amd64.exe install-agent.ps1)
+} > dist/SHA256SUMS
 echo "==> artefacts :"
 ls -lh dist dist/agents

@@ -3,6 +3,17 @@
 Ce fichier alimente la description des Releases GitHub : une section par version, la plus récente en haut.
 La CI refuse une version sans section.
 
+## 0.3.2
+
+Corrections uniquement, issues des essais de la 0.3.1.
+
+- Coupure de la machine juste après le lancement d'un job : il restait « en cours » jusqu'à 4 h et bloquait les suivants du même type. L'agent garde maintenant sa trace sur le disque, et le reprend ou le met en échec à son retour.
+- Si l'agent a quand même perdu un job, le serveur le met en échec en 2 minutes environ. Cela débloque aussi un job déjà coincé, dès que l'agent est à jour.
+- Un job clos faute de réponse de l'agent (perdu, ou délai dépassé) ouvre maintenant une alerte et prévient les contacts, comme un autre échec.
+- `SHA256SUMS` porte les noms des fichiers de la Release : `sha256sum -c SHA256SUMS` fonctionne dans le dossier de téléchargement.
+
+**Mise à niveau** : serveur et agents, dans n'importe quel ordre. La correction demande les deux. Pas de réenrôlement.
+
 ## 0.3.1
 
 Corrections uniquement, issues des essais de la 0.3.0.

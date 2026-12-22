@@ -65,6 +65,11 @@ jobs:
           cargo install cargo-deb --locked --version ^2
       - name: Build
         run: bash packaging/build-release.sh
+      - name: SHA256SUMS vérifie les fichiers tels qu'ils se téléchargent
+        run: |
+          mkdir "$RUNNER_TEMP/dl"
+          cp dist/*.deb dist/agents/homeostat-agent-*-amd64* dist/agents/install-agent.ps1 dist/SHA256SUMS "$RUNNER_TEMP/dl"
+          cd "$RUNNER_TEMP/dl" && sha256sum -c SHA256SUMS && [ "$(wc -l < SHA256SUMS)" = 5 ]
       - uses: actions/upload-artifact@v4
         with:
           name: homeostat-dist

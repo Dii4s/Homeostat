@@ -57,17 +57,13 @@ async fn expire_jobs(st: &Shared) -> anyhow::Result<()> {
         tracing::warn!("{} job(s) non démarré(s) remis en file", r.rows_affected());
     }
     let timeout = db::fmt(now - Duration::minutes(st.cfg.agents.job_timeout_minutes));
-    let r = sqlx::query(
-        "UPDATE jobs SET status = 'failed', finished_at = ?, error = 'délai dépassé (aucun résultat de l''agent)'
-         WHERE status = 'running' AND started_at < ?",
+    let late: Vec<policy::LostJob> = sqlx::query_as(
+        "SELECT id, host_id, kind FROM jobs WHERE status = 'running' AND started_at < ?",
     )
-    .bind(db::now())
     .bind(&timeout)
-    .execute(&st.db)
+    .fetch_all(&st.db)
     .await?;
-    if r.rows_affected() > 0 {
-        tracing::warn!("{} job(s) expiré(s)", r.rows_affected());
-    }
+    policy::close_lost(st, late, "délai dépassé (aucun résultat de l'agent)").await?;
     let n = policy::expire_windows(&st.db, None, now).await?;
     if n > 0 {
         tracing::warn!(

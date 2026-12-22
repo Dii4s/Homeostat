@@ -314,6 +314,8 @@ fn needs_renewal(st: &Shared, host: &AgentHost) -> bool {
 #[derive(serde::Deserialize)]
 struct PollQuery {
     wait: Option<u64>,
+    /// Jobs que l'agent a reçus et pas terminés (`3,7`). Absent avant l'agent 0.3.2.
+    jobs: Option<String>,
 }
 
 async fn poll(
@@ -323,6 +325,11 @@ async fn poll(
 ) -> ApiResult<Json<PollResponse>> {
     let wait = StdDuration::from_secs(q.wait.unwrap_or(50).min(55));
     let deadline = tokio::time::Instant::now() + wait;
+    if let Some(known) = &q.jobs {
+        let known: Vec<i64> = known.split(',').filter_map(|s| s.parse().ok()).collect();
+        let lost = policy::lost_jobs(&st.db, &host.id, &known, Utc::now()).await?;
+        policy::close_lost(&st, lost, policy::LOST).await?;
+    }
     let (slot, generation) = st.wakeups.register(&host.id);
     loop {
         // Abonné AVANT de lire la base : un job créé entre-temps réveille quand même.

@@ -2,7 +2,7 @@
 
 use crate::db::{self, Db};
 use crate::state::{ApiError, ApiResult, AppState};
-use chrono::{Datelike, NaiveTime, TimeZone, Utc};
+use chrono::{DateTime, Datelike, Duration, NaiveTime, TimeZone, Utc};
 use chrono_tz::Tz;
 use homeostat_common::{
     blocked_category, update_excluded, AvailableUpdate, BlockCategory, JobKind, PackageSource,
@@ -527,6 +527,65 @@ pub async fn expire_windows(
     Ok(r.rows_affected())
 }
 
+pub const LOST: &str =
+    "interrompu : la machine ou l'agent s'est arrêté brutalement et le job est perdu. À relancer";
+
+#[derive(Debug, sqlx::FromRow)]
+pub struct LostJob {
+    pub id: i64,
+    pub host_id: String,
+    pub kind: String,
+}
+
+/// Jobs « en cours » que l'agent n'a plus (`known` : ceux qu'il annonce). La minute de marge
+/// écarte une demande partie avant que l'agent ne reçoive le job.
+pub async fn lost_jobs(
+    db: &Db,
+    host_id: &str,
+    known: &[i64],
+    now: DateTime<Utc>,
+) -> sqlx::Result<Vec<LostJob>> {
+    let mut v: Vec<LostJob> = sqlx::query_as(
+        "SELECT id, host_id, kind FROM jobs WHERE host_id = ? AND status = 'running' AND started_at < ?",
+    )
+    .bind(host_id)
+    .bind(db::fmt(now - Duration::minutes(1)))
+    .fetch_all(db)
+    .await?;
+    v.retain(|j| !known.contains(&j.id));
+    Ok(v)
+}
+
+/// Met en échec des jobs dont aucun résultat ne viendra, comme si l'agent l'avait annoncé.
+pub async fn close_lost(st: &AppState, jobs: Vec<LostJob>, error: &str) -> sqlx::Result<()> {
+    for j in jobs {
+        let done = sqlx::query(
+            "UPDATE jobs SET status = 'failed', finished_at = ?, error = ? WHERE id = ? AND status = 'running'",
+        )
+        .bind(db::now())
+        .bind(error)
+        .bind(j.id)
+        .execute(&st.db)
+        .await?;
+        if done.rows_affected() == 0 {
+            continue; // résultat arrivé entre-temps
+        }
+        let host: String = sqlx::query_scalar("SELECT name FROM hosts WHERE id = ?")
+            .bind(&j.host_id)
+            .fetch_one(&st.db)
+            .await?;
+        tracing::warn!(host = %host, job = j.id, "job clos sans résultat : {error}");
+        crate::live::flush(st).await?;
+        crate::alerts::check_host(st, &j.host_id).await;
+        if j.kind != "scan" {
+            let text = format!("job #{} {} : {error}", j.id, j.kind);
+            db::audit(&st.db, "system", "job.failed", &host, text).await;
+            crate::notify::job_finished(st, &host, j.id, &j.kind, false, 0, Some(error));
+        }
+    }
+    Ok(())
+}
+
 /// Annule un job en attente, ou abandonne un job en cours (agent arrêté, apt bloqué) :
 /// il passe en échec et un nouveau patch redevient possible. Renvoie l'ancien statut.
 pub async fn abandon_job(db: &Db, id: i64, by: &str) -> sqlx::Result<Option<String>> {
@@ -638,6 +697,38 @@ mod db_tests {
         assert_eq!(test_db::status(&db, sent).await.0, "cancelled");
         assert_eq!(test_db::status(&db, open).await.0, "queued");
         assert_eq!(test_db::status(&db, manual).await.0, "queued");
+    }
+
+    /// Retour 5, point U : un job oublié par l'agent est repéré sans attendre le délai.
+    #[tokio::test]
+    async fn jobs_unknown_to_the_agent_are_lost() {
+        let db = test_db::new("lost").await;
+        let now = Utc::now();
+        let start = |id: i64, secs: i64| {
+            let at = db::fmt(now - Duration::seconds(secs));
+            sqlx::query("UPDATE jobs SET started_at = ? WHERE id = ?")
+                .bind(at)
+                .bind(id)
+                .execute(&db)
+        };
+        let old = test_db::job(&db, "running", "manual", None).await;
+        let kept = test_db::job(&db, "running", "manual", None).await;
+        let fresh = test_db::job(&db, "running", "manual", None).await;
+        let queued = test_db::job(&db, "queued", "manual", None).await;
+        start(old, 90).await.unwrap();
+        start(kept, 90).await.unwrap();
+        start(fresh, 5).await.unwrap();
+        let lost = |known: Vec<i64>, host: &'static str| {
+            let db = db.clone();
+            async move {
+                let v = lost_jobs(&db, host, &known, now).await.unwrap();
+                v.iter().map(|j| j.id).collect::<Vec<_>>()
+            }
+        };
+        assert_eq!(lost(vec![kept], "h1").await, [old]);
+        assert_eq!(lost(vec![], "h1").await, [old, kept]);
+        assert!(lost(vec![], "h2").await.is_empty());
+        assert_eq!(test_db::status(&db, queued).await.0, "queued");
     }
 
     /// Bug 4 : un job resté « running » peut être abandonné, puis un nouveau patch créé.

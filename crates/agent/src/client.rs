@@ -71,10 +71,16 @@ impl Api {
         .into())
     }
 
-    pub async fn poll(&self, wait: u64) -> Result<PollResponse> {
+    /// `jobs` : ceux que l'agent a reçus et pas encore terminés. Le serveur clôt les autres.
+    pub async fn poll(&self, wait: u64, jobs: &[i64]) -> Result<PollResponse> {
+        let jobs = jobs.iter().map(i64::to_string).collect::<Vec<_>>();
         let r = self
             .http
-            .get(format!("{}/api/v1/poll?wait={wait}", self.base))
+            .get(format!(
+                "{}/api/v1/poll?wait={wait}&jobs={}",
+                self.base,
+                jobs.join(",")
+            ))
             .header(HEADER_PROTOCOL, PROTOCOL_VERSION.to_string())
             .send()
             .await?;
