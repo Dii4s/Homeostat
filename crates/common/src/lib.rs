@@ -197,6 +197,141 @@ pub struct Inventory {
     /// arrêtés sur une erreur (Windows).
     #[serde(default)]
     pub failed_units: Vec<String>,
+    /// Conteneurs Docker, si leur gestion est activée pour ce host. Absent : gestion
+    /// désactivée, ou agent antérieur à 0.3.0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub docker: Option<DockerReport>,
+}
+
+// ---------------------------------------------------------------------------
+// Conteneurs Docker
+// ---------------------------------------------------------------------------
+
+/// Pourquoi les conteneurs d'une machine ne peuvent pas être gérés.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DockerIssue {
+    /// Ni commande `docker`, ni socket.
+    NotInstalled,
+    /// Installé, mais le service ne répond pas.
+    Stopped,
+    /// Docker tourne sans root, sous le compte d'un utilisateur.
+    Rootless,
+    /// Docker répond, mais `docker compose` (version 2) manque.
+    ComposeMissing,
+    /// Cause ajoutée par un agent plus récent que le serveur.
+    #[serde(other)]
+    Unknown,
+}
+
+/// Ce que l'agent a cherché, et s'il l'a trouvé.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DockerCheck {
+    pub what: String,
+    pub found: bool,
+    #[serde(default)]
+    pub detail: String,
+}
+
+/// État d'un conteneur vis-à-vis de son registre.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContainerState {
+    /// L'image en service est celle du registre.
+    UpToDate,
+    /// Le registre propose une image plus récente sous la même étiquette.
+    Available,
+    /// Registre pas encore interrogé, ou injoignable (voir `note`).
+    #[default]
+    Unknown,
+    /// Hors du champ des mises à jour : la raison est dans `note`.
+    #[serde(other)]
+    Unmanaged,
+}
+
+impl ContainerState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ContainerState::UpToDate => "up_to_date",
+            ContainerState::Available => "available",
+            ContainerState::Unknown => "unknown",
+            ContainerState::Unmanaged => "unmanaged",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Container {
+    pub name: String,
+    /// Référence telle qu'écrite dans le fichier Compose (`nginx:1.29`).
+    pub image: String,
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub service: Option<String>,
+    #[serde(default)]
+    pub running: bool,
+    /// Version annoncée par l'image (`org.opencontainers.image.version`).
+    #[serde(default)]
+    pub version: Option<String>,
+    pub state: ContainerState,
+    /// Empreinte de l'image en service, puis de celle du registre.
+    #[serde(default)]
+    pub current: Option<String>,
+    #[serde(default)]
+    pub latest: Option<String>,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DockerReport {
+    #[serde(default)]
+    pub issue: Option<DockerIssue>,
+    #[serde(default)]
+    pub checks: Vec<DockerCheck>,
+    /// Versions de Docker et de Compose.
+    #[serde(default)]
+    pub engine: Option<String>,
+    #[serde(default)]
+    pub compose: Option<String>,
+    #[serde(default)]
+    pub containers: Vec<Container>,
+    /// Dernière interrogation des registres.
+    #[serde(default)]
+    pub checked_at: Option<DateTime<Utc>>,
+}
+
+/// Préfixe des motifs de bannissement qui visent un conteneur et non un paquet.
+pub const DOCKER_BAN: &str = "docker:";
+
+/// Motif `docker:…` qui interdit de mettre à jour ce conteneur (nom, service ou image).
+pub fn container_excluded(c: &Container, patterns: &[String]) -> Option<String> {
+    let bare = image_name(&c.image);
+    patterns
+        .iter()
+        .find(|p| {
+            let p = p.trim();
+            p.get(..DOCKER_BAN.len())
+                .filter(|head| head.eq_ignore_ascii_case(DOCKER_BAN))
+                .is_some_and(|_| {
+                    let pat = [p[DOCKER_BAN.len()..].trim().to_string()];
+                    [c.name.as_str(), c.image.as_str(), bare]
+                        .into_iter()
+                        .chain(c.service.as_deref())
+                        .any(|n| is_excluded(n, &pat))
+                })
+        })
+        .cloned()
+}
+
+/// Image sans étiquette ni empreinte : `reg:5000/a/b:1.2` → `reg:5000/a/b`.
+pub fn image_name(image: &str) -> &str {
+    let s = image.split('@').next().unwrap_or(image);
+    match s.rfind(':') {
+        Some(i) if !s[i..].contains('/') => &s[..i],
+        _ => s,
+    }
 }
 
 fn default_true() -> bool {
@@ -267,6 +402,17 @@ pub enum JobKind {
         #[serde(default)]
         allow_remove: Vec<String>,
     },
+    /// Met à jour des conteneurs Docker Compose (agents ≥ 0.3.0).
+    Containers {
+        /// Noms des conteneurs à mettre à jour.
+        only: Vec<String>,
+        /// Motifs `docker:…` bannis (politique et host).
+        #[serde(default)]
+        exclusions: Vec<String>,
+        /// Supprimer les anciennes images une fois les nouvelles en service.
+        #[serde(default)]
+        cleanup: bool,
+    },
 }
 
 impl JobKind {
@@ -276,6 +422,7 @@ impl JobKind {
             JobKind::Upgrade { .. } => "upgrade",
             JobKind::Reboot => "reboot",
             JobKind::Repair { .. } => "repair",
+            JobKind::Containers { .. } => "containers",
         }
     }
 }
@@ -297,6 +444,9 @@ pub struct AgentSettings {
     /// Le serveur demande le renouvellement du certificat client (fin de validité proche).
     #[serde(default)]
     pub renew_cert: bool,
+    /// Rechercher Docker et suivre ses conteneurs sur ce host.
+    #[serde(default)]
+    pub docker: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -332,6 +482,10 @@ pub struct JobResult {
     /// Paquets supprimés (réparation appliquée) ou qui le seraient (aperçu).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub removed: Vec<String>,
+    /// Conteneurs dont la nouvelle image n'a pas démarré : cette version ne sera pas
+    /// retentée automatiquement.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rejected: Vec<String>,
 }
 
 /// Étape d'un patch en cours.
@@ -630,6 +784,35 @@ mod tests {
             category: None,
             held: false,
         }
+    }
+
+    #[test]
+    fn container_bans() {
+        let c = Container {
+            name: "nextcloud-db-1".into(),
+            image: "reg.lan:5000/lib/postgres:16".into(),
+            service: Some("db".into()),
+            ..Default::default()
+        };
+        let ban = |p: &str| container_excluded(&c, &[p.to_string()]).is_some();
+        assert!(ban("docker:db") && ban("Docker:nextcloud-*") && ban("docker:reg.lan:5000/lib/*"));
+        assert!(ban("docker:reg.lan:5000/lib/postgres"));
+        // Un motif de paquet ne touche jamais un conteneur, et inversement.
+        assert!(!ban("db") && !ban("nextcloud-*") && !ban("docker:") && !ban("doc"));
+        assert_eq!(image_name("nginx"), "nginx");
+        assert_eq!(image_name("reg.lan:5000/a"), "reg.lan:5000/a");
+        assert_eq!(image_name("a/b:1@sha256:00"), "a/b");
+    }
+
+    /// Une valeur ajoutée par un agent plus récent ne doit pas faire refuser l'inventaire.
+    #[test]
+    fn unknown_docker_values_are_accepted() {
+        let r: DockerReport = serde_json::from_str(
+            r#"{"issue":"martien","containers":[{"name":"a","image":"b","state":"futur"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(r.issue, Some(DockerIssue::Unknown));
+        assert_eq!(r.containers[0].state, ContainerState::Unmanaged);
     }
 
     #[test]

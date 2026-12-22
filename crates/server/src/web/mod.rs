@@ -5,8 +5,8 @@ pub mod auth;
 pub mod console;
 pub mod users;
 
-use crate::scripts;
 use crate::state::Shared;
+use crate::{contacts, monitoring, scripts};
 use axum::http::{header, HeaderValue, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
@@ -37,6 +37,7 @@ pub fn router(st: Shared) -> Router {
         .route("/hosts/{id}/token", post(api::regen_token))
         .route("/hosts/{id}/packages", get(api::host_packages))
         .route("/hosts/{id}/updates", get(api::host_updates))
+        .route("/hosts/{id}/containers", get(api::host_containers))
         .route("/hosts/{id}/actions", post(api::host_action))
         .route("/hosts/{id}/bans", get(api::list_bans).post(api::add_ban))
         .route(
@@ -67,6 +68,18 @@ pub fn router(st: Shared) -> Router {
         .route("/audit", get(api::audit))
         .route("/logs", get(api::server_logs))
         .route("/settings", get(api::settings))
+        .route("/contacts", get(contacts::list).post(contacts::create))
+        .route("/contacts/test", post(contacts::test))
+        .route(
+            "/contacts/{id}",
+            put(contacts::update).delete(contacts::delete),
+        )
+        .route("/monitoring", get(monitoring::status))
+        .route(
+            "/monitoring/token",
+            post(monitoring::create_token).delete(monitoring::delete_token),
+        )
+        .route("/monitoring/templates/{file}", get(monitoring::template))
         .route("/users", get(users::list).post(users::create))
         .route(
             "/users/{id}",

@@ -39,8 +39,9 @@ Homeostat centralise l'**inventaire logiciel** et l'**application des mises à j
 |---|---|
 | Inventaire | Paquets dpkg (Debian), applications du registre *Uninstall* (Windows), OS, noyau, IP, redémarrage requis |
 | Détection des MAJ | `apt` (Debian, distinction sécurité), Windows Update (API WUA, KB, sévérité MSRC), `winget` (applications tierces Windows) |
-| Application | Immédiate (« instantanée »), planifiée (jours + heure + fuseau) ou manuelle, par **host** ou **groupe de hosts** |
+| Application | Automatique (vérification toutes les 5 min, 30 min, 1 h ou 1 jour, installation aussitôt), planifiée (jours + heure + fuseau) ou manuelle, par **host** ou **groupe de hosts** |
 | Ciblage | Portée *toutes* / *sécurité uniquement*, filtre par source, exclusions avec joker, sélection manuelle de MAJ |
+| Conteneurs | Projets **Docker Compose**, sur les hosts où l'option est cochée : nouvelles images, mise à jour, retour à l'ancienne image si la nouvelle ne démarre pas |
 | Bannissement | Catégories bannies héritées global > groupe > host (bêta, préversions Windows, pilotes, versions majeures, noyau, backports) + bannissement d'une MAJ précise par host, réversible |
 | Redémarrage | Jamais / si nécessaire / toujours, après patch |
 | Interface | Dashboard, Hosts (ajout Debian/Windows, applications installées, MAJ, historique), Groupes, Planification, Logiciels (inventaire transverse), Jobs, Journaux, Utilisateurs, Paramètres |
@@ -48,7 +49,8 @@ Homeostat centralise l'**inventaire logiciel** et l'**application des mises à j
 | Auth UI | Comptes locaux (argon2), LDAP / Active Directory, OIDC (Authentik, Keycloak, Entra ID…) |
 | Déploiement | Image Docker **ou** paquet `.deb` natif qui crée le service automatiquement |
 | Journaux | stdout + fichiers à rotation quotidienne (serveur et agents), audit en base, sortie complète de chaque job |
-| Notifications | Webhook JSON (Slack, Mattermost, Discord, Teams Workflows, n8n…) : patch en échec / réussi, host hors ligne / de retour, disque presque plein |
+| Notifications | E-mail (SMTP), Discord, Telegram, ntfy, Gotify et webhook JSON (Slack, Mattermost, Teams Workflows, n8n…), avec choix des événements par contact |
+| Supervision | Modèles **Zabbix** 7.0 LTS et 8.0, pour un serveur natif ou en conteneur |
 
 **Ce que Homeostat n'est pas** : un miroir de paquets (les agents téléchargent depuis leurs
 sources habituelles : dépôts Debian, Windows Update/WSUS, winget), ni un outil de déploiement
@@ -84,12 +86,12 @@ de logiciels nouveaux.
 Les deux, sans ouvrir de port sur les machines gérées :
 
 * **Push logique** : l'agent maintient en permanence une requête **long-poll** (`GET /api/v1/poll?wait=50`)
-  vers le serveur. Dès qu'un job est créé (clic dans l'UI, créneau planifié, mode instantané),
+  vers le serveur. Dès qu'un job est créé (clic dans l'UI, créneau planifié, mode automatique),
   le serveur réveille la requête en attente (`tokio::sync::Notify`) : le job part **immédiatement**
   (latence < 1 s), même derrière NAT/pare-feu sortant.
 * **Pull** : l'agent **scanne périodiquement** (intervalle défini par la politique, 60 min par défaut)
   et remonte l'inventaire + les MAJ disponibles. C'est ce scan qui fait « tomber » les nouvelles MAJ
-  dans la console et déclenche le mode **instantané**.
+  dans la console et déclenche le mode **automatique**.
 
 Les agents n'écoutent sur aucun port : seul le serveur expose 7171 et 7272.
 
@@ -128,8 +130,11 @@ homeostat/
 │   │       ├── policy.rs         # politiques, héritage, calcul des créneaux, création de jobs
 │   │       ├── live.rs           # journal des patchs en cours (mémoire, versé en base chaque tick)
 │   │       ├── alerts.rs         # alertes déduites de l'état des hosts
-│   │       ├── scheduler.rs      # boucle 30 s : instantané, planifié, expiration, purge
-│   │       ├── notify.rs         # webhooks
+│   │       ├── scheduler.rs      # boucle 30 s : automatique, planifié, expiration, purge
+│   │       ├── containers.rs     # conteneurs : inventaire, éligibilité, création des jobs
+│   │       ├── notify.rs         # événements, webhook de server.toml
+│   │       ├── contacts.rs       # contacts : e-mail, Discord, Telegram, ntfy, Gotify, webhook
+│   │       ├── monitoring.rs     # /api/monitoring et modèles Zabbix
 │   │       ├── logging.rs        # tracing stdout + fichiers à rotation
 │   │       └── web/              # API REST UI : auth.rs (local/LDAP/OIDC), api.rs, console.rs, users.rs
 │   └── agent/
@@ -140,6 +145,7 @@ homeostat/
 │           ├── client.rs         # client HTTP mTLS + enrôlement
 │           ├── tls.rs            # vérificateur à CA épinglée
 │           ├── linux.rs          # dpkg/apt
+│           ├── docker.rs         # conteneurs Docker Compose
 │           ├── windows.rs        # WUA + winget + registre
 │           ├── winget_parse.rs   # parseur de la sortie winget (en-têtes localisés)
 │           ├── service.rs        # service Windows
@@ -148,6 +154,7 @@ homeostat/
 │   ├── server.toml.example       # configuration commentée (installée en /etc/homeostat/server.toml)
 │   ├── debian/                   # unités systemd + scripts mainteneur (postinst…)
 │   ├── scripts/                  # install-agent.sh / install-agent.ps1 (servis par le serveur)
+│   ├── zabbix/                   # modèles 7.0 et 8.0, produits par generate.py
 │   └── build-release.sh          # construit dist/ (debs + agents)
 ├── Dockerfile, docker-compose.yml
 ├── .github/workflows/            # ci.yml (tests, clippy, cross Windows), release.yml (debs, GitHub Release)
@@ -162,8 +169,9 @@ homeostat/
 |---|---|---|---|
 | **7272/tcp** | navigateur → serveur | HTTPS (auto-signé par défaut) ou HTTP derrière reverse proxy | Interface web + API REST + `/install.*` + `/downloads/*` |
 | **7171/tcp** | agent → serveur | HTTPS **mTLS** (CA interne) | Enrôlement, long-poll, inventaire, résultats + scripts/binaires d'installation |
-| sortant agents | agent → Internet/WSUS | selon OS | dépôts Debian, Windows Update / WSUS, sources winget |
-| sortant serveur (optionnel) | serveur → IdP / annuaire / webhook | HTTPS / LDAP(S) | OIDC, LDAP, notifications |
+| sortant agents | agent → Internet/WSUS | selon OS | dépôts Debian, Windows Update / WSUS, sources winget, registres d'images Docker |
+| sortant serveur (optionnel) | serveur → IdP / annuaire / contacts | HTTPS / LDAP(S) / SMTP | OIDC, LDAP, notifications |
+| supervision (optionnel) | Zabbix → serveur | HTTPS sur 7272 | `GET /api/monitoring` |
 
 Règles de pare-feu minimales : autoriser **7171** depuis les réseaux des agents, **7272** depuis
 les postes d'administration. Aucun port entrant sur les agents.
@@ -298,7 +306,7 @@ Toutes les charges utiles sont en JSON ; les types sont définis dans `crates/co
 |---|---|---|---|
 | GET | `/api/v1/ca` | aucune | PEM de la CA |
 | POST | `/api/v1/enroll` | jeton | `EnrollRequest{token, hostname, os, csr_pem, agent_version}` → `EnrollResponse{host_id, cert_pem, ca_pem}` ; **409** `{error, code:"already_enrolled", host_id}` si le jeton a déjà servi |
-| GET | `/api/v1/poll?wait=50` | mTLS | `PollResponse{jobs:[Job{id, kind, not_after?}], settings:{scan_interval_minutes}}` — bloque jusqu'à 55 s s'il n'y a rien |
+| GET | `/api/v1/poll?wait=50` | mTLS | `PollResponse{jobs:[Job{id, kind, not_after?}], settings:{scan_interval_minutes, docker}}` — bloque jusqu'à 55 s s'il n'y a rien |
 | POST | `/api/v1/inventory` | mTLS | `Inventory{hostname, os, os_info, ip_addresses, packages[], updates[], reboot_required, agent_version, collected_at, warnings[], disks[]}` → 204 |
 | POST | `/api/v1/jobs/{id}/start` | mTLS | 204, ou **409** si le job a été annulé entre-temps |
 | POST | `/api/v1/jobs/{id}/progress` | mTLS | `JobProgress{at, text, step?, done, total}` → `ProgressAck{resync}` ; **409** si le job n'est plus en cours |
@@ -315,6 +323,7 @@ Types de jobs (`JobKind`, sérialisé avec `"type"`) :
 {"type":"upgrade","scope":"security","reboot":"if_required",
  "exclusions":["linux-image*","KB5034441"],"sources":["apt"],"only":[],
  "blocked":["prerelease","major"],"autoremove":false}
+{"type":"containers","only":["app-web-1"],"exclusions":["docker:postgres*"],"cleanup":false}
 ```
 
 * `scope` : `all` | `security`
@@ -334,6 +343,8 @@ Champs ajoutés en 0.1.2 (tous optionnels, un agent ou serveur plus ancien les i
 `Inventory.disks[{mount, total_bytes, free_bytes}]`, `AvailableUpdate.held` (paquet retenu par
 `apt-mark hold`), `InstalledPackage.user` (application Windows installée pour un seul utilisateur).
 En 0.1.3 : `Inventory.boot_time` et `Inventory.failed_units`.
+En 0.3.0 : `Inventory.docker` (`DockerReport` : cause du problème, points vérifiés, conteneurs) et le
+job `containers`, jamais envoyé à un agent plus ancien.
 
 **Journal en direct** (0.2.0) : pendant un patch, une réparation ou la reprise d'un patch, l'agent
 envoie chaque seconde ce qui a changé. `text` remplace la fin du journal à partir de l'octet `at` ;
@@ -509,6 +520,46 @@ résultat est réessayé 30 fois (backoff jusqu'à 5 min). Un job « envoyé » 
 * Les scripts PowerShell sont **embarqués dans le binaire**, écrits dans `ProgramData\Homeostat\tmp`
   avec BOM UTF-8, exécutés via Windows PowerShell 5.1 (`-ExecutionPolicy Bypass`), puis supprimés.
 
+### 7.4 Conteneurs Docker Compose (Debian, agent ≥ 0.3.0)
+
+Activé host par host : case **Cette machine a Docker** à l'ajout, ou onglet **Conteneurs** ensuite.
+L'agent cherche alors, à chaque scan, la commande `docker`, la socket `/var/run/docker.sock`, le service
+qui répond derrière et Docker Compose version 2. S'il en manque un, l'onglet montre ce qui a été cherché
+et où, ce qui manque, les commandes pour corriger, et propose de désactiver la gestion Docker :
+
+| Cause (`issue`) | Signification |
+|---|---|
+| `not_installed` | ni commande ni service |
+| `stopped` | Docker installé, le service ne répond pas |
+| `compose_missing` | Docker en marche, Compose 2 absent |
+| `rootless` | seul un Docker lancé par un compte utilisateur a été trouvé |
+
+Une alerte « Docker introuvable ou arrêté » s'ouvre et l'événement `host.docker_missing` part une fois.
+
+**Détection** : l'empreinte de l'étiquette dans le registre est comparée à celle de l'image en service.
+Les registres sont interrogés au plus une fois par heure (moins souvent au-delà de 10 images : ils
+limitent les demandes), même si la fréquence de vérification est plus courte ; **Scanner** les interroge
+tout de suite. Registre privé : l'agent utilise les identifiants de root (`sudo docker login …`).
+
+Homeostat suit l'étiquette du fichier Compose et ne le modifie jamais : `postgres:16` reçoit les 16.x, pas
+la 17. Ne sont pas mis à jour, avec la raison affichée : conteneurs lancés sans Compose, images
+construites sur place ou fixées par empreinte, services arrêtés.
+
+**Mise à jour**, service par service : `docker compose pull`, puis `docker compose up -d --no-deps`, chacun
+dans son unité systemd (un redémarrage de l'agent ne l'interrompt pas, la mise à jour est reprise). Le
+conteneur doit ensuite tenir 15 s sans redémarrer et, s'il a un contrôle de santé, le réussir (5 min max).
+Sinon l'ancienne image, gardée sous `homeostat-precedent/<projet>-<service>`, est remise en service, le job
+est en échec, et cette version est marquée **Refusée** : elle n'est plus proposée automatiquement, la
+suivante le sera. Les conteneurs qui partagent le réseau d'un service remplacé
+(`network_mode: service:…`) sont recréés.
+
+> Le retour arrière remet l'**image**, pas les **données** : une base migrée par la nouvelle version ne
+> revient pas en arrière. Bannir les services concernés, ou les sauvegarder avant.
+
+**Bannir** : bouton sur la ligne du conteneur, ou motif `docker:` dans les exclusions d'une politique, sur le
+nom, le service ou l'image (`docker:postgres*`). La portée *sécurité uniquement* ne concerne pas les
+conteneurs : un registre ne dit pas si une image corrige une faille.
+
 ---
 
 ## 8. Politiques de mise à jour et planification
@@ -535,29 +586,31 @@ onglet **Politique** d'un host. « Revenir à l'héritage » supprime la politiq
 | `sources` | `apt`, `windows_update`, `winget` | Sources concernées (vide = toutes) |
 | `exclusions` | motifs (virgule / ligne) | Ex. `linux-image*`, `KB5034441`, `Mozilla.Firefox` |
 | `blocked` | catégories (voir 8.4) | Jamais installées ; défaut : `drivers` |
-| `scan_interval` | 5 … 10080 min | Fréquence de scan des agents (transmise à chaque long-poll) |
+| `scan_interval` | 5 … 10080 min | « Fréquence de vérification » : 5 min, 30 min, 1 h, 1 jour ou personnalisée. Un changement est pris en compte en une à deux minutes |
 | `window_minutes` | 30 … 1440 min (120) | Fenêtre de maintenance d'un créneau planifié (voir 9) |
-| `autoremove` | booléen (non) | Debian : `apt-get autoremove` après un patch réussi (« Nettoyer après un patch réussi ») |
+| `autoremove` | booléen (non) | Debian : `apt-get autoremove` après un patch réussi (« Nettoyer après un patch réussi ») ; supprime aussi l'ancienne image d'un conteneur mis à jour |
+| `containers` | booléen (non) | Mettre aussi à jour les conteneurs, en mode automatique ou planifié (voir 7.4) |
 
 ### 8.3 Modes
 
 * **Manuel** : rien d'automatique. Les MAJ sont visibles ; l'opérateur clique *Patcher maintenant*,
   *Installer la sélection* (MAJ choisies une à une), ou lance une action groupée (sélection de hosts
   ou groupe entier).
-* **Instantané** : à chaque passage du planificateur (30 s), si le host a au moins une MAJ
+* **Automatique** (`instant`) : l'agent vérifie à la fréquence choisie et ce qu'il trouve est installé
+  aussitôt, selon la portée (*toutes* ou *sécurité uniquement*). À chaque passage du planificateur (30 s), si le host a au moins une MAJ
   **éligible** (portée + sources + exclusions) et aucun patch actif, un job est créé.
-  Garde-fous : pas de relance pendant `retry_after_failure_minutes` après un échec ; pas de
+  Garde-fous : pas de relance pendant `retry_after_failure_minutes` si le dernier patch a échoué ; pas de
   nouveau job tant que l'inventaire post-patch n'est pas remonté.
 * **Planifié** : un job est créé quand l'heure locale entre dans `[time, time + 59 min]` un jour
   sélectionné (comparaison à la seconde : jamais avant `time`, même de quelques secondes) — la fenêtre de 59 min permet de **rattraper** un créneau si le serveur redémarrait
   à l'heure pile. Chaque créneau n'est déclenché qu'une fois par host (`last_schedule_slot`).
   L'agent rafraîchit les sources avant d'appliquer : les MAJ apparues après le dernier scan sont prises.
-  Les jobs planifiés/instantanés restés en file plus de 24 h (host éteint) sont annulés.
+  Les jobs planifiés/automatiques restés en file plus de 24 h (host éteint) sont annulés.
 
 ### 8.4 Bannissement de mises à jour
 
 Deux mécanismes cumulés, appliqués **à la fois** par le serveur (affichage, compteurs, éligibilité
-des modes instantané/planifié) et par l'agent (au moment d'installer, sur la liste fraîche) :
+des modes automatique/planifié) et par l'agent (au moment d'installer, sur la liste fraîche) :
 
 1. **Catégories bannies** (`blocked`), portées par la politique et donc héritées
    host > groupe > global (la politique la plus précise remplace entièrement les autres) :
@@ -580,7 +633,7 @@ des modes instantané/planifié) et par l'agent (au moment d'installer, sur la l
    *Bannissements propres à ce host*. `*` seul est refusé (utiliser le mode manuel).
 
 Les MAJ bannies restent visibles (badge **bannie** + raison), ne sont pas sélectionnables, et ne
-comptent ni dans « MAJ en attente » ni dans le déclenchement instantané/planifié. La colonne
+comptent ni dans « MAJ en attente » ni dans le déclenchement automatique/planifié. La colonne
 `updates.banned` est recalculée à chaque inventaire, modification de politique (global → tous les
 hosts, groupe → ses membres, host → lui seul), changement de groupe, suppression de groupe et
 ajout/retrait d'un bannissement.
@@ -648,20 +701,45 @@ Chaque événement est journalisé dans l'audit.
 
 ### Alertes de la console
 
-La page **Alertes** est indépendante des webhooks (qui restent inchangés). Les alertes sont déduites
+La page **Alertes** est indépendante des notifications. Les alertes sont déduites
 de l'état des hosts, au plus une ouverte par host et par type :
 
 | Type | Gravité |
 |---|---|
 | Dernier patch en échec, machine pas revenue d'un redémarrage | critique |
-| Hors ligne, liste des MAJ non rafraîchie, disque presque plein, services en échec | attention |
+| Hors ligne, liste des MAJ non rafraîchie, disque presque plein, services en échec, Docker introuvable ou arrêté, conteneurs non mis à jour | attention |
 
 Une alerte se ferme d'elle-même quand le problème disparaît. Un opérateur peut la **marquer résolue** :
 elle ne se rouvre pas tant que c'est le même incident, mais un nouvel échec en ouvre une autre.
 
+### Contacts
+
+**Paramètres → Contacts** (admin) : autant de contacts que voulu, chacun avec ses événements et un bouton
+d'essai.
+
+| Moyen | Réglages |
+|---|---|
+| E-mail | serveur SMTP, port, chiffrement (STARTTLS 587, TLS 465, aucun), utilisateur et mot de passe facultatifs, expéditeur, destinataires |
+| Discord | URL du webhook du salon |
+| Telegram | jeton du bot, identifiant de la conversation |
+| ntfy | serveur, sujet, jeton facultatif |
+| Gotify | serveur, jeton d'application |
+| Webhook | URL ; reçoit le JSON décrit ci-dessous |
+
+Événements au choix : patch en échec, patch réussi, host hors ligne et retour, disque presque plein,
+redémarrage, Docker introuvable.
+
+* Les événements sont réunis pendant 5 s ; au-delà de 3, un seul message les résume (`"event":"digest"`
+  pour un webhook).
+* Un envoi raté est retenté après 15 s puis 2 min, sauf refus définitif. Le dernier envoi et la dernière
+  erreur s'affichent sur le contact.
+* Mots de passe, jetons et URL de webhook sont dans la base (à protéger avec ses sauvegardes) et ne sont
+  jamais rendus par l'API. Changer le serveur d'un contact oblige à ressaisir son secret.
+* STARTTLS est exigé quand il est choisi : pas d'envoi en clair si le serveur ne le propose pas.
+
 ### Webhook
 
-Charge utile JSON envoyée au webhook (champ `text` pour Slack/Mattermost/Teams, `content` pour Discord) :
+Le webhook de `server.toml` (`[notify]`) reste disponible, à côté des contacts. Charge utile JSON (champ `text` pour Slack/Mattermost/Teams, `content` pour Discord) :
 
 ```json
 {"event":"host.offline","text":"🔌 Homeostat — srv-01 hors ligne (dernier contact …)",
@@ -669,6 +747,25 @@ Charge utile JSON envoyée au webhook (champ `text` pour Slack/Mattermost/Teams,
 ```
 
 `host.disk_low` ajoute `"alerts":["/boot : 120 Mio libres sur 470 Mio (minimum 200 Mio)"]`.
+
+### Supervision Zabbix
+
+**Paramètres → Zabbix** (admin) : télécharger le modèle de sa version (7.0 LTS ou 8.0), créer le jeton (affiché
+une seule fois). Chaque fichier contient deux modèles ; lier **un seul** des deux au host qui porte le serveur :
+
+| Modèle | En plus de l'état du parc | Demande |
+|---|---|---|
+| **Homeostat natif** | service systemd, mémoire, processeur, place du volume de données | agent Zabbix 2 |
+| **Homeostat conteneur** | état, santé, redémarrages, mémoire, processeur du conteneur | agent Zabbix 2 avec accès à la socket Docker (`usermod -aG docker zabbix`) |
+
+Macros à remplir : `{$HOMEOSTAT.URL}` (`https://serveur:7272`, joignable depuis le serveur ou le proxy Zabbix) et
+`{$HOMEOSTAT.TOKEN}` ; `{$HOMEOSTAT.CONTAINER}` si le conteneur ne s'appelle pas `homeostat`. L'état du parc
+vient de `GET /api/monitoring` (`Authorization: Bearer <jeton>`, lecture seule, compteurs et état des hosts) ;
+chaque host Homeostat est découvert et suivi (en ligne, MAJ, sécurité, conteneurs, redémarrage, disque,
+dernier patch, Docker). Remplacer ou révoquer le jeton coupe l'accès tout de suite.
+
+Modifier un modèle : éditer `packaging/zabbix/generate.py`, puis le lancer (`python3-yaml`) ; il écrit les deux
+fichiers, embarqués dans le serveur.
 
 ---
 
@@ -679,7 +776,7 @@ Charge utile JSON envoyée au webhook (champ `text` pour Slack/Mattermost/Teams,
 | Menu | Contenu |
 |---|---|
 | **Dashboard** | Hosts en ligne, MAJ en attente (dont sécurité), redémarrages requis, patchs réussis sur 30 jours ; répartition des hosts par état et par système ; courbe des MAJ en attente sur 30 jours (un relevé par jour, à partir de l'installation de la 0.2.0) ; derniers patchs ; alertes ouvertes. Chaque chiffre mène à la liste filtrée. |
-| **Hosts** | Liste filtrable (nom/IP, état, besoin : MAJ, sécurité ou redémarrage, OS, groupe), sélection multiple et actions groupées. **Ajouter un host** : commande d'installation, puis suivi en direct (agent connecté, inventaire reçu, prêt). Fiche host : état, problèmes à traiter, onglets **Mises à jour** (installation ciblée, **Bannir** / **Autoriser**, disques, prochain patch), **Système** (noyau, démarrage, groupe, notes), **Réseau**, **Applications**, **Patchs**, **Politique**. Actions : Scanner, Redémarrer, Réparer, Réenrôler, Supprimer, Patcher. |
+| **Hosts** | Liste filtrable (nom/IP, état, besoin : MAJ, sécurité ou redémarrage, OS, groupe), sélection multiple et actions groupées. **Ajouter un host** : commande d'installation, puis suivi en direct (agent connecté, inventaire reçu, prêt). Fiche host : état, problèmes à traiter, onglets **Mises à jour** (installation ciblée, **Bannir** / **Autoriser**, disques, réglage automatique), **Conteneurs** (si Docker est géré), **Système** (noyau, démarrage, groupe, notes), **Réseau**, **Applications**, **Patchs**, **Politique**. Actions : Scanner, Redémarrer, Réparer, Réenrôler, Supprimer, Patcher. |
 | **Groupes** | CRUD, membres, politique de groupe, *Scanner tout* / *Patcher tout* |
 | **Planification** | Politique globale + tableau des politiques spécifiques avec prochaine exécution |
 | **Logiciels** | Inventaire transverse : un logiciel/paquet → versions présentes → hosts concernés |
@@ -687,7 +784,7 @@ Charge utile JSON envoyée au webhook (champ `text` pour Slack/Mattermost/Teams,
 | **Alertes** | Ouvertes et résolues, avec gravité, durée et auteur de la résolution |
 | **Journaux** | Audit (filtrable) ; journal technique du serveur (admin) |
 | **Utilisateurs** | (admin) comptes locaux, rôles, activation, réinitialisation ; comptes LDAP/OIDC provisionnés automatiquement |
-| **Paramètres** | URL/empreinte du canal agents, état des fournisseurs d'authentification, agents téléchargeables, changement de mot de passe |
+| **Paramètres** | Contacts, Zabbix, URL/empreinte du canal agents, état des fournisseurs d'authentification, agents téléchargeables, changement de mot de passe |
 
 Barre du haut : **recherche globale** (`Ctrl K`) dans les hosts, les paquets et les patchs, et bascule
 clair / sombre (choix gardé dans le navigateur, thème du système par défaut).
@@ -712,8 +809,8 @@ Préfixe `/api`, JSON, cookie de session ; header `X-CSRF-Token` pour POST/PUT/P
 | POST | `/hosts/bulk` `{host_ids[] \| group_id, action, scope?, reboot?}` | operator |
 | GET/PATCH/DELETE | `/hosts/{id}` | viewer / operator |
 | POST | `/hosts/{id}/token` (nouveau jeton + commandes) | operator |
-| GET | `/hosts/{id}/packages?search&source` · `/hosts/{id}/updates` | viewer |
-| POST | `/hosts/{id}/actions` `{action: scan\|upgrade\|reboot\|repair, scope?, reboot?, only?[], apply?, from_job?}` | operator |
+| GET | `/hosts/{id}/packages?search&source` · `/hosts/{id}/updates` · `/hosts/{id}/containers` | viewer |
+| POST | `/hosts/{id}/actions` `{action: scan\|upgrade\|containers\|reboot\|repair, scope?, reboot?, only?[], apply?, from_job?}` | operator |
 | GET/POST | `/hosts/{id}/bans` / `{pattern, note?}` | viewer / operator |
 | DELETE | `/hosts/{id}/bans/{ban_id}` | operator |
 | GET/POST | `/groups` · PUT/DELETE `/groups/{id}` | viewer / operator |
@@ -726,6 +823,10 @@ Préfixe `/api`, JSON, cookie de session ; header `X-CSRF-Token` pour POST/PUT/P
 | GET | `/audit?q&limit` | operator |
 | GET | `/logs?limit` | admin |
 | GET | `/settings` | viewer |
+| GET/POST | `/contacts` · PUT/DELETE `/contacts/{id}` · POST `/contacts/test` | admin |
+| GET | `/monitoring` (état du parc) | jeton Zabbix |
+| POST/DELETE | `/monitoring/token` | admin |
+| GET | `/monitoring/templates/{homeostat-zabbix-7.0.yaml\|homeostat-zabbix-8.0.yaml}` | viewer |
 | GET/POST | `/users` · PATCH/DELETE `/users/{id}` | admin |
 
 Hors `/api` : `/auth/oidc/login`, `/auth/oidc/callback`, `/healthz`, `/install.sh`, `/install.ps1`, `/downloads/*`.
@@ -812,7 +913,7 @@ URL de redirection à déclarer chez l'IdP : `https://<serveur>:7272/auth/oidc/c
 * `log.json = true` produit du JSON (Loki, ELK, Graylog).
 * Événements audités : connexions (réussies/échouées, méthode, IP), création/modification/suppression
   de hosts, groupes, politiques, utilisateurs, enrôlements, jobs manuels, déclenchements
-  instantanés/planifiés, résultats de patch, réinitialisations de mot de passe en CLI.
+  automatiques/planifiés, résultats de patch, réinitialisations de mot de passe en CLI.
 
 ---
 
@@ -830,9 +931,11 @@ Fichier `<data_dir>/homeostat.db` (mode WAL, clés étrangères actives). Migrat
 | `hosts` | id (UUID = CN du certificat), nom, OS déclaré, groupe, statut, jeton d'enrôlement (hash), empreinte du certificat, infos système, dernier contact, dernier créneau planifié, erreur de rafraîchissement des MAJ (et depuis quand), espace disque (`disks`, JSON), alertes déjà envoyées (`disk_low_notified`, `offline_notified`) |
 | `packages` | inventaire installé (remplacé à chaque inventaire), `user_name` = compte pour une application Windows par utilisateur |
 | `updates` | MAJ disponibles (remplacées à chaque inventaire), origine APT/winget, catégorie WU, `banned` = raison ou NULL, `held` = retenue par `apt-mark hold` |
+| `containers` | conteneurs relevés : image, projet et service Compose, état, `banned`, `rejected` = version refusée |
+| `contacts` | contacts de notification : moyen et réglages (secrets compris), événements, dernier envoi, dernière erreur |
 | `host_bans` | bannissements par host : motif, note, auteur, date |
 | `policies` | politiques (`scope` = global/group/host, `scope_id`), dont `blocked` (catégories bannies) et `autoremove` |
-| `jobs` | file + historique : type (`scan`, `upgrade`, `reboot`, `repair`), paramètres JSON, déclencheur, statut, horodatages, échéance `not_after`, sortie, erreur, MAJ appliquées, paquets supprimés, étapes horodatées (`steps`) |
+| `jobs` | file + historique : type (`scan`, `upgrade`, `containers`, `reboot`, `repair`), paramètres JSON, déclencheur, statut, horodatages, échéance `not_after`, sortie, erreur, MAJ appliquées, paquets supprimés, étapes horodatées (`steps`) |
 | `alerts` | alertes ouvertes et résolues : host, type, gravité, message, job, dates, auteur de la résolution |
 | `fleet_daily` | un relevé par jour : hosts, MAJ en attente, dont sécurité (courbe du dashboard) |
 | `audit_log` | piste d'audit |
@@ -871,15 +974,16 @@ Clés importantes :
 | `agents.enroll_token_hours` | 72 | |
 | `agents.offline_after_secs` | 180 | |
 | `agents.job_timeout_minutes` | 240 | |
-| `agents.retry_after_failure_minutes` | 60 | mode instantané |
+| `agents.retry_after_failure_minutes` | 60 | mode automatique |
 | `agents.disk_min_free_mb` | 1024 | Debian : seuil d'alerte de `/` et `/var` |
 | `agents.boot_min_free_mb` | 200 | Debian : seuil d'alerte de `/boot` (un noyau ≈ 70 Mo) |
 | `agents.windows_min_free_mb` | 10240 | Windows : seuil par volume |
 | `agents.reboot_timeout_minutes` | 15 | délai de retour après un redémarrage avant alerte |
 | `log.*` | voir §12 | |
-| `notify.webhook_url` | vide | événements : `job.success`, `job.failed`, `host.offline`, `host.online`, `host.disk_low`, `host.reboot_timeout`, `host.reboot_failed_units`, `host.rebooted` |
-| `notify.on_failure` / `notify.on_success` | oui / non | patchs |
-| `notify.on_host_events` | oui | hors ligne, de retour, disque presque plein, redémarrage |
+| `notify.webhook_url` | vide | événements : `job.success`, `job.failed`, `host.offline`, `host.online`, `host.disk_low`, `host.reboot_timeout`, `host.reboot_failed_units`, `host.rebooted`, `host.docker_missing` |
+| `notify.on_failure` / `notify.on_success` | oui / non | patchs, système et conteneurs |
+| `notify.on_host_events` | oui | hors ligne, de retour, disque presque plein, redémarrage, Docker introuvable |
+| `notify.telegram_api` | `https://api.telegram.org` | à changer seulement pour un serveur Bot API hébergé chez soi |
 
 Commandes CLI du serveur :
 
@@ -1043,6 +1147,8 @@ Sauvegarde à chaud cohérente : `sqlite3 homeostat.db ".backup /sauvegarde/home
   certificat sont conservés.
 * **0.2.0** : l'ordre serveur / agents n'a pas d'importance. Seul le journal en direct demande des
   agents 0.2.0.
+* **0.3.0** : l'ordre n'a pas d'importance non plus. Les conteneurs demandent des agents 0.3.0 ; sur un
+  agent plus ancien, l'onglet le dit et rien n'est envoyé.
 
 ### Dépannage
 
@@ -1062,6 +1168,8 @@ Sauvegarde à chaud cohérente : `sqlite3 homeostat.db ".backup /sauvegarde/home
 | Windows : `winget introuvable` | App Installer absent (Server ≤ 2019, images LTSC) ; WU continue de fonctionner |
 | Windows : erreur WUA `0x8024402C` / `0x80072EE2` | Accès Windows Update/WSUS (proxy, GPO) |
 | Patch planifié non déclenché | Vérifier fuseau horaire, jours, la fenêtre de 59 min, et que le host est `active` |
+| Conteneur « Non vérifié » | Registre injoignable, limite de demandes atteinte ou image privée : `sudo docker login <registre>` sur la machine |
+| Zabbix : `401` sur `homeostat.status` | Jeton remplacé ou révoqué : remettre le nouveau dans `{$HOMEOSTAT.TOKEN}` |
 | Mot de passe admin perdu | `homeostat-server reset-password admin` |
 
 Diagnostic agent hors serveur : `homeostat-agent inventory --refresh` (JSON complet),
@@ -1082,6 +1190,7 @@ Limites actuelles :
 * Pas d'auto-mise à jour des agents (redéployer le `.deb` / relancer la commande Windows).
 * Pas de pré/post-scripts (ex. vider un nœud de cluster avant patch).
 * Pas de fenêtre de maintenance avec heure de fin ni de déploiement par vagues (canary).
+* Conteneurs : Docker Compose sous Debian seulement (ni Swarm, ni Podman, ni Docker Desktop sous Windows).
 * LDAP/OIDC configurés par fichier (pas encore depuis l'UI).
 * Pas d'export de rapports (CSV/PDF) ni de métriques Prometheus.
 
@@ -1092,6 +1201,6 @@ Suggestions d'évolution (par priorité) :
 3. **Vagues / canary** : patcher d'abord un sous-groupe, attendre N heures sans échec, puis le reste.
 4. **Fenêtres de maintenance** (début/fin) et report automatique.
 5. **Corrélation CVE** (Debian Security Tracker / MSRC) et score de risque par host.
-6. Export **CSV/PDF** de conformité, endpoint **/metrics** Prometheus, notifications e-mail.
+6. Export **CSV/PDF** de conformité, endpoint **/metrics** Prometheus.
 7. Agents **arm64**, support **Ubuntu** et **RHEL/dnf**, paquet **MSI** signé pour GPO/Intune.
 8. Haute disponibilité : PostgreSQL en option.

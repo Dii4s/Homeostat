@@ -9,10 +9,13 @@
 mod agent_api;
 mod alerts;
 mod config;
+mod contacts;
+mod containers;
 mod db;
 mod health;
 mod live;
 mod logging;
+mod monitoring;
 mod notify;
 mod pki;
 mod policy;
@@ -234,7 +237,10 @@ async fn run(cfg: Config) -> anyhow::Result<()> {
         .user_agent(concat!("homeostat/", env!("CARGO_PKG_VERSION")))
         .build()?;
 
-    let st = Arc::new(AppState {
+    let guards = security::Guards::new(cfg.web.login_max_failures, cfg.web.lockout_minutes);
+    let proxies = security::TrustedProxies::parse(&cfg.web.trusted_proxies)?;
+    let st = Arc::new_cyclic(|this| AppState {
+        this: this.clone(),
         cfg: cfg.clone(),
         db,
         pki,
@@ -242,8 +248,9 @@ async fn run(cfg: Config) -> anyhow::Result<()> {
         live: Default::default(),
         http,
         started_at: chrono::Utc::now(),
-        guards: security::Guards::new(cfg.web.login_max_failures, cfg.web.lockout_minutes),
-        proxies: security::TrustedProxies::parse(&cfg.web.trusted_proxies)?,
+        guards,
+        proxies,
+        notices: Default::default(),
     });
     security_warnings(&st);
     bootstrap_admin(&st).await?;

@@ -81,6 +81,7 @@ pub async fn check_disks(
         crate::notify::host_event(
             st,
             "host.disk_low",
+            host_id,
             host_name,
             &format!("💾 Homeostat — {host_name} : disque presque plein — {msg}"),
             json!({ "alerts": alerts }),
@@ -125,6 +126,7 @@ pub async fn check_presence(st: &AppState) -> anyhow::Result<()> {
                 crate::notify::host_event(
                     st,
                     "host.offline",
+                    &id,
                     &name,
                     &format!("🔌 Homeostat — {name} hors ligne (dernier contact {last_seen})"),
                     json!({ "last_seen": last_seen }),
@@ -149,6 +151,7 @@ pub async fn check_presence(st: &AppState) -> anyhow::Result<()> {
                 crate::notify::host_event(
                     st,
                     "host.online",
+                    &id,
                     &name,
                     &format!("🟢 Homeostat — {name} de nouveau en ligne"),
                     json!({}),
@@ -315,6 +318,7 @@ pub async fn check_reboot(
         crate::notify::host_event(
             st,
             "host.reboot_failed_units",
+            host_id,
             name,
             &format!(
                 "⚠️ Homeostat — {name} : service(s) en échec après le redémarrage : {}",
@@ -326,6 +330,7 @@ pub async fn check_reboot(
         crate::notify::host_event(
             st,
             "host.rebooted",
+            host_id,
             name,
             &format!(
                 "🟢 Homeostat — {name} revenue {} min après le redémarrage",
@@ -412,6 +417,7 @@ pub async fn check_late_reboots(st: &AppState) -> anyhow::Result<()> {
         crate::notify::host_event(
             st,
             "host.reboot_timeout",
+            &id,
             &name,
             &format!("🚨 Homeostat — {name} : {text}"),
             json!({ "job_id": job_id, "minutes": minutes, "online": online }),

@@ -3,11 +3,11 @@
 use crate::client::{Api, AGENT_VERSION};
 use crate::config::{AgentConfig, Paths};
 use crate::live::{self, Sent};
-use crate::{collect, current_os, sysinfo};
+use crate::{collect, current_os, sysinfo, DockerCache};
 use anyhow::Result;
 use chrono::Utc;
 use homeostat_common::*;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, Mutex};
@@ -20,6 +20,11 @@ pub struct Agent {
     /// Sérialise scans et jobs (verrou apt / WUA).
     work: Mutex<()>,
     scan_interval: AtomicU32,
+    /// Signale un nouvel intervalle à la boucle des scans.
+    interval_changed: tokio::sync::Notify,
+    /// Le serveur demande de suivre les conteneurs de cette machine.
+    docker: AtomicBool,
+    docker_cache: DockerCache,
     /// Dernière tentative de renouvellement (au plus une par heure).
     last_renewal: std::sync::Mutex<Option<std::time::Instant>>,
 }
@@ -27,13 +32,20 @@ pub struct Agent {
 impl Agent {
     pub fn new(cfg: AgentConfig, paths: Paths) -> Result<Arc<Self>> {
         let api = Arc::new(Api::new(&cfg, &paths)?);
-        let interval = cfg.scan_interval_minutes.max(5);
+        let known = load_settings(&paths);
+        let interval = known
+            .as_ref()
+            .map_or(cfg.scan_interval_minutes, |s| s.scan_interval_minutes)
+            .max(5);
         Ok(Arc::new(Agent {
             cfg,
             paths,
             api: std::sync::RwLock::new(api),
             work: Mutex::new(()),
             scan_interval: AtomicU32::new(interval),
+            interval_changed: Default::default(),
+            docker: AtomicBool::new(known.is_some_and(|s| s.docker)),
+            docker_cache: Default::default(),
             last_renewal: std::sync::Mutex::new(None),
         }))
     }
@@ -93,11 +105,19 @@ impl Agent {
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(20)).await;
             loop {
-                if let Err(e) = me.scan_and_report(true).await {
+                let start = tokio::time::Instant::now();
+                if let Err(e) = me.scan_and_report(true, false).await {
                     tracing::warn!("scan périodique: {e:#}");
                 }
-                let mins = me.scan_interval.load(Ordering::Relaxed).max(5);
-                tokio::time::sleep(Duration::from_secs(mins as u64 * 60)).await;
+                // Un intervalle raccourci compte depuis le dernier scan.
+                loop {
+                    let mins = me.scan_interval.load(Ordering::Relaxed).max(5);
+                    let next = start + Duration::from_secs(mins as u64 * 60);
+                    tokio::select! {
+                        _ = tokio::time::sleep_until(next) => break,
+                        _ = me.interval_changed.notified() => {}
+                    }
+                }
             }
         });
 
@@ -110,10 +130,7 @@ impl Agent {
                     if resp.settings.renew_cert {
                         self.renew_certificate().await;
                     }
-                    if resp.settings.scan_interval_minutes > 0 {
-                        self.scan_interval
-                            .store(resp.settings.scan_interval_minutes, Ordering::Relaxed);
-                    }
+                    self.apply_settings(&resp.settings);
                     for job in resp.jobs {
                         tracing::info!(job = job.id, kind = ?job.kind, "job reçu");
                         let _ = tx.send(job).await;
@@ -128,9 +145,40 @@ impl Agent {
         }
     }
 
-    async fn scan_and_report(&self, refresh: bool) -> Result<Inventory> {
+    fn apply_settings(&self, s: &AgentSettings) {
+        let mins = match s.scan_interval_minutes {
+            0 => self.scan_interval.load(Ordering::Relaxed),
+            m => m,
+        };
+        let interval_changed = self.scan_interval.swap(mins, Ordering::Relaxed) != mins;
+        let docker_changed = self.docker.swap(s.docker, Ordering::Relaxed) != s.docker;
+        if interval_changed {
+            tracing::info!("scan toutes les {mins} min");
+            self.interval_changed.notify_one();
+        }
+        if interval_changed || docker_changed {
+            // Retenus pour le premier scan après un redémarrage de l'agent.
+            let known = AgentSettings {
+                scan_interval_minutes: mins,
+                renew_cert: false,
+                docker: s.docker,
+            };
+            let r = serde_json::to_vec(&known)
+                .map_err(anyhow::Error::from)
+                .and_then(|b| Ok(std::fs::write(self.paths.settings(), b)?));
+            if let Err(e) = r {
+                tracing::warn!("réglages non enregistrés : {e:#}");
+            }
+        }
+    }
+
+    /// `force` : interroger les registres de conteneurs même si c'est récent.
+    async fn scan_and_report(&self, refresh: bool, force: bool) -> Result<Inventory> {
         let _g = self.work.lock().await;
-        let inv = self.inventory(refresh).await?;
+        let mut inv = self.inventory(refresh).await?;
+        if self.docker.load(Ordering::Relaxed) {
+            inv.docker = crate::docker_report(&self.docker_cache, force).await;
+        }
         self.api().inventory(&inv).await?;
         tracing::info!(
             packages = inv.packages.len(),
@@ -160,6 +208,7 @@ impl Agent {
             disks: c.disks,
             boot_time: c.boot_time,
             failed_units: c.failed_units,
+            docker: None,
         })
     }
 
@@ -251,16 +300,17 @@ impl Agent {
             tracing::warn!("marqueur de job: {e:#}");
         }
         let mut res = match &job.kind {
-            JobKind::Scan => match self.scan_and_report(true).await {
+            JobKind::Scan => match self.scan_and_report(true, true).await {
                 Ok(inv) => JobResult {
                     outcome: if inv.update_error.is_some() { JobOutcome::Failed } else { JobOutcome::Success },
                     output: format!(
-                        "Inventaire : {} logiciel(s)/paquet(s), {} mise(s) à jour disponible(s), redémarrage requis : {}\n{}{}",
+                        "Inventaire : {} logiciel(s)/paquet(s), {} mise(s) à jour disponible(s), redémarrage requis : {}\n{}{}{}",
                         inv.packages.len(),
                         inv.updates.len(),
                         if inv.reboot_required { "oui" } else { "non" },
                         inv.update_error.as_ref().map(|e| format!("ERREUR : liste des MAJ non rafraîchie : {e}\n")).unwrap_or_default(),
-                        inv.warnings.iter().map(|w| format!("AVERTISSEMENT : {w}\n")).collect::<String>()
+                        inv.warnings.iter().map(|w| format!("AVERTISSEMENT : {w}\n")).collect::<String>(),
+                        inv.docker.as_ref().map(docker_summary).unwrap_or_default(),
                     ),
                     reboot_required: inv.reboot_required,
                     error: inv.update_error.clone(),
@@ -292,6 +342,16 @@ impl Agent {
                 )
                 .await
             }
+            JobKind::Containers { only, exclusions, cleanup } => {
+                let _g = self.work.lock().await;
+                let (o, rejected) = self
+                    .followed(
+                        job.id,
+                        crate::update_containers(&self.paths, &self.docker_cache, job.id, only, exclusions, *cleanup, &mut log),
+                    )
+                    .await;
+                self.containers_result(o, rejected, log).await
+            }
             JobKind::Reboot => unreachable!(),
         };
         res.output = truncate_log(&res.output, 1_500_000);
@@ -303,9 +363,11 @@ impl Agent {
         // Inventaire à jour après un patch ou une réparation.
         if matches!(
             job.kind,
-            JobKind::Upgrade { .. } | JobKind::Repair { apply: true, .. }
+            JobKind::Upgrade { .. }
+                | JobKind::Repair { apply: true, .. }
+                | JobKind::Containers { .. }
         ) {
-            if let Err(e) = self.scan_and_report(false).await {
+            if let Err(e) = self.scan_and_report(false, false).await {
                 tracing::warn!("inventaire post-patch: {e:#}");
             }
         }
@@ -329,6 +391,23 @@ impl Agent {
             "L'agent s'est arrêté pendant ce job (démarré le {}).\n",
             m.started_at
         );
+        if m.kind == "containers" {
+            let resumed = self
+                .followed(
+                    m.id,
+                    crate::resume_containers(&self.paths, &self.docker_cache, m.id, &mut log),
+                )
+                .await;
+            let res = match resumed {
+                Some((o, rejected)) => self.containers_result(o, rejected, log).await,
+                None => fail(format!(
+                    "{log}interrompu avant d'avoir commencé : aucun conteneur n'a été touché"
+                )),
+            };
+            drop(guard);
+            self.close_recovered(&m, &res).await;
+            return;
+        }
         let resumed = self
             .followed(m.id, crate::resume_interrupted(&self.paths, m.id, &mut log))
             .await;
@@ -390,6 +469,7 @@ impl Agent {
                     rebooting,
                     error,
                     removed: o.removed,
+                    ..empty_result()
                 }
             }
             None => {
@@ -417,18 +497,51 @@ impl Agent {
             }
         };
         drop(guard);
-        let rebooting = res.rebooting;
-        self.send_result(m.id, &res).await;
-        JobMarker::clear_if(&self.paths, m.id);
-        crate::clear_job_files(&self.paths, m.id);
-        if let Err(e) = self.scan_and_report(false).await {
-            tracing::warn!("inventaire après interruption: {e:#}");
-        }
-        if rebooting {
+        self.close_recovered(&m, &res).await;
+        if res.rebooting {
             let mut l = String::new();
             if let Err(e) = crate::schedule_reboot(&mut l).await {
                 tracing::error!("redémarrage: {e:#}");
             }
+        }
+    }
+
+    /// Envoie le bilan d'un job repris, puis un inventaire à jour.
+    async fn close_recovered(&self, m: &JobMarker, res: &JobResult) {
+        self.send_result(m.id, res).await;
+        JobMarker::clear_if(&self.paths, m.id);
+        crate::clear_job_files(&self.paths, m.id);
+        if let Err(e) = self.scan_and_report(false, false).await {
+            tracing::warn!("inventaire après interruption: {e:#}");
+        }
+    }
+
+    async fn containers_result(
+        &self,
+        o: crate::ApplyOutcome,
+        rejected: Vec<String>,
+        mut log: String,
+    ) -> JobResult {
+        log.push_str(&format!(
+            "\nRésultat : {} conteneur(s) mis à jour, {} en échec\n",
+            o.applied.len(),
+            o.failed.len()
+        ));
+        if let (Some(e), true) = (&o.error, o.failed.is_empty()) {
+            log.push_str(&format!("ERREUR : {e}\n"));
+        }
+        JobResult {
+            outcome: match o.error {
+                None => JobOutcome::Success,
+                Some(_) => JobOutcome::Failed,
+            },
+            output: log,
+            applied: o.applied,
+            failed: o.failed,
+            error: o.error,
+            rejected,
+            reboot_required: crate::reboot_required(&self.paths).await,
+            ..empty_result()
         }
     }
 
@@ -587,8 +700,35 @@ impl Agent {
             rebooting,
             error,
             removed,
+            ..empty_result()
         }
     }
+}
+
+/// Réglages reçus du serveur avant l'arrêt de l'agent.
+pub fn load_settings(paths: &Paths) -> Option<AgentSettings> {
+    serde_json::from_slice(&std::fs::read(paths.settings()).ok()?).ok()
+}
+
+/// Lignes du journal d'un scan sur les conteneurs.
+fn docker_summary(r: &DockerReport) -> String {
+    if r.issue.is_some() {
+        let checks: String = r
+            .checks
+            .iter()
+            .map(|c| {
+                let mark = if c.found { "trouvé" } else { "NON TROUVÉ" };
+                format!("  {} : {mark} ({})\n", c.what, c.detail)
+            })
+            .collect();
+        return format!("AVERTISSEMENT : conteneurs non gérés, Docker inutilisable\n{checks}");
+    }
+    let n = |s: ContainerState| r.containers.iter().filter(|c| c.state == s).count();
+    format!(
+        "Conteneurs : {}, dont {} avec une mise à jour disponible\n",
+        r.containers.len(),
+        n(ContainerState::Available)
+    )
 }
 
 fn empty_result() -> JobResult {
@@ -601,6 +741,7 @@ fn empty_result() -> JobResult {
         rebooting: false,
         error: None,
         removed: vec![],
+        rejected: vec![],
     }
 }
 

@@ -7,13 +7,16 @@ Gestion centralisée des mises à jour pour parcs **Debian 13** et **Windows**, 
 <sub>Dashboard sur un parc de test fictif : 12 hosts Debian et Windows.</sub>
 
 - Agents légers (binaire unique) qui remontent **paquets / applications installées** et **mises à jour disponibles** (apt, Windows Update, winget)
-- Patch **instantané**, **planifié** (jours + heure + fuseau) ou **manuel**, par **host** ou **groupe**
+- Patch **automatique** (toutes les 5 min, 30 min, 1 h ou 1 jour, tout ou sécurité seulement), **planifié** (jours + heure + fuseau) ou **manuel**, par **host** ou **groupe**
+- **Conteneurs Docker Compose** : nouvelles images détectées, mise à jour, retour à l'ancienne si la nouvelle ne démarre pas
 - Interface web (port **7272**) : tableau de bord, hosts, planification, alertes, recherche globale (`Ctrl K`), thème clair ou sombre
 - **Journal en direct** des patchs : étape, avancement, sortie d'apt ou de winget
 - Canal agents **mTLS** (port **7171**) avec CA interne et enrôlement par jeton à usage unique
 - Authentification **locale**, **LDAP / Active Directory**, **OIDC**
 - Déploiement **Docker** ou **paquet `.deb` natif** (le service se crée tout seul)
-- Journaux fichiers à rotation, audit complet, sortie de chaque patch, webhooks
+- Journaux fichiers à rotation, audit complet, sortie de chaque patch
+- **Notifications** : e-mail, Discord, Telegram, ntfy, Gotify, webhook
+- Modèles **Zabbix** 7.0 LTS et 8.0, serveur natif ou en conteneur
 
 📘 **Toute la documentation technique : [`docs/TECHNIQUE.md`](docs/TECHNIQUE.md)**
 
@@ -118,14 +121,21 @@ La commande vérifie l'empreinte du serveur, installe l'agent en service (`homeo
 | Mode | Effet |
 |---|---|
 | Manuel | Rien d'automatique : bouton **Patcher** sur le host, le groupe, ou en masse |
-| Instantané | Patch dès qu'une MAJ est détectée |
+| Automatique | Vérification toutes les 5 min, 30 min, 1 h ou 1 jour ; ce qui est trouvé est installé aussitôt |
 | Planifié | Jours + heure + fuseau (ex. lun–ven 03:00 Europe/Paris) |
 
 Réglages associés : sécurité seulement ou tout, redémarrage (jamais / si requis / toujours), sources (apt, Windows Update, winget), exclusions (`linux-image-*`, `Mozilla.Firefox`…).
 
 **Bannir des mises à jour** — dans la même politique (donc héritée global > groupe > host), cochez les catégories à ne jamais installer : bêta / pré-versions, préversions Windows, pilotes (coché par défaut), versions majeures, noyau Linux, backports / testing. Pour une MAJ précise sur un seul host : onglet **Mises à jour** → **Bannir** (réversible avec **Autoriser**). Les MAJ bannies restent affichées avec la raison, ne sont jamais installées (même sélectionnées) et ne comptent pas dans « MAJ en attente ».
 
-### 5. Vérifier
+**Conteneurs** : cocher **Cette machine a Docker** en ajoutant le host (ou plus tard, onglet **Conteneurs**). Si Docker ou Compose manque, l'onglet dit ce qui a été cherché et comment corriger. Pour les mettre à jour sans intervention, cocher **Mettre aussi à jour les conteneurs** dans la politique.
+
+### 5. Être prévenu et superviser
+
+- **Paramètres → Contacts** : e-mail, Discord, Telegram, ntfy, Gotify ou webhook, avec choix des événements et bouton d'essai.
+- **Paramètres → Zabbix** : modèle à importer (7.0 LTS ou 8.0) et jeton à créer.
+
+### 6. Vérifier
 
 - **Dashboard** : état du parc, MAJ en attente et leur évolution, derniers patchs, alertes ouvertes.
 - **Patchs** : étapes et journal, en direct pendant l'exécution.

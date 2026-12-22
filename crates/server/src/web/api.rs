@@ -2,6 +2,7 @@
 
 use super::auth::{random_token, CurrentUser, Role};
 use crate::agent_api::hash_token;
+use crate::containers;
 use crate::db;
 use crate::logging;
 use crate::policy::{self, Policy, PolicyInput};
@@ -68,6 +69,17 @@ pub struct HostRow {
     pub last_patch_at: Option<String>,
     pub last_patch_error: Option<String>,
     pub active_jobs: i64,
+    /// Gestion des conteneurs activée, et dernier état de Docker (JSON).
+    pub docker: bool,
+    pub docker_report: Option<String>,
+    pub container_count: i64,
+    pub pending_containers: i64,
+    /// Conteneurs à l'arrêt après une mise à jour ratée.
+    pub broken_containers: i64,
+    pub last_containers_id: Option<i64>,
+    pub last_containers_status: Option<String>,
+    pub last_containers_at: Option<String>,
+    pub last_containers_error: Option<String>,
     #[sqlx(skip)]
     pub state: String,
     /// Systèmes de fichiers sous le seuil d'espace libre.
@@ -76,6 +88,9 @@ pub struct HostRow {
     /// Pas revenue dans le délai après un redémarrage.
     #[sqlx(skip)]
     pub reboot_late: bool,
+    /// Docker attendu mais inutilisable.
+    #[sqlx(skip)]
+    pub docker_issue: Option<homeostat_common::DockerIssue>,
 }
 
 const HOST_SELECT: &str = "
@@ -93,7 +108,15 @@ SELECT h.id, h.name, h.os, h.group_id, g.name AS group_name, h.status, h.notes, 
        (SELECT j.status FROM jobs j WHERE j.host_id = h.id AND j.kind = 'upgrade' AND j.status IN ('success','failed') ORDER BY j.id DESC LIMIT 1) AS last_patch_status,
        (SELECT j.finished_at FROM jobs j WHERE j.host_id = h.id AND j.kind = 'upgrade' AND j.status IN ('success','failed') ORDER BY j.id DESC LIMIT 1) AS last_patch_at,
        (SELECT j.error FROM jobs j WHERE j.host_id = h.id AND j.kind = 'upgrade' AND j.status IN ('success','failed') ORDER BY j.id DESC LIMIT 1) AS last_patch_error,
-       (SELECT COUNT(*) FROM jobs j WHERE j.host_id = h.id AND j.status IN ('queued','sent','running')) AS active_jobs
+       (SELECT COUNT(*) FROM jobs j WHERE j.host_id = h.id AND j.status IN ('queued','sent','running')) AS active_jobs,
+       h.docker, h.docker_report,
+       (SELECT COUNT(*) FROM containers c WHERE c.host_id = h.id) AS container_count,
+       (SELECT COUNT(*) FROM containers c WHERE c.host_id = h.id AND c.state = 'available' AND c.banned IS NULL) AS pending_containers,
+       (SELECT COUNT(*) FROM containers c WHERE c.host_id = h.id AND c.rejected IS NOT NULL AND c.running = 0) AS broken_containers,
+       (SELECT j.id FROM jobs j WHERE j.host_id = h.id AND j.kind = 'containers' AND j.status IN ('success','failed') ORDER BY j.id DESC LIMIT 1) AS last_containers_id,
+       (SELECT j.status FROM jobs j WHERE j.host_id = h.id AND j.kind = 'containers' AND j.status IN ('success','failed') ORDER BY j.id DESC LIMIT 1) AS last_containers_status,
+       (SELECT j.finished_at FROM jobs j WHERE j.host_id = h.id AND j.kind = 'containers' AND j.status IN ('success','failed') ORDER BY j.id DESC LIMIT 1) AS last_containers_at,
+       (SELECT j.error FROM jobs j WHERE j.host_id = h.id AND j.kind = 'containers' AND j.status IN ('success','failed') ORDER BY j.id DESC LIMIT 1) AS last_containers_error
 FROM hosts h LEFT JOIN groups g ON g.id = h.group_id";
 
 fn compute_state(st: &AppState, h: &mut HostRow) {
@@ -102,6 +125,11 @@ fn compute_state(st: &AppState, h: &mut HostRow) {
     h.disk_alerts = crate::health::disk_alerts(&st.cfg.agents, &h.os, &disks);
     h.reboot_late =
         h.reboot_pending_since.is_some() && h.reboot_late_notified == crate::health::LATE_ALERTED;
+    h.docker_issue = h
+        .docker_report
+        .as_deref()
+        .and_then(|r| serde_json::from_str::<homeostat_common::DockerReport>(r).ok())
+        .and_then(|r| r.issue);
     let online = h
         .last_seen
         .as_deref()
@@ -187,6 +215,9 @@ pub struct NewHost {
     group_id: Option<i64>,
     #[serde(default)]
     notes: String,
+    /// Suivre et mettre à jour les conteneurs Docker de la machine (Debian).
+    #[serde(default)]
+    docker: bool,
 }
 
 #[derive(Serialize)]
@@ -212,6 +243,8 @@ async fn new_token(st: &AppState, host_id: &str) -> ApiResult<EnrollInfo> {
     })
 }
 
+const DOCKER_DEBIAN_ONLY: &str = "conteneurs gérés uniquement sur les hosts Debian";
+
 pub async fn create_host(
     State(st): State<Shared>,
     u: CurrentUser,
@@ -224,13 +257,17 @@ pub async fn create_host(
     }
     let os =
         OsKind::parse(&n.os).ok_or_else(|| ApiError::bad("OS invalide (debian ou windows)"))?;
+    if n.docker && os != OsKind::Debian {
+        return Err(ApiError::bad(DOCKER_DEBIAN_ONLY));
+    }
     let id = uuid::Uuid::new_v4().to_string();
-    sqlx::query("INSERT INTO hosts (id, name, os, group_id, notes) VALUES (?,?,?,?,?)")
+    sqlx::query("INSERT INTO hosts (id, name, os, group_id, notes, docker) VALUES (?,?,?,?,?,?)")
         .bind(&id)
         .bind(name)
         .bind(os.as_str())
         .bind(n.group_id)
         .bind(&n.notes)
+        .bind(n.docker)
         .execute(&st.db)
         .await?;
     let enroll = new_token(&st, &id).await?;
@@ -276,6 +313,7 @@ pub struct HostPatch {
     name: Option<String>,
     group_id: Option<Option<i64>>,
     notes: Option<String>,
+    docker: Option<bool>,
 }
 
 pub async fn update_host(
@@ -286,6 +324,9 @@ pub async fn update_host(
 ) -> ApiResult<Json<HostRow>> {
     u.require(Role::Operator)?;
     let h = load_host(&st, &id).await?;
+    if p.docker == Some(true) && h.os != "debian" {
+        return Err(ApiError::bad(DOCKER_DEBIAN_ONLY));
+    }
     if let Some(n) = p.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
         sqlx::query("UPDATE hosts SET name = ? WHERE id = ?")
             .bind(n)
@@ -307,10 +348,25 @@ pub async fn update_host(
             .execute(&st.db)
             .await?;
     }
-    db::audit(&st.db, &u.username, "host.updated", &h.name, "").await;
+    let mut details = "";
+    if let Some(on) = p.docker {
+        if containers::set_enabled(&st.db, &id, on).await? {
+            details = if on {
+                "gestion des conteneurs activée"
+            } else {
+                "gestion des conteneurs désactivée"
+            };
+            if on && h.status == "active" {
+                // Un scan déjà en attente convient aussi.
+                let _ = policy::create_job(&st, &id, &JobKind::Scan, "system", &u.username).await;
+            }
+        }
+    }
+    db::audit(&st.db, &u.username, "host.updated", &h.name, details).await;
     let h = load_host(&st, &id).await?;
     // Changement de groupe = autre politique héritée.
     policy::refresh_banned(&st.db, &id, h.group_id).await?;
+    crate::alerts::check_host(&st, &id).await;
     Ok(Json(load_host(&st, &id).await?))
 }
 
@@ -449,6 +505,39 @@ pub async fn host_updates(
         .collect::<Vec<_>>())))
 }
 
+pub async fn host_containers(
+    State(st): State<Shared>,
+    _u: CurrentUser,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Vec<ContainerRow>>> {
+    let rows = sqlx::query_as(
+        "SELECT name, image, project, service, running, version, state, current, latest, note, banned,
+                rejected IS NOT NULL AS rejected
+         FROM containers WHERE host_id = ? ORDER BY project IS NULL, project, name",
+    )
+    .bind(&id)
+    .fetch_all(&st.db)
+    .await?;
+    Ok(Json(rows))
+}
+
+#[derive(Serialize, sqlx::FromRow)]
+pub struct ContainerRow {
+    name: String,
+    image: String,
+    project: Option<String>,
+    service: Option<String>,
+    running: bool,
+    version: Option<String>,
+    state: String,
+    current: Option<String>,
+    latest: Option<String>,
+    note: Option<String>,
+    banned: Option<String>,
+    /// Cette version n'a pas démarré : elle n'est plus proposée automatiquement.
+    rejected: bool,
+}
+
 // ---------------------------------------------------------------------------
 // Bannissements par host
 // ---------------------------------------------------------------------------
@@ -490,7 +579,7 @@ pub async fn add_ban(
             "motif invalide (nom, Id ou KB ; « * » en fin accepté ; 200 caractères max.)",
         ));
     }
-    if pattern == "*" {
+    if pattern == "*" || pattern.replace(' ', "").eq_ignore_ascii_case("docker:*") {
         return Err(ApiError::bad(
             "« * » bannirait tout : passez plutôt la politique du host en mode manuel",
         ));
@@ -562,6 +651,7 @@ async fn build_kind(
 ) -> ApiResult<JobKind> {
     Ok(match a.action.as_str() {
         "scan" => JobKind::Scan,
+        "containers" => containers::manual(st, host_id, group_id, &a.only).await?,
         "reboot" => JobKind::Reboot,
         "upgrade" => {
             let p = policy::effective(&st.db, host_id, group_id).await?;
@@ -635,7 +725,7 @@ async fn build_kind(
         }
         _ => {
             return Err(ApiError::bad(
-                "action inconnue (scan, upgrade, reboot, repair)",
+                "action inconnue (scan, upgrade, reboot, repair, containers)",
             ))
         }
     })
@@ -699,7 +789,13 @@ pub async fn bulk_action(
         ));
     }
     for h in targets {
-        let kind = build_kind(&st, &h.id, h.group_id, &b.action).await?;
+        let kind = match build_kind(&st, &h.id, h.group_id, &b.action).await {
+            Ok(k) => k,
+            Err(e) => {
+                skipped.push(json!({"host": h.name, "reason": e.1}));
+                continue;
+            }
+        };
         match policy::create_job(&st, &h.id, &kind, "manual", &u.username).await {
             Ok(j) => created.push(json!({"host": h.name, "job_id": j})),
             Err(e) => skipped.push(json!({"host": h.name, "reason": e.1})),
@@ -1182,6 +1278,7 @@ pub async fn dashboard(State(st): State<Shared>, _u: CurrentUser) -> ApiResult<J
         "hosts_with_updates": hosts.iter().filter(|h| h.pending_updates > 0).count(),
         "hosts_reboot_required": hosts.iter().filter(|h| h.reboot_required != 0).count(),
         "updates_pending": hosts.iter().map(|h| h.pending_updates).sum::<i64>(),
+        "containers_pending": hosts.iter().map(|h| h.pending_containers).sum::<i64>(),
         "updates_security": hosts.iter().map(|h| h.security_updates).sum::<i64>(),
         "updates_applied_30d": applied_30d,
         "updates_applied_total": applied_total,
@@ -1306,6 +1403,10 @@ pub async fn settings(State(st): State<Shared>, u: CurrentUser) -> ApiResult<Jso
             "oidc": { "enabled": a.oidc.enabled, "issuer": a.oidc.issuer_url, "label": a.oidc.label },
         },
         "notify": { "webhook": !st.cfg.notify.webhook_url.is_empty(), "on_failure": st.cfg.notify.on_failure, "on_success": st.cfg.notify.on_success },
+    });
+    v["monitoring"] = json!({
+        "enabled": crate::monitoring::enabled(&st).await?,
+        "url": format!("{}/api/monitoring", st.cfg.web_url()),
     });
     if u.role() == Role::Admin {
         v["paths"] = json!({

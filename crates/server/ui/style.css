@@ -221,7 +221,13 @@ textarea { min-height: 80px; resize: vertical; }
 .os-choice label { border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; cursor: pointer; flex-direction: row; align-items: center; gap: 11px; margin: 0; font-weight: 450; }
 .os-choice label:has(input:checked) { border-color: var(--accent); background: var(--accent-b); }
 
+label.opt { align-items: flex-start; border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; margin-bottom: 14px; cursor: pointer; }
+label.opt input { margin-top: 2px; }
+label.opt:has(input:checked) { border-color: var(--accent); background: var(--accent-b); }
+
 /* Boutons */
+.link { color: var(--accent); }
+.link:hover { text-decoration: underline; }
 .btn { display: inline-flex; align-items: center; justify-content: center; gap: 7px; padding: 7px 12px; border-radius: 7px; border: 1px solid var(--line); background: var(--panel); color: var(--ink); font-weight: 550; white-space: nowrap; }
 .btn:hover { background: var(--raise); text-decoration: none; }
 .btn:disabled { opacity: .5; cursor: not-allowed; }
@@ -255,6 +261,14 @@ pre.log { background: var(--term); color: var(--term-ink); padding: 14px 16px; b
 .cmd { background: var(--term); color: var(--term-ink); border-radius: 7px; padding: 12px 14px; font: 400 12.5px/1.6 "JetBrains Mono", monospace; font-variant-ligatures: none; overflow-wrap: anywhere; white-space: pre-wrap; margin: 10px 0 16px; }
 .cmd-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; font-weight: 570; }
 
+/* Ce que l'agent a cherché */
+.checklist { list-style: none; margin: 0 0 12px; padding: 0; }
+.checklist li { display: flex; gap: 11px; padding: 7px 0; }
+.checklist b { display: block; font-weight: 570; }
+.checklist span { font-size: 13px; overflow-wrap: anywhere; }
+.checklist .ok .i { color: var(--good-t); }
+.checklist .no .i { color: var(--crit-t); }
+
 /* Étapes d'un patch */
 .steps { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 8px; margin-bottom: 16px; }
 .steps div { border-top: 3px solid var(--line); padding-top: 8px; color: var(--ink3); }
@@ -277,6 +291,8 @@ pre.log { background: var(--term); color: var(--term-ink); padding: 14px 16px; b
 .prog .i { width: 22px; height: 22px; }
 .prog .ok, .prog .now { color: var(--ink); }
 .prog .ok .i { color: var(--good); }
+.prog .bad { color: var(--ink); }
+.prog .bad .i { color: var(--warn-t); }
 .prog .now .i { color: var(--accent); animation: pulse 1.6s infinite; }
 
 /* Fenêtres, notifications */

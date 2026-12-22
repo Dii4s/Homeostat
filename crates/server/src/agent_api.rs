@@ -388,9 +388,14 @@ async fn poll(
 
 async fn settings(st: &Shared, host: &AgentHost) -> sqlx::Result<AgentSettings> {
     let p = policy::effective(&st.db, &host.id, host.group_id).await?;
+    let docker: bool = sqlx::query_scalar("SELECT docker FROM hosts WHERE id = ?")
+        .bind(&host.id)
+        .fetch_one(&st.db)
+        .await?;
     Ok(AgentSettings {
         scan_interval_minutes: p.scan_interval.clamp(5, 10080) as u32,
         renew_cert: needs_renewal(st, host),
+        docker,
     })
 }
 
@@ -400,6 +405,10 @@ async fn inventory(
     Json(inv): Json<Inventory>,
 ) -> ApiResult<StatusCode> {
     save_inventory(&st.db, &host.id, &inv).await?;
+    if let Some(d) = &inv.docker {
+        crate::containers::save(&st.db, &host.id, d).await?;
+        crate::containers::notify_issue(&st, &host.id, &host.name, d).await?;
+    }
     crate::policy::refresh_banned(&st.db, &host.id, host.group_id).await?;
     crate::health::check_disks(&st, &host.id, &host.name, &inv.disks).await?;
     crate::health::check_reboot(&st, &host.id, &host.name, &inv).await?;
@@ -603,6 +612,7 @@ async fn job_result(
         .bind(&host.id)
         .execute(&st.db)
         .await?;
+    crate::containers::reject(&st.db, &host.id, &res.rejected).await?;
     if res.rebooting {
         crate::health::watch_reboot(&st.db, &host.id, id, Utc::now()).await?;
     }
@@ -702,6 +712,7 @@ mod tests {
             disks: vec![],
             boot_time: None,
             failed_units: vec![],
+            docker: None,
         }
     }
 
@@ -921,6 +932,7 @@ mod tests {
             rebooting: true,
             error: None,
             removed: vec![],
+            rejected: vec![],
         };
         assert_eq!(
             result_error(&base).as_deref(),

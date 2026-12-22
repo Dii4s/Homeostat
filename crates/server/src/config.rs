@@ -29,6 +29,8 @@ pub struct NotifySection {
     /// Événements des hosts : `host.offline`, `host.online`, `host.disk_low`,
     /// `host.reboot_timeout`, `host.reboot_failed_units`, `host.rebooted`.
     pub on_host_events: bool,
+    /// API Telegram (à changer seulement pour un serveur Bot API hébergé chez soi).
+    pub telegram_api: String,
 }
 
 impl Default for NotifySection {
@@ -38,6 +40,7 @@ impl Default for NotifySection {
             on_failure: true,
             on_success: false,
             on_host_events: true,
+            telegram_api: "https://api.telegram.org".into(),
         }
     }
 }
@@ -322,6 +325,20 @@ impl Config {
 
     pub fn db_path(&self) -> PathBuf {
         self.server.data_dir.join("homeostat.db")
+    }
+
+    /// URL de l'interface, pour les liens des notifications.
+    pub fn web_url(&self) -> String {
+        if !self.server.public_url.is_empty() {
+            return self.server.public_url.trim_end_matches('/').to_string();
+        }
+        let scheme = if self.web.tls == WebTls::Off {
+            "http"
+        } else {
+            "https"
+        };
+        let port = self.server.web_listen.rsplit(':').next().unwrap_or("7272");
+        format!("{scheme}://{}:{port}", self.server.public_host)
     }
 
     /// URL du canal agents telle qu'elle apparaît dans les commandes d'installation.

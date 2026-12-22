@@ -1,6 +1,7 @@
 //! Tâche de fond : déclenchement instantané / planifié des patchs, expiration des jobs,
 //! purge de l'historique.
 
+use crate::containers;
 use crate::db;
 use crate::policy;
 use crate::state::Shared;
@@ -105,16 +106,22 @@ async fn evaluate_policies(st: &Shared) -> anyhow::Result<()> {
         let p = policy::effective(&st.db, &h.id, h.group_id).await?;
         match p.mode.as_str() {
             "instant" => {
+                containers::instant(st, &h.id, &h.name, &p).await?;
                 let pending = policy::relevant_pending(&st.db, &h.id, &p).await?;
                 if pending == 0 {
                     continue;
                 }
-                // Pas de relance en boucle après un échec.
+                // Pas de relance en boucle après un échec (une réussite depuis lève l'attente).
                 let recent_fail: i64 = sqlx::query_scalar(
-                    "SELECT COUNT(*) FROM jobs WHERE host_id = ? AND kind = 'upgrade' AND status = 'failed' AND finished_at > ?",
+                    "SELECT COUNT(*) FROM jobs
+                     WHERE id = (SELECT MAX(id) FROM jobs WHERE host_id = ? AND kind = 'upgrade'
+                                                            AND status IN ('success','failed'))
+                       AND status = 'failed' AND finished_at > ?",
                 )
                 .bind(&h.id)
-                .bind(db::fmt(now - Duration::minutes(st.cfg.agents.retry_after_failure_minutes)))
+                .bind(db::fmt(
+                    now - Duration::minutes(st.cfg.agents.retry_after_failure_minutes),
+                ))
                 .fetch_one(&st.db)
                 .await?;
                 // Un patch vient de réussir mais l'inventaire n'est pas encore remonté.
@@ -165,6 +172,8 @@ async fn evaluate_policies(st: &Shared) -> anyhow::Result<()> {
                     .await?;
                 let kind = p.job_kind(&policy::host_bans(&st.db, &h.id).await?);
                 let not_after = now + Duration::minutes(p.window_minutes);
+                // Conteneurs d'abord : le patch du système peut finir par un redémarrage.
+                containers::scheduled(st, &h.id, &h.name, &p, &slot, not_after).await?;
                 match policy::create_job_until(
                     st,
                     &h.id,

@@ -168,7 +168,7 @@ impl UnitCtx {
             dir: dir.to_path_buf(),
         }
     }
-    fn sub(&self, suffix: &str) -> UnitCtx {
+    pub fn sub(&self, suffix: &str) -> UnitCtx {
         UnitCtx {
             unit: format!("{}-{suffix}", self.unit),
             dir: self.dir.clone(),
@@ -177,30 +177,36 @@ impl UnitCtx {
     pub fn log(&self) -> PathBuf {
         self.dir.join(format!("{}.log", self.unit))
     }
-    fn state(&self) -> PathBuf {
+    pub fn state(&self) -> PathBuf {
         self.dir.join(format!("{}.json", self.unit))
     }
 }
 
 /// Ligne de commande `systemd-run` qui lance `program args` dans l'unité `unit`,
-/// avec l'environnement apt, SANS attendre la fin.
+/// avec l'environnement `envs`, SANS attendre la fin.
 ///
 /// La sortie va dans un fichier (`log`) et non dans un tube vers l'agent (`--pipe`) :
 /// avec un tube, la mort de l'agent fermait le lecteur et la première écriture
 /// suivante de dpkg échouait (« Sub-process /usr/bin/dpkg exited unexpectedly »).
 /// `RemainAfterExit` garde l'unité chargée après la fin pour lire son vrai code
 /// (`systemctl show`) ; l'agent la nettoie ensuite.
-pub fn systemd_run_args(unit: &str, log: &str, program: &str, args: &[&str]) -> Vec<String> {
+pub fn systemd_run_args(
+    unit: &str,
+    log: &str,
+    envs: &[(&str, &str)],
+    program: &str,
+    args: &[&str],
+) -> Vec<String> {
     let mut v = vec![
         format!("--unit={unit}"),
-        "--description=Homeostat : mise à jour des paquets".to_string(),
+        "--description=Homeostat : mise à jour".to_string(),
         "--quiet".into(),
         "--service-type=exec".into(),
         "--property=RemainAfterExit=yes".into(),
         format!("--property=StandardOutput=append:{log}"),
         format!("--property=StandardError=append:{log}"),
     ];
-    v.extend(APT_ENV.iter().map(|(k, val)| format!("--setenv={k}={val}")));
+    v.extend(envs.iter().map(|(k, val)| format!("--setenv={k}={val}")));
     v.push(program.to_string());
     v.extend(args.iter().map(|s| s.to_string()));
     v
@@ -372,6 +378,7 @@ async fn collect_unit(c: &UnitCtx, end: &UnitEnd) -> Output {
 
 async fn run_in_unit(
     c: &UnitCtx,
+    envs: &[(&str, &str)],
     program: &str,
     args: &[&str],
     timeout: Duration,
@@ -379,7 +386,7 @@ async fn run_in_unit(
     std::fs::create_dir_all(&c.dir)?;
     // Créé avant le lancement : après un redémarrage, sa présence dit que l'unité a été lancée.
     std::fs::write(c.log(), b"")?;
-    let a = systemd_run_args(&c.unit, &c.log().to_string_lossy(), program, args);
+    let a = systemd_run_args(&c.unit, &c.log().to_string_lossy(), envs, program, args);
     let a: Vec<&str> = a.iter().map(|s| s.as_str()).collect();
     let started = run("systemd-run", &a, APT_ENV, Duration::from_secs(120)).await?;
     if !started.ok() {
@@ -403,9 +410,42 @@ async fn run_pkg(
     timeout: Duration,
 ) -> Result<Output> {
     match ctx {
-        Some(c) if has_systemd() => run_in_unit(c, program, args, timeout).await,
-        _ => run_live(program, args, APT_ENV, timeout).await,
+        Some(c) => run_detached(c, APT_ENV, program, args, timeout).await,
+        None => run_live(program, args, APT_ENV, timeout).await,
     }
+}
+
+/// Lance une commande qui doit aller au bout même si l'agent s'arrête : dans son unité
+/// systemd, ou directement sur une machine sans systemd.
+pub async fn run_detached(
+    c: &UnitCtx,
+    envs: &[(&str, &str)],
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<Output> {
+    if has_systemd() {
+        run_in_unit(c, envs, program, args, timeout).await
+    } else {
+        run_live(program, args, envs, timeout).await
+    }
+}
+
+/// Après un redémarrage de l'agent : attend la fin d'une commande lancée par
+/// [`run_detached`], si elle l'a été, et rend sa sortie.
+pub async fn finish_detached(c: &UnitCtx, timeout: Duration) -> Option<Output> {
+    if !c.log().exists() {
+        return None;
+    }
+    let end = if has_systemd() {
+        wait_unit(c, timeout).await.ok()?
+    } else {
+        UnitEnd {
+            code: None,
+            result: "interrompue avec l'agent".into(),
+        }
+    };
+    Some(collect_unit(c, &end).await)
 }
 
 /// État d'un patch ou d'une réparation, écrit avant de toucher aux paquets pour
@@ -446,6 +486,11 @@ pub fn clear_job_files(job: i64, dir: &Path) {
         let _ = std::fs::remove_file(c.log());
         let _ = std::fs::remove_file(c.sub("configure").log());
         let _ = std::fs::remove_file(c.sub("autoremove").log());
+    }
+    let c = UnitCtx::new(job, "containers", dir);
+    let _ = std::fs::remove_file(c.state());
+    for step in crate::docker::STEPS {
+        let _ = std::fs::remove_file(c.sub(step).log());
     }
 }
 
@@ -1632,6 +1677,7 @@ mod tests {
         let a = systemd_run_args(
             &unit,
             "/var/lib/homeostat-agent/tmp/homeostat-patch-42.log",
+            APT_ENV,
             "apt-get",
             &["-y", "dist-upgrade"],
         );

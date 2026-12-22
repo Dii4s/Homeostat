@@ -1,0 +1,1461 @@
+zabbix_export:
+  version: '8.0'
+  template_groups:
+  - uuid: a571c0d144b14fd4a87a9d9b2aa9fcd6
+    name: Templates/Applications
+  templates:
+  - uuid: 5f48f88fd6204725b1a8ecc55989cb00
+    template: Homeostat conteneur
+    name: Homeostat conteneur
+    description: |
+      Serveur Homeostat lancé avec Docker : conteneur, ressources, et état de tout le parc.
+
+      1. Dans Homeostat, Paramètres, Zabbix : créez le jeton de supervision.
+      2. Liez ce modèle au host Zabbix de la machine qui héberge Homeostat.
+      3. Sur ce host, remplissez les macros {$HOMEOSTAT.URL} et {$HOMEOSTAT.TOKEN}. L'adresse doit être joignable depuis le serveur ou le proxy Zabbix.
+      4. La machine doit avoir Zabbix agent 2, et son utilisateur accès à Docker : « usermod -aG docker zabbix », puis redémarrage de l'agent.
+    wizard_ready: 'YES'
+    readme: |
+      ## Homeostat conteneur
+
+      Serveur Homeostat lancé avec Docker : conteneur, ressources, et état de tout le parc.
+
+      ### Mise en place
+
+      1. Dans Homeostat, Paramètres, Zabbix : créez le jeton de supervision.
+      2. Liez ce modèle au host Zabbix de la machine qui héberge Homeostat.
+      3. Sur ce host, remplissez les macros {$HOMEOSTAT.URL} et {$HOMEOSTAT.TOKEN}. L'adresse doit être joignable depuis le serveur ou le proxy Zabbix.
+      4. La machine doit avoir Zabbix agent 2, et son utilisateur accès à Docker : « usermod -aG docker zabbix », puis redémarrage de l'agent.
+    vendor:
+      name: Homeostat
+      version: 8.0-1
+    groups:
+    - name: Templates/Applications
+    items:
+    - uuid: 2a6de6485fd34071b0c69c43bfa54aca
+      name: État du parc (brut)
+      type: HTTP_AGENT
+      key: homeostat.status
+      history: '0'
+      value_type: TEXT
+      trends: '0'
+      timeout: 15s
+      url: '{$HOMEOSTAT.URL}/api/monitoring'
+      headers:
+      - name: Authorization
+        value: Bearer {$HOMEOSTAT.TOKEN}
+      description: Lu par le serveur ou le proxy Zabbix, avec le jeton créé dans Homeostat, Paramètres.
+      tags:
+      - tag: component
+        value: raw
+    - uuid: 2a37ce51b96e4743ac98fdc9da586ad2
+      name: Version d'Homeostat
+      type: DEPENDENT
+      key: homeostat.version
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.version
+      - type: DISCARD_UNCHANGED_HEARTBEAT
+        parameters:
+        - 1d
+      master_item:
+        key: homeostat.status
+      tags:
+      - tag: component
+        value: homeostat
+      value_type: CHAR
+      trends: '0'
+    - uuid: e01f7b97a4804b96bf5e3fb2abd656fd
+      name: Démarré depuis
+      type: DEPENDENT
+      key: homeostat.uptime
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.uptime
+      master_item:
+        key: homeostat.status
+      tags:
+      - tag: component
+        value: homeostat
+      units: uptime
+      triggers:
+      - uuid: 42c6d686aba04ca4b06dd3fe268c636d
+        expression: nodata(/Homeostat conteneur/homeostat.uptime,5m)=1
+        name: Homeostat ne répond pas à Zabbix
+        priority: HIGH
+        description: 'Rien reçu depuis 5 minutes. Service arrêté, adresse {$HOMEOSTAT.URL} fausse, ou jeton {$HOMEOSTAT.TOKEN} remplacé ou révoqué : le détail est sur l''élément « État du parc (brut) ».'
+        tags:
+        - tag: scope
+          value: availability
+    - uuid: 908663229fec4f58bb0e0433c0066738
+      name: Hosts
+      type: DEPENDENT
+      key: homeostat.hosts.total
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.hosts.total
+      master_item:
+        key: homeostat.status
+      tags:
+      - tag: component
+        value: homeostat
+    - uuid: a0a28491e7124fa19feb27b8c5454863
+      name: Hosts en ligne
+      type: DEPENDENT
+      key: homeostat.hosts.online
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.hosts.online
+      master_item:
+        key: homeostat.status
+      tags:
+      - tag: component
+        value: homeostat
+    - uuid: 2ef7792aae954071b004f4d29d292650
+      name: Hosts hors ligne
+      type: DEPENDENT
+      key: homeostat.hosts.offline
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.hosts.offline
+      master_item:
+        key: homeostat.status
+      tags:
+      - tag: component
+        value: homeostat
+    - uuid: d7b031edfab5493784e7608cdcb1c14e
+      name: Hosts à enrôler
+      type: DEPENDENT
+      key: homeostat.hosts.pending
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.hosts.pending
+      master_item:
+        key: homeostat.status
+      tags:
+      - tag: component
+        value: homeostat
+    - uuid: 0d669404aa0b45969f376dfd8d71181d
+      name: Hosts à redémarrer
+      type: DEPENDENT
+      key: homeostat.hosts.reboot_required
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.hosts.reboot_required
+      master_item:
+        key: homeostat.status
+      tags:
+      - tag: component
+        value: homeostat
+    - uuid: 2105fff80b344f498649744a8822c9bb
+      name: Hosts au disque presque plein
+      type: DEPENDENT
+      key: homeostat.hosts.disk_low
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.hosts.disk_low
+      master_item:
+        key: homeostat.status
+      tags:
+      - tag: component
+        value: homeostat
+    - uuid: ccb523d18cce4255b951971db5e4c550
+      name: Mises à jour en attente
+      type: DEPENDENT
+      key: homeostat.updates.total
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.updates.total
+      master_item:
+        key: homeostat.status
+      tags:
+      - tag: component
+        value: homeostat
+    - uuid: 8e9d6be749d347e7b044795d128a9b79
+      name: Mises à jour de sécurité en attente
+      type: DEPENDENT
+      key: homeostat.updates.security
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.updates.security
+      master_item:
+        key: homeostat.status
+      tags:
+      - tag: component
+        value: homeostat
+    - uuid: 761a96c0fa434a418d7318a3ea1d3093
+      name: Conteneurs à mettre à jour
+      type: DEPENDENT
+      key: homeostat.updates.containers
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.updates.containers
+      master_item:
+        key: homeostat.status
+      tags:
+      - tag: component
+        value: homeostat
+    - uuid: 08448f8b8a6e4fb6b4d84a16564a1ae0
+      name: Opérations en cours
+      type: DEPENDENT
+      key: homeostat.jobs.running
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.jobs.running
+      master_item:
+        key: homeostat.status
+      tags:
+      - tag: component
+        value: homeostat
+    - uuid: fbe289aee2714542834199624aad6af5
+      name: Opérations en file
+      type: DEPENDENT
+      key: homeostat.jobs.queued
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.jobs.queued
+      master_item:
+        key: homeostat.status
+      tags:
+      - tag: component
+        value: homeostat
+    - uuid: eec188d7c6254bf9804d370b219ef272
+      name: Opérations réussies en 24 h
+      type: DEPENDENT
+      key: homeostat.jobs.success_24h
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.jobs.success_24h
+      master_item:
+        key: homeostat.status
+      tags:
+      - tag: component
+        value: homeostat
+    - uuid: 0b6358a9d39b497a8656e81c26b57b62
+      name: Opérations en échec en 24 h
+      type: DEPENDENT
+      key: homeostat.jobs.failed_24h
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.jobs.failed_24h
+      master_item:
+        key: homeostat.status
+      tags:
+      - tag: component
+        value: homeostat
+    - uuid: 3d5da38c81f241a6924ff5a8a7be0244
+      name: Alertes ouvertes
+      type: DEPENDENT
+      key: homeostat.alerts.total
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.alerts.total
+      master_item:
+        key: homeostat.status
+      tags:
+      - tag: component
+        value: homeostat
+    - uuid: da9315fe554f4e279077ed73173816dc
+      name: Alertes critiques ouvertes
+      type: DEPENDENT
+      key: homeostat.alerts.critical
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.alerts.critical
+      master_item:
+        key: homeostat.status
+      tags:
+      - tag: component
+        value: homeostat
+    - uuid: 880f50e814cf4832999ee972bb53d983
+      name: Conteneur (brut)
+      key: docker.container_info[{$HOMEOSTAT.CONTAINER},full]
+      value_type: TEXT
+      history: '0'
+      trends: '0'
+      tags: &id001
+      - tag: component
+        value: raw
+    - uuid: 5c7dde195dbf42858f52b6b8375015ab
+      name: Ressources du conteneur (brut)
+      key: docker.container_stats[{$HOMEOSTAT.CONTAINER}]
+      value_type: TEXT
+      history: '0'
+      trends: '0'
+      tags: *id001
+    - uuid: 6f5052d358484de58c2ffa8a873ee43e
+      name: État du conteneur
+      type: DEPENDENT
+      key: homeostat.container.state
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.State.Status
+      - type: DISCARD_UNCHANGED_HEARTBEAT
+        parameters:
+        - 10m
+      master_item:
+        key: docker.container_info[{$HOMEOSTAT.CONTAINER},full]
+      tags:
+      - tag: component
+        value: container
+      value_type: CHAR
+      trends: '0'
+      triggers:
+      - uuid: 1eb8b49fbc2e4ca58dd30233bee0e2bc
+        expression: last(/Homeostat conteneur/homeostat.container.state)<>"running"
+        name: Le conteneur Homeostat n'est pas en marche
+        priority: HIGH
+        description: Voir « docker logs {$HOMEOSTAT.CONTAINER} » sur la machine.
+        tags:
+        - tag: scope
+          value: availability
+    - uuid: 2cfb1fd7c9d14a808e06c891db663f24
+      name: Redémarrages du conteneur
+      type: DEPENDENT
+      key: homeostat.container.restarts
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.RestartCount
+      master_item:
+        key: docker.container_info[{$HOMEOSTAT.CONTAINER},full]
+      tags:
+      - tag: component
+        value: container
+      triggers:
+      - uuid: c774237328d4492ca99e47dc97d093e1
+        expression: max(/Homeostat conteneur/homeostat.container.restarts,15m)-min(/Homeostat conteneur/homeostat.container.restarts,15m)>2
+        name: Le conteneur Homeostat redémarre en boucle
+        priority: HIGH
+        description: Voir « docker logs {$HOMEOSTAT.CONTAINER} » sur la machine.
+        tags:
+        - tag: scope
+          value: availability
+    - uuid: b6396fcb7909460a964c086cce2890ad
+      name: Image du conteneur
+      type: DEPENDENT
+      key: homeostat.container.image
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.Config.Image
+      - type: DISCARD_UNCHANGED_HEARTBEAT
+        parameters:
+        - 1d
+      master_item:
+        key: docker.container_info[{$HOMEOSTAT.CONTAINER},full]
+      tags:
+      - tag: component
+        value: container
+      value_type: CHAR
+      trends: '0'
+    - uuid: 2d12283b76c7451881ede7fb372fc681
+      name: Mémoire utilisée
+      type: DEPENDENT
+      key: homeostat.container.memory
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.memory_stats.usage
+      master_item:
+        key: docker.container_stats[{$HOMEOSTAT.CONTAINER}]
+      tags:
+      - tag: component
+        value: memory
+      units: B
+    - uuid: 90ee4d1b2c5b4beebd2942dc24e9c2b1
+      name: Processeur utilisé
+      type: DEPENDENT
+      key: homeostat.container.cpu
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.cpu_stats.cpu_usage.percent_usage
+      master_item:
+        key: docker.container_stats[{$HOMEOSTAT.CONTAINER}]
+      tags:
+      - tag: component
+        value: cpu
+      value_type: FLOAT
+      units: '%'
+    discovery_rules:
+    - uuid: 5a881af5e8564ab4976b525126393441
+      name: Hosts suivis par Homeostat
+      type: DEPENDENT
+      key: homeostat.fleet
+      filter:
+        evaltype: AND
+        conditions:
+        - macro: '{#NAME}'
+          value: '{$HOMEOSTAT.HOST.MATCHES}'
+          formulaid: A
+        - macro: '{#NAME}'
+          value: '{$HOMEOSTAT.HOST.NOT_MATCHES}'
+          operator: NOT_MATCHES_REGEX
+          formulaid: B
+      description: Un jeu d'éléments et d'alertes par host enrôlé.
+      item_prototypes:
+      - uuid: 229fc133af374603b5f5b9a32316362e
+        name: '{#NAME} : en ligne'
+        type: DEPENDENT
+        key: homeostat.host.online["{#ID}"]
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.fleet[?(@.id == '{#ID}')].online.first()
+        - &id002
+          type: DISCARD_UNCHANGED_HEARTBEAT
+          parameters:
+          - 1h
+        master_item:
+          key: homeostat.status
+        tags: &id003
+        - tag: component
+          value: host
+        - tag: host_homeostat
+          value: '{#NAME}'
+        valuemap: &id004
+          name: Oui / non
+        trigger_prototypes:
+        - uuid: 0840e92d12c84888bc08357db5143389
+          expression: last(/Homeostat conteneur/homeostat.host.online["{#ID}"])=0
+          name: '{#NAME} ne contacte plus Homeostat'
+          priority: AVERAGE
+          description: Machine éteinte, réseau coupé ou agent arrêté.
+          tags:
+          - tag: scope
+            value: availability
+      - uuid: dc7b388d2a7e47628f8f579df092981f
+        name: '{#NAME} : mises à jour en attente'
+        type: DEPENDENT
+        key: homeostat.host.updates["{#ID}"]
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.fleet[?(@.id == '{#ID}')].updates.first()
+        - *id002
+        master_item:
+          key: homeostat.status
+        tags: *id003
+      - uuid: 4614c2464e2f476e887a671af516f200
+        name: '{#NAME} : mises à jour de sécurité en attente'
+        type: DEPENDENT
+        key: homeostat.host.security_updates["{#ID}"]
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.fleet[?(@.id == '{#ID}')].security_updates.first()
+        - *id002
+        master_item:
+          key: homeostat.status
+        tags: *id003
+        trigger_prototypes:
+        - uuid: 3b5c1245fb8d458699b99fc60ab57364
+          expression: min(/Homeostat conteneur/homeostat.host.security_updates["{#ID}"],{$HOMEOSTAT.SECURITY.DELAY})>0 and last(/Homeostat conteneur/homeostat.host.security_updates["{#ID}"],#1:now-{$HOMEOSTAT.SECURITY.DELAY})>0
+          name: '{#NAME} : mises à jour de sécurité en attente depuis {$HOMEOSTAT.SECURITY.DELAY}'
+          priority: WARNING
+          tags:
+          - tag: scope
+            value: notice
+      - uuid: 3fe1d06fa30c4479bb02a82b20503ef0
+        name: '{#NAME} : conteneurs à mettre à jour'
+        type: DEPENDENT
+        key: homeostat.host.containers["{#ID}"]
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.fleet[?(@.id == '{#ID}')].containers.first()
+        - *id002
+        master_item:
+          key: homeostat.status
+        tags: *id003
+      - uuid: 70f97c9bcc1c4d799b16fa322e675190
+        name: '{#NAME} : redémarrage requis'
+        type: DEPENDENT
+        key: homeostat.host.reboot_required["{#ID}"]
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.fleet[?(@.id == '{#ID}')].reboot_required.first()
+        - *id002
+        master_item:
+          key: homeostat.status
+        tags: *id003
+        valuemap: *id004
+        trigger_prototypes:
+        - uuid: cc93496f92bc4080874176dbe5bc767d
+          expression: min(/Homeostat conteneur/homeostat.host.reboot_required["{#ID}"],{$HOMEOSTAT.REBOOT.DELAY})>0 and last(/Homeostat conteneur/homeostat.host.reboot_required["{#ID}"],#1:now-{$HOMEOSTAT.REBOOT.DELAY})>0
+          name: '{#NAME} : redémarrage requis depuis {$HOMEOSTAT.REBOOT.DELAY}'
+          priority: WARNING
+          tags:
+          - tag: scope
+            value: notice
+      - uuid: c5f2abd8e0364ab68a96e0637fc1e88a
+        name: '{#NAME} : disque presque plein'
+        type: DEPENDENT
+        key: homeostat.host.disk_low["{#ID}"]
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.fleet[?(@.id == '{#ID}')].disk_low.first()
+        - *id002
+        master_item:
+          key: homeostat.status
+        tags: *id003
+        valuemap: *id004
+        trigger_prototypes:
+        - uuid: 6754a8f945a948a49e1aa43fbfb3a761
+          expression: last(/Homeostat conteneur/homeostat.host.disk_low["{#ID}"])=1
+          name: '{#NAME} : disque presque plein'
+          priority: WARNING
+          description: Un patch risque d'échouer faute de place.
+          tags:
+          - tag: scope
+            value: notice
+      - uuid: e1fb924cc58a4c1fbd6ab9acbc331882
+        name: '{#NAME} : dernier patch en échec'
+        type: DEPENDENT
+        key: homeostat.host.last_patch_failed["{#ID}"]
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.fleet[?(@.id == '{#ID}')].last_patch_failed.first()
+        - *id002
+        master_item:
+          key: homeostat.status
+        tags: *id003
+        valuemap: *id004
+        trigger_prototypes:
+        - uuid: ad770d01498f4c0c9e2420bb351cc507
+          expression: last(/Homeostat conteneur/homeostat.host.last_patch_failed["{#ID}"])=1
+          name: '{#NAME} : dernier patch en échec'
+          priority: AVERAGE
+          description: Le journal complet est dans Homeostat, sur la fiche du host.
+          tags:
+          - tag: scope
+            value: availability
+      - uuid: 5abfb0593e67458c9ad2d82362e0ef3a
+        name: '{#NAME} : Docker attendu mais inutilisable'
+        type: DEPENDENT
+        key: homeostat.host.docker_problem["{#ID}"]
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.fleet[?(@.id == '{#ID}')].docker_problem.first()
+        - *id002
+        master_item:
+          key: homeostat.status
+        tags: *id003
+        valuemap: *id004
+        trigger_prototypes:
+        - uuid: 476e1825fe9b4cc282a472cb5c106cc5
+          expression: last(/Homeostat conteneur/homeostat.host.docker_problem["{#ID}"])=1
+          name: '{#NAME} : Docker introuvable ou arrêté'
+          priority: WARNING
+          description: La fiche du host, onglet Conteneurs, dit ce qui manque et comment y remédier.
+          tags:
+          - tag: scope
+            value: notice
+      - uuid: dd5ccd6e6999439bbec188bed097b062
+        name: '{#NAME} : alertes ouvertes'
+        type: DEPENDENT
+        key: homeostat.host.alerts["{#ID}"]
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.fleet[?(@.id == '{#ID}')].alerts.first()
+        - *id002
+        master_item:
+          key: homeostat.status
+        tags: *id003
+      - uuid: 81128c51b9434edf9331d6bae34957dd
+        name: '{#NAME} : alertes critiques ouvertes'
+        type: DEPENDENT
+        key: homeostat.host.critical_alerts["{#ID}"]
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.fleet[?(@.id == '{#ID}')].critical_alerts.first()
+        - *id002
+        master_item:
+          key: homeostat.status
+        tags: *id003
+      master_item:
+        key: homeostat.status
+      lld_macro_paths:
+      - lld_macro: '{#GROUP}'
+        path: $.group
+      - lld_macro: '{#ID}'
+        path: $.id
+      - lld_macro: '{#NAME}'
+        path: $.name
+      - lld_macro: '{#OS}'
+        path: $.os
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.fleet
+    tags:
+    - tag: class
+      value: software
+    - tag: target
+      value: homeostat
+    macros:
+    - macro: '{$HOMEOSTAT.URL}'
+      value: https://homeostat.exemple.fr:7272
+      description: Adresse de la console, sans / à la fin.
+      config:
+        type: TEXT
+        priority: '1'
+        section_name: Homeostat
+        label: Adresse d'Homeostat
+        description: Adresse de la console, sans / à la fin.
+        required: 'YES'
+    - macro: '{$HOMEOSTAT.TOKEN}'
+      type: SECRET_TEXT
+      description: Jeton de supervision, créé dans Homeostat, Paramètres, Zabbix.
+      config:
+        type: TEXT
+        priority: '2'
+        section_name: Homeostat
+        label: Jeton de supervision
+        description: Jeton de supervision, créé dans Homeostat, Paramètres, Zabbix.
+        required: 'YES'
+    - macro: '{$HOMEOSTAT.CONTAINER}'
+      value: homeostat
+      description: Nom du conteneur (container_name).
+      config:
+        type: TEXT
+        priority: '3'
+        section_name: Machine
+        label: Nom du conteneur
+        description: Nom du conteneur (container_name).
+    - macro: '{$HOMEOSTAT.SECURITY.DELAY}'
+      value: 3d
+      description: Délai avant d'alerter sur des mises à jour de sécurité en attente.
+      config:
+        type: TEXT
+        priority: '4'
+        section_name: Seuils
+        label: Délai, mises à jour de sécurité
+        description: Délai avant d'alerter sur des mises à jour de sécurité en attente.
+    - macro: '{$HOMEOSTAT.REBOOT.DELAY}'
+      value: 7d
+      description: Délai avant d'alerter sur un redémarrage requis.
+      config:
+        type: TEXT
+        priority: '5'
+        section_name: Seuils
+        label: Délai, redémarrage requis
+        description: Délai avant d'alerter sur un redémarrage requis.
+    - macro: '{$HOMEOSTAT.HOST.MATCHES}'
+      value: .*
+      description: Noms des hosts à suivre (expression régulière).
+      config:
+        type: TEXT
+        priority: '6'
+        section_name: Filtres
+        label: Hosts à suivre
+        description: Noms des hosts à suivre (expression régulière).
+    - macro: '{$HOMEOSTAT.HOST.NOT_MATCHES}'
+      value: CHANGE_IF_NEEDED
+      description: Noms des hosts à ignorer (expression régulière).
+      config:
+        type: TEXT
+        priority: '7'
+        section_name: Filtres
+        label: Hosts à ignorer
+        description: Noms des hosts à ignorer (expression régulière).
+    dashboards:
+    - uuid: ce5b0aad9d384d18b608601af6f67a46
+      name: Homeostat
+      pages:
+      - widgets:
+        - type: graph
+          width: '36'
+          height: '6'
+          fields:
+          - type: GRAPH
+            name: graphid.0
+            value:
+              host: Homeostat conteneur
+              name: 'Homeostat : mises à jour en attente'
+          - type: STRING
+            name: reference
+            value: AAAAA
+        - type: graph
+          x: '36'
+          width: '36'
+          height: '6'
+          fields:
+          - type: GRAPH
+            name: graphid.0
+            value:
+              host: Homeostat conteneur
+              name: 'Homeostat : état des hosts'
+          - type: STRING
+            name: reference
+            value: AAAAB
+    valuemaps:
+    - uuid: b816e361b7414518bcdc943c20e64957
+      name: Oui / non
+      mappings:
+      - value: '0'
+        newvalue: Non
+      - value: '1'
+        newvalue: Oui
+  - uuid: 2e2971f6eea4430da8c61b6b689398e0
+    template: Homeostat natif
+    name: Homeostat natif
+    description: |
+      Serveur Homeostat installé avec le paquet Debian : service, ressources, et état de tout le parc.
+
+      1. Dans Homeostat, Paramètres, Zabbix : créez le jeton de supervision.
+      2. Liez ce modèle au host Zabbix de la machine qui héberge Homeostat.
+      3. Sur ce host, remplissez les macros {$HOMEOSTAT.URL} et {$HOMEOSTAT.TOKEN}. L'adresse doit être joignable depuis le serveur ou le proxy Zabbix.
+      4. La machine doit avoir Zabbix agent 2 (état du service systemd).
+    wizard_ready: 'YES'
+    readme: |
+      ## Homeostat natif
+
+      Serveur Homeostat installé avec le paquet Debian : service, ressources, et état de tout le parc.
+
+      ### Mise en place
+
+      1. Dans Homeostat, Paramètres, Zabbix : créez le jeton de supervision.
+      2. Liez ce modèle au host Zabbix de la machine qui héberge Homeostat.
+      3. Sur ce host, remplissez les macros {$HOMEOSTAT.URL} et {$HOMEOSTAT.TOKEN}. L'adresse doit être joignable depuis le serveur ou le proxy Zabbix.
+      4. La machine doit avoir Zabbix agent 2 (état du service systemd).
+    vendor:
+      name: Homeostat
+      version: 8.0-1
+    groups:
+    - name: Templates/Applications
+    items:
+    - uuid: 15e7a61478e7474684fffd6f80e07840
+      name: État du parc (brut)
+      type: HTTP_AGENT
+      key: homeostat.status
+      history: '0'
+      value_type: TEXT
+      trends: '0'
+      timeout: 15s
+      url: '{$HOMEOSTAT.URL}/api/monitoring'
+      headers:
+      - name: Authorization
+        value: Bearer {$HOMEOSTAT.TOKEN}
+      description: Lu par le serveur ou le proxy Zabbix, avec le jeton créé dans Homeostat, Paramètres.
+      tags:
+      - tag: component
+        value: raw
+    - uuid: e4df38e36b474458903f06f18a6207dd
+      name: Version d'Homeostat
+      type: DEPENDENT
+      key: homeostat.version
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.version
+      - type: DISCARD_UNCHANGED_HEARTBEAT
+        parameters:
+        - 1d
+      master_item:
+        key: homeostat.status
+      tags:
+      - tag: component
+        value: homeostat
+      value_type: CHAR
+      trends: '0'
+    - uuid: 6812c063cad1469caf20b49bca53bf91
+      name: Démarré depuis
+      type: DEPENDENT
+      key: homeostat.uptime
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.uptime
+      master_item:
+        key: homeostat.status
+      tags:
+      - tag: component
+        value: homeostat
+      units: uptime
+      triggers:
+      - uuid: c178e965605a46f7a9487d4acf10dc74
+        expression: nodata(/Homeostat natif/homeostat.uptime,5m)=1
+        name: Homeostat ne répond pas à Zabbix
+        priority: HIGH
+        description: 'Rien reçu depuis 5 minutes. Service arrêté, adresse {$HOMEOSTAT.URL} fausse, ou jeton {$HOMEOSTAT.TOKEN} remplacé ou révoqué : le détail est sur l''élément « État du parc (brut) ».'
+        tags:
+        - tag: scope
+          value: availability
+    - uuid: 2817576a30a34f47ae439cb90f080473
+      name: Hosts
+      type: DEPENDENT
+      key: homeostat.hosts.total
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.hosts.total
+      master_item:
+        key: homeostat.status
+      tags:
+      - tag: component
+        value: homeostat
+    - uuid: 994c94849b6e4a4993d42c1b15754ff6
+      name: Hosts en ligne
+      type: DEPENDENT
+      key: homeostat.hosts.online
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.hosts.online
+      master_item:
+        key: homeostat.status
+      tags:
+      - tag: component
+        value: homeostat
+    - uuid: 858cabb69ab94401b41d27020a651dd9
+      name: Hosts hors ligne
+      type: DEPENDENT
+      key: homeostat.hosts.offline
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.hosts.offline
+      master_item:
+        key: homeostat.status
+      tags:
+      - tag: component
+        value: homeostat
+    - uuid: 142f45fd0a7f44db8a4885e7d4505320
+      name: Hosts à enrôler
+      type: DEPENDENT
+      key: homeostat.hosts.pending
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.hosts.pending
+      master_item:
+        key: homeostat.status
+      tags:
+      - tag: component
+        value: homeostat
+    - uuid: 670d110f50774c98bf6b826dc6b7d606
+      name: Hosts à redémarrer
+      type: DEPENDENT
+      key: homeostat.hosts.reboot_required
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.hosts.reboot_required
+      master_item:
+        key: homeostat.status
+      tags:
+      - tag: component
+        value: homeostat
+    - uuid: 58dedc3a4250445c9ec496ec90c62ffa
+      name: Hosts au disque presque plein
+      type: DEPENDENT
+      key: homeostat.hosts.disk_low
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.hosts.disk_low
+      master_item:
+        key: homeostat.status
+      tags:
+      - tag: component
+        value: homeostat
+    - uuid: 633ddaa90f95416491f4c84bf75081b4
+      name: Mises à jour en attente
+      type: DEPENDENT
+      key: homeostat.updates.total
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.updates.total
+      master_item:
+        key: homeostat.status
+      tags:
+      - tag: component
+        value: homeostat
+    - uuid: 68c67d0b085848dab195b74fadbf0289
+      name: Mises à jour de sécurité en attente
+      type: DEPENDENT
+      key: homeostat.updates.security
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.updates.security
+      master_item:
+        key: homeostat.status
+      tags:
+      - tag: component
+        value: homeostat
+    - uuid: 2dd5a7a289044a6ab7606a835432e056
+      name: Conteneurs à mettre à jour
+      type: DEPENDENT
+      key: homeostat.updates.containers
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.updates.containers
+      master_item:
+        key: homeostat.status
+      tags:
+      - tag: component
+        value: homeostat
+    - uuid: 63397c6f034a4d07a989509b255244cc
+      name: Opérations en cours
+      type: DEPENDENT
+      key: homeostat.jobs.running
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.jobs.running
+      master_item:
+        key: homeostat.status
+      tags:
+      - tag: component
+        value: homeostat
+    - uuid: dedb75875f934e8aa94d82b76a3f20a8
+      name: Opérations en file
+      type: DEPENDENT
+      key: homeostat.jobs.queued
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.jobs.queued
+      master_item:
+        key: homeostat.status
+      tags:
+      - tag: component
+        value: homeostat
+    - uuid: 5ebcf069bc71475a982521f8ca24c413
+      name: Opérations réussies en 24 h
+      type: DEPENDENT
+      key: homeostat.jobs.success_24h
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.jobs.success_24h
+      master_item:
+        key: homeostat.status
+      tags:
+      - tag: component
+        value: homeostat
+    - uuid: 09baaf6105794a5abe7bc2a056238bea
+      name: Opérations en échec en 24 h
+      type: DEPENDENT
+      key: homeostat.jobs.failed_24h
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.jobs.failed_24h
+      master_item:
+        key: homeostat.status
+      tags:
+      - tag: component
+        value: homeostat
+    - uuid: 3aaf113ac34247078a2a9cad48f66005
+      name: Alertes ouvertes
+      type: DEPENDENT
+      key: homeostat.alerts.total
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.alerts.total
+      master_item:
+        key: homeostat.status
+      tags:
+      - tag: component
+        value: homeostat
+    - uuid: 0c0127898f5445509c8161b906b8e46e
+      name: Alertes critiques ouvertes
+      type: DEPENDENT
+      key: homeostat.alerts.critical
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.alerts.critical
+      master_item:
+        key: homeostat.status
+      tags:
+      - tag: component
+        value: homeostat
+    - uuid: 4968149443e44297b9fbd95c22e6a9aa
+      name: Service systemd
+      key: systemd.unit.info[{$HOMEOSTAT.SERVICE},ActiveState]
+      value_type: CHAR
+      trends: '0'
+      tags:
+      - tag: component
+        value: service
+      preprocessing:
+      - type: DISCARD_UNCHANGED_HEARTBEAT
+        parameters:
+        - 10m
+      triggers:
+      - uuid: 5529a774a49a4861bbd89469340f9f0d
+        expression: last(/Homeostat natif/systemd.unit.info[{$HOMEOSTAT.SERVICE},ActiveState])<>"active"
+        name: Le service Homeostat est arrêté
+        priority: HIGH
+        description: Voir « journalctl -u homeostat-server -n 50 » sur la machine.
+        tags:
+        - tag: scope
+          value: availability
+    - uuid: ad3a22b8f98c45298fd6e45660934ed8
+      name: Mémoire utilisée
+      key: proc.mem[,,,homeostat-server,rss]
+      units: B
+      tags:
+      - tag: component
+        value: memory
+    - uuid: cc498dfe0c8841089d703efa4a2a1def
+      name: Processeur utilisé
+      key: proc.cpu.util[,,,homeostat-server]
+      value_type: FLOAT
+      units: '%'
+      tags:
+      - tag: component
+        value: cpu
+    - uuid: 821c926a55e643d48d4d466715754297
+      name: Disque des données, espace utilisé
+      key: vfs.fs.size[{$HOMEOSTAT.DATA},pused]
+      value_type: FLOAT
+      units: '%'
+      delay: 5m
+      tags:
+      - tag: component
+        value: storage
+      triggers:
+      - uuid: 6cb227bdfe7c44509182199f23fe60f1
+        expression: min(/Homeostat natif/vfs.fs.size[{$HOMEOSTAT.DATA},pused],15m)>{$HOMEOSTAT.DISK.MAX}
+        name: Disque des données d'Homeostat presque plein
+        priority: AVERAGE
+        description: La base et les journaux d'Homeostat ne pourront bientôt plus être écrits.
+        tags:
+        - tag: scope
+          value: availability
+    discovery_rules:
+    - uuid: fe63225daa9b4a0f8b52245798eed258
+      name: Hosts suivis par Homeostat
+      type: DEPENDENT
+      key: homeostat.fleet
+      filter:
+        evaltype: AND
+        conditions:
+        - macro: '{#NAME}'
+          value: '{$HOMEOSTAT.HOST.MATCHES}'
+          formulaid: A
+        - macro: '{#NAME}'
+          value: '{$HOMEOSTAT.HOST.NOT_MATCHES}'
+          operator: NOT_MATCHES_REGEX
+          formulaid: B
+      description: Un jeu d'éléments et d'alertes par host enrôlé.
+      item_prototypes:
+      - uuid: 083bce4820a646bd9defbb1846a1c0da
+        name: '{#NAME} : en ligne'
+        type: DEPENDENT
+        key: homeostat.host.online["{#ID}"]
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.fleet[?(@.id == '{#ID}')].online.first()
+        - &id005
+          type: DISCARD_UNCHANGED_HEARTBEAT
+          parameters:
+          - 1h
+        master_item:
+          key: homeostat.status
+        tags: &id006
+        - tag: component
+          value: host
+        - tag: host_homeostat
+          value: '{#NAME}'
+        valuemap: &id007
+          name: Oui / non
+        trigger_prototypes:
+        - uuid: 80eb82d8fd67427ba8c822bf645ed608
+          expression: last(/Homeostat natif/homeostat.host.online["{#ID}"])=0
+          name: '{#NAME} ne contacte plus Homeostat'
+          priority: AVERAGE
+          description: Machine éteinte, réseau coupé ou agent arrêté.
+          tags:
+          - tag: scope
+            value: availability
+      - uuid: 876f37c4bc2b4c5c849c9e375dfc6436
+        name: '{#NAME} : mises à jour en attente'
+        type: DEPENDENT
+        key: homeostat.host.updates["{#ID}"]
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.fleet[?(@.id == '{#ID}')].updates.first()
+        - *id005
+        master_item:
+          key: homeostat.status
+        tags: *id006
+      - uuid: 23bbbaedd41a4907a8235c85d1206acc
+        name: '{#NAME} : mises à jour de sécurité en attente'
+        type: DEPENDENT
+        key: homeostat.host.security_updates["{#ID}"]
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.fleet[?(@.id == '{#ID}')].security_updates.first()
+        - *id005
+        master_item:
+          key: homeostat.status
+        tags: *id006
+        trigger_prototypes:
+        - uuid: b5166e619c784d59ab284812274a5a82
+          expression: min(/Homeostat natif/homeostat.host.security_updates["{#ID}"],{$HOMEOSTAT.SECURITY.DELAY})>0 and last(/Homeostat natif/homeostat.host.security_updates["{#ID}"],#1:now-{$HOMEOSTAT.SECURITY.DELAY})>0
+          name: '{#NAME} : mises à jour de sécurité en attente depuis {$HOMEOSTAT.SECURITY.DELAY}'
+          priority: WARNING
+          tags:
+          - tag: scope
+            value: notice
+      - uuid: a7216f2bce634a5db132ec99046dee71
+        name: '{#NAME} : conteneurs à mettre à jour'
+        type: DEPENDENT
+        key: homeostat.host.containers["{#ID}"]
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.fleet[?(@.id == '{#ID}')].containers.first()
+        - *id005
+        master_item:
+          key: homeostat.status
+        tags: *id006
+      - uuid: 5d60f392854444358aec51afde12e3a6
+        name: '{#NAME} : redémarrage requis'
+        type: DEPENDENT
+        key: homeostat.host.reboot_required["{#ID}"]
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.fleet[?(@.id == '{#ID}')].reboot_required.first()
+        - *id005
+        master_item:
+          key: homeostat.status
+        tags: *id006
+        valuemap: *id007
+        trigger_prototypes:
+        - uuid: e7d0c86bcff3482bb199f81cf79ec86f
+          expression: min(/Homeostat natif/homeostat.host.reboot_required["{#ID}"],{$HOMEOSTAT.REBOOT.DELAY})>0 and last(/Homeostat natif/homeostat.host.reboot_required["{#ID}"],#1:now-{$HOMEOSTAT.REBOOT.DELAY})>0
+          name: '{#NAME} : redémarrage requis depuis {$HOMEOSTAT.REBOOT.DELAY}'
+          priority: WARNING
+          tags:
+          - tag: scope
+            value: notice
+      - uuid: 629432f09a6f4865bd1e8c89a3e9b116
+        name: '{#NAME} : disque presque plein'
+        type: DEPENDENT
+        key: homeostat.host.disk_low["{#ID}"]
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.fleet[?(@.id == '{#ID}')].disk_low.first()
+        - *id005
+        master_item:
+          key: homeostat.status
+        tags: *id006
+        valuemap: *id007
+        trigger_prototypes:
+        - uuid: bd3c3078f30c4fc4a3ad88da8a2f09af
+          expression: last(/Homeostat natif/homeostat.host.disk_low["{#ID}"])=1
+          name: '{#NAME} : disque presque plein'
+          priority: WARNING
+          description: Un patch risque d'échouer faute de place.
+          tags:
+          - tag: scope
+            value: notice
+      - uuid: 6b0532a99d434faa9d945a03265e8727
+        name: '{#NAME} : dernier patch en échec'
+        type: DEPENDENT
+        key: homeostat.host.last_patch_failed["{#ID}"]
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.fleet[?(@.id == '{#ID}')].last_patch_failed.first()
+        - *id005
+        master_item:
+          key: homeostat.status
+        tags: *id006
+        valuemap: *id007
+        trigger_prototypes:
+        - uuid: b279d9f380b2402681268309eb85938a
+          expression: last(/Homeostat natif/homeostat.host.last_patch_failed["{#ID}"])=1
+          name: '{#NAME} : dernier patch en échec'
+          priority: AVERAGE
+          description: Le journal complet est dans Homeostat, sur la fiche du host.
+          tags:
+          - tag: scope
+            value: availability
+      - uuid: 6abc42330d984604ae9f30539945d9a8
+        name: '{#NAME} : Docker attendu mais inutilisable'
+        type: DEPENDENT
+        key: homeostat.host.docker_problem["{#ID}"]
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.fleet[?(@.id == '{#ID}')].docker_problem.first()
+        - *id005
+        master_item:
+          key: homeostat.status
+        tags: *id006
+        valuemap: *id007
+        trigger_prototypes:
+        - uuid: e6698b85be23413591df956968e13d68
+          expression: last(/Homeostat natif/homeostat.host.docker_problem["{#ID}"])=1
+          name: '{#NAME} : Docker introuvable ou arrêté'
+          priority: WARNING
+          description: La fiche du host, onglet Conteneurs, dit ce qui manque et comment y remédier.
+          tags:
+          - tag: scope
+            value: notice
+      - uuid: a285d3c9e2b54b179de3d732b3808a51
+        name: '{#NAME} : alertes ouvertes'
+        type: DEPENDENT
+        key: homeostat.host.alerts["{#ID}"]
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.fleet[?(@.id == '{#ID}')].alerts.first()
+        - *id005
+        master_item:
+          key: homeostat.status
+        tags: *id006
+      - uuid: 5deb19b61607415d9e3c9e3961a1aab5
+        name: '{#NAME} : alertes critiques ouvertes'
+        type: DEPENDENT
+        key: homeostat.host.critical_alerts["{#ID}"]
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.fleet[?(@.id == '{#ID}')].critical_alerts.first()
+        - *id005
+        master_item:
+          key: homeostat.status
+        tags: *id006
+      master_item:
+        key: homeostat.status
+      lld_macro_paths:
+      - lld_macro: '{#GROUP}'
+        path: $.group
+      - lld_macro: '{#ID}'
+        path: $.id
+      - lld_macro: '{#NAME}'
+        path: $.name
+      - lld_macro: '{#OS}'
+        path: $.os
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.fleet
+    tags:
+    - tag: class
+      value: software
+    - tag: target
+      value: homeostat
+    macros:
+    - macro: '{$HOMEOSTAT.URL}'
+      value: https://homeostat.exemple.fr:7272
+      description: Adresse de la console, sans / à la fin.
+      config:
+        type: TEXT
+        priority: '1'
+        section_name: Homeostat
+        label: Adresse d'Homeostat
+        description: Adresse de la console, sans / à la fin.
+        required: 'YES'
+    - macro: '{$HOMEOSTAT.TOKEN}'
+      type: SECRET_TEXT
+      description: Jeton de supervision, créé dans Homeostat, Paramètres, Zabbix.
+      config:
+        type: TEXT
+        priority: '2'
+        section_name: Homeostat
+        label: Jeton de supervision
+        description: Jeton de supervision, créé dans Homeostat, Paramètres, Zabbix.
+        required: 'YES'
+    - macro: '{$HOMEOSTAT.SERVICE}'
+      value: homeostat-server.service
+      description: Unité systemd du serveur.
+      config:
+        type: TEXT
+        priority: '3'
+        section_name: Machine
+        label: Service systemd
+        description: Unité systemd du serveur.
+    - macro: '{$HOMEOSTAT.DATA}'
+      value: /var/lib/homeostat
+      description: Dossier des données (data_dir).
+      config:
+        type: TEXT
+        priority: '4'
+        section_name: Machine
+        label: Dossier des données
+        description: Dossier des données (data_dir).
+    - macro: '{$HOMEOSTAT.DISK.MAX}'
+      value: '90'
+      description: Occupation du disque des données à partir de laquelle alerter, en %.
+      config:
+        type: TEXT
+        priority: '5'
+        section_name: Seuils
+        label: Disque des données, maximum (%)
+        description: Occupation du disque des données à partir de laquelle alerter, en %.
+    - macro: '{$HOMEOSTAT.SECURITY.DELAY}'
+      value: 3d
+      description: Délai avant d'alerter sur des mises à jour de sécurité en attente.
+      config:
+        type: TEXT
+        priority: '6'
+        section_name: Seuils
+        label: Délai, mises à jour de sécurité
+        description: Délai avant d'alerter sur des mises à jour de sécurité en attente.
+    - macro: '{$HOMEOSTAT.REBOOT.DELAY}'
+      value: 7d
+      description: Délai avant d'alerter sur un redémarrage requis.
+      config:
+        type: TEXT
+        priority: '7'
+        section_name: Seuils
+        label: Délai, redémarrage requis
+        description: Délai avant d'alerter sur un redémarrage requis.
+    - macro: '{$HOMEOSTAT.HOST.MATCHES}'
+      value: .*
+      description: Noms des hosts à suivre (expression régulière).
+      config:
+        type: TEXT
+        priority: '8'
+        section_name: Filtres
+        label: Hosts à suivre
+        description: Noms des hosts à suivre (expression régulière).
+    - macro: '{$HOMEOSTAT.HOST.NOT_MATCHES}'
+      value: CHANGE_IF_NEEDED
+      description: Noms des hosts à ignorer (expression régulière).
+      config:
+        type: TEXT
+        priority: '9'
+        section_name: Filtres
+        label: Hosts à ignorer
+        description: Noms des hosts à ignorer (expression régulière).
+    dashboards:
+    - uuid: ca3cc942a93e40f19d22d935b01c0a33
+      name: Homeostat
+      pages:
+      - widgets:
+        - type: graph
+          width: '36'
+          height: '6'
+          fields:
+          - type: GRAPH
+            name: graphid.0
+            value:
+              host: Homeostat natif
+              name: 'Homeostat : mises à jour en attente'
+          - type: STRING
+            name: reference
+            value: AAAAA
+        - type: graph
+          x: '36'
+          width: '36'
+          height: '6'
+          fields:
+          - type: GRAPH
+            name: graphid.0
+            value:
+              host: Homeostat natif
+              name: 'Homeostat : état des hosts'
+          - type: STRING
+            name: reference
+            value: AAAAB
+    valuemaps:
+    - uuid: 47613078b9764572bc011efe37083356
+      name: Oui / non
+      mappings:
+      - value: '0'
+        newvalue: Non
+      - value: '1'
+        newvalue: Oui
+  graphs:
+  - uuid: 11d86df4b0c5447bad5a0e485320ee08
+    name: 'Homeostat : mises à jour en attente'
+    graph_items:
+    - color: 257DE0
+      item:
+        host: Homeostat conteneur
+        key: homeostat.updates.total
+    - sortorder: '1'
+      color: F47230
+      item:
+        host: Homeostat conteneur
+        key: homeostat.updates.security
+    - sortorder: '2'
+      color: 0AAC23
+      item:
+        host: Homeostat conteneur
+        key: homeostat.updates.containers
+  - uuid: a230806f077d43a0980e81669a36a1b2
+    name: 'Homeostat : état des hosts'
+    graph_items:
+    - color: 257DE0
+      item:
+        host: Homeostat conteneur
+        key: homeostat.hosts.online
+    - sortorder: '1'
+      color: F47230
+      item:
+        host: Homeostat conteneur
+        key: homeostat.hosts.offline
+  - uuid: 0c61f53f80424a088b3b14b0368badce
+    name: 'Homeostat : mises à jour en attente'
+    graph_items:
+    - color: 257DE0
+      item:
+        host: Homeostat natif
+        key: homeostat.updates.total
+    - sortorder: '1'
+      color: F47230
+      item:
+        host: Homeostat natif
+        key: homeostat.updates.security
+    - sortorder: '2'
+      color: 0AAC23
+      item:
+        host: Homeostat natif
+        key: homeostat.updates.containers
+  - uuid: 845b4b97e3db47f58d8c73a1d7b23c45
+    name: 'Homeostat : état des hosts'
+    graph_items:
+    - color: 257DE0
+      item:
+        host: Homeostat natif
+        key: homeostat.hosts.online
+    - sortorder: '1'
+      color: F47230
+      item:
+        host: Homeostat natif
+        key: homeostat.hosts.offline

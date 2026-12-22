@@ -76,6 +76,10 @@ impl Paths {
     pub fn host_id(&self) -> PathBuf {
         self.data.join("host_id")
     }
+    /// Derniers réglages reçus du serveur.
+    pub fn settings(&self) -> PathBuf {
+        self.data.join("settings.json")
+    }
     pub fn tmp(&self) -> PathBuf {
         self.data.join("tmp")
     }

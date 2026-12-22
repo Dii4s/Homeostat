@@ -9,6 +9,8 @@ mod tls;
 mod winget_parse;
 
 #[cfg(not(windows))]
+mod docker;
+#[cfg(not(windows))]
 mod linux;
 #[cfg(windows)]
 mod service;
@@ -195,6 +197,76 @@ pub async fn resume_interrupted(paths: &Paths, job: i64, log: &mut String) -> Op
     #[cfg(not(windows))]
     {
         linux::resume(job, &paths.tmp(), log).await
+    }
+}
+
+/// Ce que l'agent retient entre deux scans des conteneurs.
+#[cfg(not(windows))]
+pub type DockerCache = tokio::sync::Mutex<docker::Digests>;
+#[cfg(windows)]
+pub type DockerCache = ();
+
+/// Docker et ses conteneurs (Debian). `force` : interroger les registres sans attendre.
+#[allow(unused_variables)]
+pub async fn docker_report(cache: &DockerCache, force: bool) -> Option<DockerReport> {
+    #[cfg(windows)]
+    {
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        Some(docker::report(cache, force).await)
+    }
+}
+
+/// Met à jour des conteneurs Docker Compose : (bilan, conteneurs dont la nouvelle image
+/// ne démarre pas).
+#[allow(unused_variables, clippy::ptr_arg)]
+pub async fn update_containers(
+    paths: &Paths,
+    cache: &DockerCache,
+    job: i64,
+    only: &[String],
+    exclusions: &[String],
+    cleanup: bool,
+    log: &mut String,
+) -> (ApplyOutcome, Vec<String>) {
+    #[cfg(windows)]
+    {
+        let error = Some("conteneurs non pris en charge sous Windows".into());
+        (
+            ApplyOutcome {
+                error,
+                ..Default::default()
+            },
+            vec![],
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let ctx = linux::UnitCtx::new(job, "containers", &paths.tmp());
+        docker::update(&ctx, cache, only, exclusions, cleanup, log)
+            .await
+            .split()
+    }
+}
+
+/// Reprise d'une mise à jour de conteneurs interrompue (`None` : rien n'avait commencé).
+#[allow(unused_variables, clippy::ptr_arg)]
+pub async fn resume_containers(
+    paths: &Paths,
+    cache: &DockerCache,
+    job: i64,
+    log: &mut String,
+) -> Option<(ApplyOutcome, Vec<String>)> {
+    #[cfg(windows)]
+    {
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        let ctx = linux::UnitCtx::new(job, "containers", &paths.tmp());
+        Some(docker::resume(&ctx, cache, log).await?.split())
     }
 }
 
@@ -423,6 +495,10 @@ fn main() -> Result<()> {
                     disks: c.disks,
                     boot_time: c.boot_time,
                     failed_units: c.failed_units,
+                    docker: match runner::load_settings(&paths) {
+                        Some(s) if s.docker => docker_report(&Default::default(), refresh).await,
+                        _ => None,
+                    },
                 };
                 println!("{}", serde_json::to_string_pretty(&inv)?);
                 Ok(())

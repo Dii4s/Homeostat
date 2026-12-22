@@ -5,12 +5,14 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use tokio::sync::Notify;
 
 pub type Shared = Arc<AppState>;
 
 pub struct AppState {
+    /// Référence à soi-même, pour les tâches lancées en arrière-plan.
+    pub this: Weak<AppState>,
     pub cfg: Config,
     pub db: Db,
     pub pki: Pki,
@@ -18,6 +20,8 @@ pub struct AppState {
     /// Journal des jobs en cours, envoyé par les agents au fil de l'eau.
     pub live: crate::live::LiveJobs,
     pub http: reqwest::Client,
+    /// Événements en attente d'envoi aux contacts.
+    pub notices: crate::contacts::Queue,
     pub started_at: chrono::DateTime<chrono::Utc>,
     /// Anti-bruteforce (connexion, enrôlement).
     pub guards: crate::security::Guards,

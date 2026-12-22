@@ -39,6 +39,8 @@ pub struct Policy {
     pub window_minutes: i64,
     /// Nettoyage (`apt-get autoremove`) après un patch réussi.
     pub autoremove: bool,
+    /// Mettre aussi à jour les conteneurs Docker (hosts où leur gestion est activée).
+    pub containers: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -67,6 +69,8 @@ pub struct PolicyInput {
     pub window_minutes: Option<i64>,
     #[serde(default)]
     pub autoremove: bool,
+    #[serde(default)]
+    pub containers: bool,
 }
 
 impl PolicyInput {
@@ -256,13 +260,13 @@ pub async fn upsert(db: &Db, scope: &str, scope_id: &str, p: &PolicyInput) -> Ap
             .join(",")
     };
     sqlx::query(
-        "INSERT INTO policies (scope, scope_id, mode, days, time, timezone, update_scope, reboot, exclusions, sources, scan_interval, updated_at, blocked, window_minutes, autoremove)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        "INSERT INTO policies (scope, scope_id, mode, days, time, timezone, update_scope, reboot, exclusions, sources, scan_interval, updated_at, blocked, window_minutes, autoremove, containers)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
          ON CONFLICT(scope, scope_id) DO UPDATE SET mode=excluded.mode, days=excluded.days, time=excluded.time,
            timezone=excluded.timezone, update_scope=excluded.update_scope, reboot=excluded.reboot,
            exclusions=excluded.exclusions, sources=excluded.sources, scan_interval=excluded.scan_interval,
            updated_at=excluded.updated_at, blocked=excluded.blocked, window_minutes=excluded.window_minutes,
-           autoremove=excluded.autoremove",
+           autoremove=excluded.autoremove, containers=excluded.containers",
     )
     .bind(scope)
     .bind(scope_id)
@@ -287,6 +291,7 @@ pub async fn upsert(db: &Db, scope: &str, scope_id: &str, p: &PolicyInput) -> Ap
     })
     .bind(p.window_minutes.unwrap_or(120))
     .bind(p.autoremove)
+    .bind(p.containers)
     .execute(db)
     .await?;
     get(db, scope, scope_id)
@@ -418,6 +423,7 @@ pub async fn refresh_banned(db: &Db, host_id: &str, group_id: Option<i64>) -> sq
             .execute(&mut *tx)
             .await?;
     }
+    crate::containers::refresh_banned(&mut tx, host_id, &exclusions, &bans).await?;
     tx.commit().await
 }
 
@@ -685,6 +691,7 @@ mod tests {
             blocked: "drivers,prerelease".into(),
             window_minutes: 120,
             autoremove: false,
+            containers: false,
         }
     }
 

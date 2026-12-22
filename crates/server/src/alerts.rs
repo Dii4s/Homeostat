@@ -111,6 +111,39 @@ pub fn problems(h: &HostRow) -> Vec<Problem> {
             since: None,
         });
     }
+    if let Some(issue) = h.docker_issue {
+        v.push(Problem {
+            kind: "docker_missing",
+            critical: false,
+            key: format!("{issue:?}"),
+            message: format!(
+                "{} : conteneurs non suivis",
+                crate::containers::issue_text(issue)
+            ),
+            job_id: None,
+            since: None,
+        });
+    }
+    // Un échec sans suite à donner (conteneur banni ou mis à jour depuis) n'est plus un problème.
+    let stopped = h.broken_containers > 0;
+    if h.last_containers_status.as_deref() == Some("failed")
+        && (stopped || h.pending_containers > 0)
+    {
+        let id = h.last_containers_id.unwrap_or_default();
+        v.push(Problem {
+            kind: "containers_failed",
+            critical: stopped,
+            key: id.to_string(),
+            message: format!(
+                "Mise à jour des conteneurs #{id} en échec : {}",
+                h.last_containers_error
+                    .as_deref()
+                    .unwrap_or("voir le journal")
+            ),
+            job_id: h.last_containers_id,
+            since: h.last_containers_at.clone(),
+        });
+    }
     v
 }
 
@@ -135,16 +168,20 @@ pub async fn reconcile(
         if p.kind == OFFLINE && !presence_known {
             continue;
         }
+        let severity = if p.critical { "critical" } else { "warning" };
         let open = known.iter().find(|k| k.1 == p.kind && k.4.is_none());
         if let Some((id, _, key, message, _)) = open {
             if *key != p.key || *message != p.message {
-                sqlx::query("UPDATE alerts SET key = ?, message = ?, job_id = ? WHERE id = ?")
-                    .bind(&p.key)
-                    .bind(&p.message)
-                    .bind(p.job_id)
-                    .bind(id)
-                    .execute(&mut *tx)
-                    .await?;
+                sqlx::query(
+                    "UPDATE alerts SET severity = ?, key = ?, message = ?, job_id = ? WHERE id = ?",
+                )
+                .bind(severity)
+                .bind(&p.key)
+                .bind(&p.message)
+                .bind(p.job_id)
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
             }
         } else if !known.iter().any(|k| k.1 == p.kind && k.2 == p.key) {
             sqlx::query(
@@ -153,7 +190,7 @@ pub async fn reconcile(
             )
             .bind(host_id)
             .bind(p.kind)
-            .bind(if p.critical { "critical" } else { "warning" })
+            .bind(severity)
             .bind(&p.key)
             .bind(&p.message)
             .bind(p.job_id)
