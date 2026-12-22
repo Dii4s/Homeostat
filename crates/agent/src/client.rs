@@ -174,6 +174,29 @@ fn new_key_and_csr() -> Result<(rcgen::KeyPair, String)> {
 }
 
 /// Enrôlement : récupère la CA, vérifie son empreinte, envoie la CSR.
+/// Le jeton a déjà servi à enrôler `host_id` (commande d'installation rejouée).
+#[derive(Debug, serde::Deserialize)]
+pub struct AlreadyEnrolled {
+    pub host_id: String,
+    #[serde(rename = "error")]
+    pub message: String,
+    code: String,
+}
+
+impl std::fmt::Display for AlreadyEnrolled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for AlreadyEnrolled {}
+
+fn parse_already_enrolled(body: &str) -> Option<AlreadyEnrolled> {
+    serde_json::from_str::<AlreadyEnrolled>(body)
+        .ok()
+        .filter(|e| e.code == ALREADY_ENROLLED)
+}
+
 pub async fn enroll(cfg: &mut AgentConfig, paths: &Paths, os: OsKind) -> Result<String> {
     let token = cfg
         .enroll_token
@@ -223,6 +246,18 @@ pub async fn enroll(cfg: &mut AgentConfig, paths: &Paths, os: OsKind) -> Result<
         })
         .send()
         .await?;
+    let status = r.status().as_u16();
+    if status == 409 {
+        let body = r.text().await.unwrap_or_default();
+        return match parse_already_enrolled(&body) {
+            Some(e) => Err(e.into()),
+            None => Err(HttpError {
+                status,
+                message: body.chars().take(300).collect(),
+            }
+            .into()),
+        };
+    }
     let resp: EnrollResponse = Api::check(r).await?.json().await?;
     // La CA renvoyée doit être exactement celle épinglée.
     let returned = tls::pem_certs(&resp.ca_pem)?
@@ -249,6 +284,19 @@ pub async fn enroll(cfg: &mut AgentConfig, paths: &Paths, os: OsKind) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replayed_enrollment_is_recognised() {
+        let e = parse_already_enrolled(
+            r#"{"error":"déjà enrôlée : …","code":"already_enrolled","host_id":"abc"}"#,
+        )
+        .unwrap();
+        assert_eq!(e.host_id, "abc");
+        assert!(parse_already_enrolled(r#"{"error":"conflit"}"#).is_none());
+        assert!(
+            parse_already_enrolled(r#"{"error":"x","code":"autre","host_id":"abc"}"#).is_none()
+        );
+    }
 
     fn paths(name: &str) -> Paths {
         let base =

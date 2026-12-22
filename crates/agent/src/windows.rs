@@ -386,6 +386,7 @@ pub async fn collect(paths: &Paths) -> Result<Collected> {
     }
     let packages = registry_apps();
     warnings.extend(per_user_warning(&packages));
+    let boot = boot_state().await;
     Ok(Collected {
         os_info: os_info(),
         packages,
@@ -394,7 +395,69 @@ pub async fn collect(paths: &Paths) -> Result<Collected> {
         warnings,
         update_error,
         disks: disk_usage().await,
+        boot_time: boot.as_ref().and_then(|b| b.boot_time()),
+        failed_units: boot.map(|b| b.failed).unwrap_or_default(),
     })
+}
+
+/// Heure de démarrage et services automatiques arrêtés sur une erreur
+/// (code de sortie ≠ 0 ; 1077 = « jamais démarré depuis le boot », normal).
+#[derive(Deserialize, Default)]
+pub struct BootState {
+    #[serde(default)]
+    boot: String,
+    #[serde(default, deserialize_with = "one_or_many")]
+    failed: Vec<String>,
+}
+
+fn one_or_many<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum V {
+        One(String),
+        Many(Vec<String>),
+        None(()),
+    }
+    Ok(match Option::<V>::deserialize(d)? {
+        Some(V::One(s)) => vec![s],
+        Some(V::Many(v)) => v,
+        _ => vec![],
+    })
+}
+
+impl BootState {
+    pub fn boot_time(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+        chrono::DateTime::parse_from_rfc3339(&self.boot)
+            .ok()
+            .map(|t| t.with_timezone(&chrono::Utc))
+    }
+}
+
+async fn boot_state() -> Option<BootState> {
+    // Juste après un démarrage, laisser aux services automatiques (différés compris,
+    // ~2 min) le temps de démarrer ou d'échouer.
+    let cmd = "$o = Get-CimInstance Win32_OperatingSystem; \
+$up = ((Get-Date) - $o.LastBootUpTime).TotalSeconds; if ($up -ge 0 -and $up -lt 240) { Start-Sleep -Seconds (240 - $up) }; \
+$f = @(Get-CimInstance Win32_Service -Filter \"StartMode='Auto' AND State='Stopped' AND ExitCode<>0 AND ExitCode<>1077\" | ForEach-Object { $_.Name }); \
+@{ boot = $o.LastBootUpTime.ToUniversalTime().ToString('o'); failed = $f } | ConvertTo-Json -Compress";
+    match run(
+        &powershell(),
+        &["-NoProfile", "-NonInteractive", "-Command", cmd],
+        &[],
+        Duration::from_secs(330),
+    )
+    .await
+    {
+        Ok(o) if o.ok() => serde_json::from_str(o.stdout.trim()).ok(),
+        Ok(o) => {
+            tracing::warn!("démarrage / services : {}", o.combined().trim());
+            None
+        }
+        Err(e) => {
+            tracing::warn!("démarrage / services : {e:#}");
+            None
+        }
+    }
 }
 
 /// Disques locaux fixes (Win32_LogicalDisk, DriveType 3).

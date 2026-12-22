@@ -50,6 +50,10 @@ pub struct EnrollRequest {
     pub agent_version: String,
 }
 
+/// Champ `code` de la réponse 409 à `/api/v1/enroll` : jeton déjà utilisé.
+/// La réponse porte aussi `host_id`, l'hôte enrôlé avec ce jeton.
+pub const ALREADY_ENROLLED: &str = "already_enrolled";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EnrollResponse {
     pub host_id: String,
@@ -185,6 +189,14 @@ pub struct Inventory {
     /// Espace disque, pour alerter avant qu'un patch échoue faute de place.
     #[serde(default)]
     pub disks: Vec<DiskUsage>,
+    /// Heure de démarrage de la machine (vérification après redémarrage). Absente
+    /// d'un agent antérieur à 0.1.3.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_time: Option<DateTime<Utc>>,
+    /// Services en échec : unités systemd `failed` (Debian) ; services automatiques
+    /// arrêtés sur une erreur (Windows).
+    #[serde(default)]
+    pub failed_units: Vec<String>,
 }
 
 fn default_true() -> bool {

@@ -10,7 +10,7 @@ use crate::tlsserve::{ClientAddr, PeerCert};
 use axum::extract::{FromRequestParts, Path, Query, State};
 use axum::http::request::Parts;
 use axum::http::{header, StatusCode};
-use axum::response::IntoResponse;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Utc;
@@ -121,7 +121,7 @@ async fn enroll(
     State(st): State<Shared>,
     axum::Extension(addr): axum::Extension<ClientAddr>,
     Json(req): Json<EnrollRequest>,
-) -> ApiResult<Json<EnrollResponse>> {
+) -> ApiResult<Response> {
     let ip = addr.0.ip().to_string();
     if let Some(secs) = st.guards.enroll_ip.blocked(&ip) {
         return Err(ApiError(
@@ -143,6 +143,19 @@ async fn enroll(
     .fetch_optional(&st.db)
     .await?;
     let Some((id, name, os, expires)) = row else {
+        // Commande d'installation rejouée : le jeton est à usage unique, mais il est connu.
+        if let Some((host_id, message)) = already_enrolled(&st.db, &token_hash).await? {
+            tracing::info!(addr = %addr.0, hostname = %req.hostname, "enrôlement rejoué: {message}");
+            return Ok((
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "error": message,
+                    "code": ALREADY_ENROLLED,
+                    "host_id": host_id,
+                })),
+            )
+                .into_response());
+        }
         tracing::warn!(addr = %addr.0, hostname = %req.hostname, "enrôlement refusé: jeton inconnu");
         if st.guards.enroll_ip.fail(&ip) {
             tracing::warn!(%ip, "SÉCURITÉ : enrôlement bloqué pour cette adresse (jetons invalides répétés)");
@@ -174,13 +187,16 @@ async fn enroll(
     // Consommation atomique du jeton : deux enrôlements simultanés ne peuvent pas réussir.
     let done = sqlx::query(
         "UPDATE hosts SET status = 'active', cert_fingerprint = ?, cert_fingerprint_prev = NULL, cert_expires_at = ?,
-         enroll_token_hash = NULL, enroll_expires_at = NULL, hostname = ?, agent_version = ?, last_seen = ?
+         enroll_token_hash = NULL, enroll_expires_at = NULL, hostname = ?, agent_version = ?, last_seen = ?,
+         enroll_token_used_hash = ?, enrolled_at = ?
          WHERE id = ? AND enroll_token_hash = ?",
     )
     .bind(&fp)
     .bind(&cert_expires)
     .bind(&req.hostname)
     .bind(&req.agent_version)
+    .bind(db::now())
+    .bind(&token_hash)
     .bind(db::now())
     .bind(&id)
     .bind(&token_hash)
@@ -212,6 +228,27 @@ async fn enroll(
         host_id: id,
         cert_pem,
         ca_pem: st.pki.ca_pem.clone(),
+    })
+    .into_response())
+}
+
+/// Le jeton a déjà servi : `(host_id, message)`. `None` s'il est inconnu.
+async fn already_enrolled(
+    db: &crate::db::Db,
+    token_hash: &str,
+) -> sqlx::Result<Option<(String, String)>> {
+    let row: Option<(String, String, Option<String>)> =
+        sqlx::query_as("SELECT id, name, enrolled_at FROM hosts WHERE enroll_token_used_hash = ?")
+            .bind(token_hash)
+            .fetch_optional(db)
+            .await?;
+    Ok(row.map(|(id, name, at)| {
+        let at = at.map(|a| format!(" le {a}")).unwrap_or_default();
+        let msg = format!(
+            "déjà enrôlée : ce jeton a servi à enrôler « {name} »{at}. Pour réenrôler, \
+             utilisez la commande donnée par le bouton « Réenrôler » dans l'interface"
+        );
+        (id, msg)
     }))
 }
 
@@ -361,6 +398,7 @@ async fn inventory(
     save_inventory(&st.db, &host.id, &inv).await?;
     crate::policy::refresh_banned(&st.db, &host.id, host.group_id).await?;
     crate::health::check_disks(&st, &host.id, &host.name, &inv.disks).await?;
+    crate::health::check_reboot(&st, &host.id, &host.name, &inv).await?;
     tracing::info!(
         host = %host.name,
         packages = inv.packages.len(),
@@ -393,7 +431,8 @@ pub async fn save_inventory(
     sqlx::query(
         "UPDATE hosts SET hostname = ?, os_name = ?, os_version = ?, kernel = ?, arch = ?, ip_addresses = ?,
          agent_version = ?, reboot_required = ?, warnings = ?, last_inventory_at = ?,
-         disks = CASE WHEN ? = '[]' THEN disks ELSE ? END WHERE id = ?",
+         disks = CASE WHEN ? = '[]' THEN disks ELSE ? END,
+         boot_time = COALESCE(?, boot_time), failed_units = ? WHERE id = ?",
     )
     .bind(&inv.hostname)
     .bind(&inv.os_info.name)
@@ -407,6 +446,8 @@ pub async fn save_inventory(
     .bind(db::now())
     .bind(serde_json::to_string(&inv.disks).unwrap())
     .bind(serde_json::to_string(&inv.disks).unwrap())
+    .bind(inv.boot_time.map(db::fmt))
+    .bind(serde_json::to_string(&inv.failed_units).unwrap())
     .bind(host_id)
     .execute(&mut *tx)
     .await?;
@@ -535,6 +576,9 @@ async fn job_result(
         .bind(&host.id)
         .execute(&st.db)
         .await?;
+    if res.rebooting {
+        crate::health::watch_reboot(&st.db, &host.id, id, Utc::now()).await?;
+    }
     if ok {
         tracing::info!(host = %host.name, job = id, applied = res.applied.len(), rebooting = res.rebooting, "job réussi");
     } else {
@@ -627,6 +671,8 @@ mod tests {
             update_error: update_error.map(String::from),
             refreshed: true,
             disks: vec![],
+            boot_time: None,
+            failed_units: vec![],
         }
     }
 
@@ -656,6 +702,21 @@ mod tests {
     }
 
     /// Bug 2 : dépôts injoignables → la dernière liste est gardée, l'erreur datée.
+    /// Commande d'enrôlement rejouée : « déjà enrôlée », pas « jeton invalide ».
+    #[tokio::test]
+    async fn used_token_says_already_enrolled() {
+        let db = test_db::new("enroll-replay").await;
+        assert!(already_enrolled(&db, "H").await.unwrap().is_none());
+        sqlx::query("UPDATE hosts SET enroll_token_used_hash = 'H', enrolled_at = '2026-12-01T00:00:00Z' WHERE id = 'h1'")
+            .execute(&db)
+            .await
+            .unwrap();
+        let (id, msg) = already_enrolled(&db, "H").await.unwrap().unwrap();
+        assert_eq!(id, "h1");
+        assert!(msg.starts_with("déjà enrôlée"), "{msg}");
+        assert!(already_enrolled(&db, "autre").await.unwrap().is_none());
+    }
+
     #[tokio::test]
     async fn unreachable_repos_keep_last_list() {
         let db = test_db::new("inventory").await;

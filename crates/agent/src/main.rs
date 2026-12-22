@@ -14,7 +14,7 @@ mod service;
 #[cfg(windows)]
 mod windows;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use clap::{Parser, Subcommand};
 use config::{AgentConfig, Paths};
 use homeostat_common::*;
@@ -33,6 +33,8 @@ pub struct Collected {
     /// Liste des MAJ non rafraîchie ou incomplète (voir `Inventory::update_error`).
     pub update_error: Option<String>,
     pub disks: Vec<DiskUsage>,
+    pub boot_time: Option<chrono::DateTime<chrono::Utc>>,
+    pub failed_units: Vec<String>,
 }
 
 /// Bilan d'un patch, connu même quand il échoue en cours de route.
@@ -376,10 +378,30 @@ fn main() -> Result<()> {
                 cfg.server_url = server;
                 cfg.enroll_token = Some(token);
                 cfg.ca_fingerprint = ca_fingerprint;
-                let id = client::enroll(&mut cfg, &paths, current_os())
-                    .await
-                    .context("enrôlement")?;
-                println!("Agent enrôlé (hôte {id}). Démarrez le service homeostat-agent.");
+                let local = paths
+                    .is_enrolled()
+                    .then(|| std::fs::read_to_string(paths.host_id()).ok())
+                    .flatten()
+                    .map(|s| s.trim().to_string());
+                match client::enroll(&mut cfg, &paths, current_os()).await {
+                    Ok(id) => {
+                        println!("Agent enrôlé (hôte {id}). Démarrez le service homeostat-agent.")
+                    }
+                    Err(e) => match (e.downcast_ref::<client::AlreadyEnrolled>(), local) {
+                        // Même machine, même hôte : rien à faire, le certificat est gardé.
+                        (Some(a), Some(id)) if a.host_id == id => println!(
+                            "Machine déjà enrôlée (hôte {id}) : certificat et configuration conservés."
+                        ),
+                        // Jeton refusé par ailleurs (expiré, serveur antérieur…).
+                        (None, Some(id)) if client::http_status(&e) == Some(403) => {
+                            return Err(e.context(format!(
+                                "cette machine est déjà enrôlée (hôte {id}) et garde son certificat ; \
+                                 pour la réenrôler, utilisez une nouvelle commande (bouton « Réenrôler »)"
+                            )))
+                        }
+                        _ => return Err(e.context("enrôlement")),
+                    },
+                }
                 Ok(())
             }
             Cmd::Inventory { refresh } => {
@@ -398,6 +420,8 @@ fn main() -> Result<()> {
                     update_error: c.update_error,
                     refreshed: refresh || cfg!(windows),
                     disks: c.disks,
+                    boot_time: c.boot_time,
+                    failed_units: c.failed_units,
                 };
                 println!("{}", serde_json::to_string_pretty(&inv)?);
                 Ok(())

@@ -915,7 +915,66 @@ pub async fn collect(refresh: bool) -> Result<Collected> {
         warnings,
         update_error,
         disks: disk_usage().await,
+        boot_time: boot_time(),
+        failed_units: failed_units().await,
     })
+}
+
+/// Heure de démarrage : ligne `btime` (secondes depuis l'époque) de `/proc/stat`.
+pub fn parse_btime(stat: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    let secs: i64 = stat
+        .lines()
+        .find_map(|l| l.strip_prefix("btime "))?
+        .trim()
+        .parse()
+        .ok()?;
+    chrono::DateTime::from_timestamp(secs, 0)
+}
+
+fn boot_time() -> Option<chrono::DateTime<chrono::Utc>> {
+    parse_btime(&std::fs::read_to_string("/proc/stat").ok()?)
+}
+
+/// Unités systemd en échec (`systemctl list-units --state=failed --plain --no-legend`).
+pub fn parse_failed_units(out: &str) -> Vec<String> {
+    out.lines()
+        .filter_map(|l| {
+            l.split_whitespace()
+                .find(|w| *w != "●" && *w != "*")
+                .map(String::from)
+        })
+        .collect()
+}
+
+async fn failed_units() -> Vec<String> {
+    // Juste après un démarrage, un service peut encore échouer : attendre la fin du boot
+    // (réponse immédiate s'il est terminé ; code ≠ 0 en état « degraded », sans importance).
+    if boot_time().is_some_and(|b| (chrono::Utc::now() - b).num_minutes() < 10) {
+        let _ = run(
+            "systemctl",
+            &["is-system-running", "--wait"],
+            APT_ENV,
+            Duration::from_secs(120),
+        )
+        .await;
+    }
+    match run(
+        "systemctl",
+        &[
+            "list-units",
+            "--state=failed",
+            "--plain",
+            "--no-legend",
+            "--no-pager",
+        ],
+        APT_ENV,
+        Duration::from_secs(30),
+    )
+    .await
+    {
+        Ok(o) if o.ok() => parse_failed_units(&o.stdout),
+        _ => vec![], // sans systemd (conteneur)
+    }
 }
 
 /// État dpkg réel : version de chaque paquet présent (même mal installé), et
@@ -1478,6 +1537,24 @@ mod tests {
     }
 
     /// Point 10 : espace disque, un relevé par système de fichiers.
+    /// Vérification après redémarrage : heure de démarrage et unités en échec.
+    #[test]
+    fn boot_and_failed_units() {
+        let stat = "cpu  1 2 3\nintr 5\nbtime 1766358000\nprocesses 42\n";
+        assert_eq!(
+            parse_btime(stat).unwrap().to_rfc3339(),
+            "2025-12-21T23:00:00+00:00"
+        );
+        assert!(parse_btime("cpu 1\n").is_none());
+        let out = "● nginx.service loaded failed failed A high performance web server\n\
+                   systemd-networkd-wait-online.service loaded failed failed Wait for Network\n";
+        assert_eq!(
+            parse_failed_units(out),
+            ["nginx.service", "systemd-networkd-wait-online.service"]
+        );
+        assert!(parse_failed_units("").is_empty());
+    }
+
     #[test]
     fn df_parsing() {
         let out = "Filesystem 1-blocks Used Available Capacity Mounted on\n\

@@ -57,15 +57,18 @@ max_connections = 20000     # ≈ 1 connexion long-poll par agent
 disk_min_free_mb = 1024     # Linux : / et /var
 boot_min_free_mb = 200      # Linux : /boot
 windows_min_free_mb = 10240 # Windows : disques locaux
+# Après un redémarrage lancé par Homeostat : alerte si la machine n'est pas revenue
+reboot_timeout_minutes = 15
 
 [notify]
 # Webhook POST JSON {text, content, event, host, ...}
 # Compatible Slack / Mattermost / Discord / n8n / Teams (Workflows)
-# Événements : job.success, job.failed, host.offline, host.online, host.disk_low
+# Événements : job.success, job.failed, host.offline, host.online, host.disk_low,
+#              host.reboot_timeout, host.reboot_failed_units, host.rebooted (retour tardif)
 webhook_url = ""
 on_failure = true
 on_success = false
-on_host_events = true       # hors ligne / de retour / disque presque plein
+on_host_events = true       # hors ligne / de retour / disque presque plein / redémarrage
 
 # ----------------------------------------------------------------------------
 # Authentification

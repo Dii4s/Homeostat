@@ -26,7 +26,8 @@ pub struct NotifySection {
     pub webhook_url: String,
     pub on_failure: bool,
     pub on_success: bool,
-    /// Événements des hosts : `host.offline`, `host.online`, `host.disk_low`.
+    /// Événements des hosts : `host.offline`, `host.online`, `host.disk_low`,
+    /// `host.reboot_timeout`, `host.reboot_failed_units`, `host.rebooted`.
     pub on_host_events: bool,
 }
 
@@ -131,6 +132,8 @@ pub struct AgentsSection {
     pub boot_min_free_mb: u64,
     /// Espace libre minimal des disques Windows (mises à jour cumulatives), en Mio.
     pub windows_min_free_mb: u64,
+    /// Délai laissé à une machine pour revenir après un redémarrage lancé par Homeostat.
+    pub reboot_timeout_minutes: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -251,6 +254,7 @@ impl Default for AgentsSection {
             disk_min_free_mb: 1024,
             boot_min_free_mb: 200,
             windows_min_free_mb: 10240,
+            reboot_timeout_minutes: 15,
         }
     }
 }

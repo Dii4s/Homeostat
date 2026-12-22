@@ -1,0 +1,13 @@
+# Fins de ligne LF partout, y compris dans un clone fait sous Windows (core.autocrlf) :
+# scripts shell, scripts de maintenance Debian (postinst… sans extension) et scripts
+# embarqués dans les binaires (install.sh servi aux agents) cassent en CRLF
+# (« set: pipefail : nom d'option non valable »). PowerShell lit très bien le LF.
+* text=auto eol=lf
+
+*.sh text eol=lf
+packaging/debian/*/* text eol=lf
+
+*.png binary
+*.ico binary
+*.exe binary
+*.deb binary

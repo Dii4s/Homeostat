@@ -294,7 +294,7 @@ Toutes les charges utiles sont en JSON ; les types sont définis dans `crates/co
 | Méthode | Chemin | Auth | Corps / réponse |
 |---|---|---|---|
 | GET | `/api/v1/ca` | aucune | PEM de la CA |
-| POST | `/api/v1/enroll` | jeton | `EnrollRequest{token, hostname, os, csr_pem, agent_version}` → `EnrollResponse{host_id, cert_pem, ca_pem}` |
+| POST | `/api/v1/enroll` | jeton | `EnrollRequest{token, hostname, os, csr_pem, agent_version}` → `EnrollResponse{host_id, cert_pem, ca_pem}` ; **409** `{error, code:"already_enrolled", host_id}` si le jeton a déjà servi |
 | GET | `/api/v1/poll?wait=50` | mTLS | `PollResponse{jobs:[Job{id, kind, not_after?}], settings:{scan_interval_minutes}}` — bloque jusqu'à 55 s s'il n'y a rien |
 | POST | `/api/v1/inventory` | mTLS | `Inventory{hostname, os, os_info, ip_addresses, packages[], updates[], reboot_required, agent_version, collected_at, warnings[], disks[]}` → 204 |
 | POST | `/api/v1/jobs/{id}/start` | mTLS | 204, ou **409** si le job a été annulé entre-temps |
@@ -329,6 +329,7 @@ Types de jobs (`JobKind`, sérialisé avec `"type"`) :
 Champs ajoutés en 0.1.2 (tous optionnels, un agent ou serveur plus ancien les ignore) :
 `Inventory.disks[{mount, total_bytes, free_bytes}]`, `AvailableUpdate.held` (paquet retenu par
 `apt-mark hold`), `InstalledPackage.user` (application Windows installée pour un seul utilisateur).
+En 0.1.3 : `Inventory.boot_time` et `Inventory.failed_units`.
 
 **Une seule attente active par host** : une nouvelle requête `/poll` d'un host congédie la
 précédente, qui répond aussitôt avec une liste vide **sans prendre de job**. Sinon, après une
@@ -607,6 +608,26 @@ queued ──(long-poll)──▶ sent ──(/start)──▶ running ──(/r
 | `host.offline` | plus de contact depuis `offline_after_secs` (une seule fois par absence ; pas pendant les `offline_after_secs` qui suivent le démarrage du serveur) | `host.online` au contact suivant |
 | `host.disk_low` | à la réception d'un inventaire, un volume sous son seuil : `/boot*` < `boot_min_free_mb`, autre point Debian < `disk_min_free_mb`, volume Windows < `windows_min_free_mb` (une seule fois tant que ça dure) | alerte levée quand l'espace redevient suffisant |
 
+**Vérification après redémarrage** (tout redémarrage lancé par Homeostat : après un patch ou à la
+demande ; agent ≥ 0.1.3) :
+
+| Événement | Quand |
+|---|---|
+| `host.reboot_timeout` | machine pas revenue `reboot_timeout_minutes` (15) après la demande. Si elle répond sans avoir redémarré, un scan de contrôle est demandé et l'alerte part 10 min plus tard |
+| `host.reboot_failed_units` | machine revenue, mais avec des services en échec qui ne l'étaient pas avant |
+| `host.rebooted` | machine revenue après une alerte `host.reboot_timeout` (un retour normal n'envoie rien) |
+
+* L'inventaire porte l'heure de démarrage (`boot_time`) et les services en échec (`failed_units`) :
+  `systemctl list-units --state=failed` sous Debian ; sous Windows, services automatiques arrêtés
+  avec un code d'erreur (hors 1077, « jamais démarré »).
+* Le redémarrage est prouvé par le **changement** de l'heure de démarrage, donc sans dépendre de
+  l'écart d'horloge entre l'agent et le serveur.
+* L'agent attend la fin du démarrage avant de relever les services (Debian :
+  `systemctl is-system-running --wait`, 2 min max ; Windows : 4 min après le démarrage).
+* Le bilan est ajouté au journal du job, à l'audit et à la fiche du host (« Dernier redémarrage »).
+  Les services en échec restent affichés tant qu'ils le sont. Un host pas revenu est `error`
+  (ou `offline`).
+
 L'alerte disque est aussi affichée sur la fiche du host (« Disque presque plein »), dans la liste
 des hosts (pastille *disque*) et le dashboard, **avant** qu'un patch n'échoue faute de place.
 Chaque événement est journalisé dans l'audit.
@@ -813,10 +834,11 @@ Clés importantes :
 | `agents.disk_min_free_mb` | 1024 | Debian : seuil d'alerte de `/` et `/var` |
 | `agents.boot_min_free_mb` | 200 | Debian : seuil d'alerte de `/boot` (un noyau ≈ 70 Mo) |
 | `agents.windows_min_free_mb` | 10240 | Windows : seuil par volume |
+| `agents.reboot_timeout_minutes` | 15 | délai de retour après un redémarrage avant alerte |
 | `log.*` | voir §12 | |
-| `notify.webhook_url` | vide | événements : `job.success`, `job.failed`, `host.offline`, `host.online`, `host.disk_low` |
+| `notify.webhook_url` | vide | événements : `job.success`, `job.failed`, `host.offline`, `host.online`, `host.disk_low`, `host.reboot_timeout`, `host.reboot_failed_units`, `host.rebooted` |
 | `notify.on_failure` / `notify.on_success` | oui / non | patchs |
-| `notify.on_host_events` | oui | hors ligne, de retour, disque presque plein |
+| `notify.on_host_events` | oui | hors ligne, de retour, disque presque plein, redémarrage |
 
 Commandes CLI du serveur :
 
@@ -990,6 +1012,8 @@ Sauvegarde à chaud cohérente : `sqlite3 homeostat.db ".backup /sauvegarde/home
 | Host « Hors ligne » | `systemctl status homeostat-agent` / service Windows ; pare-feu sur 7171 ; `public_host` résolu depuis l'agent ? |
 | Debian : `apt-get update a échoué` (avertissement) | Dépôt injoignable/clé GPG : voir le journal du job, `apt-get update` à la main |
 | Debian : verrou dpkg | `unattended-upgrades` en cours : l'agent attend jusqu'à 10 min |
+| « déjà enrôlée » | Commande d'installation rejouée. Même machine : rien n'est changé, l'installation continue (code 0). Autre machine : ajouter un host, ou *Réenrôler* |
+| « Redémarrage non confirmé » | Machine bloquée au démarrage (console de l'hyperviseur), ou redémarrage annulé (`shutdown -c`) |
 | Accents cassés à l'installation Windows (`Ã©`) | Commande générée avant 0.1.2 : `DownloadString` décodait le script en ANSI. Régénérer la commande dans l'UI (elle force UTF-8 : `$wc.Encoding=[Text.Encoding]::UTF8`) |
 | Patch planifié resté « envoyé » ~10 min après une coupure (serveur < 0.1.2) | Ancienne attente du host restée ouverte côté serveur : corrigé en 0.1.2 (une seule attente par host) |
 | Windows : `winget introuvable` | App Installer absent (Server ≤ 2019, images LTSC) ; WU continue de fonctionner |

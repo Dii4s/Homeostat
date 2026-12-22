@@ -26,6 +26,9 @@ pub fn spawn(st: Shared) {
             if let Err(e) = crate::health::check_presence(&st).await {
                 tracing::error!("scheduler/presence: {e:#}");
             }
+            if let Err(e) = crate::health::check_late_reboots(&st).await {
+                tracing::error!("scheduler/reboot: {e:#}");
+            }
             if n.is_multiple_of(120) {
                 if let Err(e) = cleanup(&st).await {
                     tracing::error!("scheduler/cleanup: {e:#}");

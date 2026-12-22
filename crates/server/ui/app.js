@@ -373,7 +373,7 @@ async function pageHosts() {
         <td><b>${esc(h.name)}</b><div class="small muted">${esc(h.hostname || '')} ${esc(JSON.parse(h.ip_addresses || '[]').slice(0, 2).join(', '))}</div></td>
         <td>${osIcon(h.os)}<div class="small muted">${esc(h.os_name || '')}</div></td>
         <td>${esc(h.group_name || '—')}</td>
-        <td>${statePill(h.state)}${h.active_jobs ? ' <span class="pill accent nodot"><span class="spin"></span>job</span>' : ''}${h.disk_alerts && h.disk_alerts.length ? ` <span class="pill warn nodot" title="${esc(h.disk_alerts.join(' ; '))}">disque</span>` : ''}</td>
+        <td>${statePill(h.state)}${h.active_jobs ? ' <span class="pill accent nodot"><span class="spin"></span>job</span>' : ''}${h.disk_alerts && h.disk_alerts.length ? ` <span class="pill warn nodot" title="${esc(h.disk_alerts.join(' ; '))}">disque</span>` : ''}${failedUnits(h).length ? ` <span class="pill warn nodot" title="${esc(failedUnits(h).join(', '))}">services</span>` : ''}${h.reboot_late ? ' <span class="pill warn nodot" title="Redémarrage lancé, machine pas revenue dans le délai">redémarrage</span>' : ''}</td>
         <td class="num">${h.status !== 'active' || !h.last_inventory_at ? '<span class="muted">—</span>' : h.pending_updates ? `<span class="badge warn">${h.pending_updates}</span>` : '<span class="badge ok">0</span>'}
           ${h.security_updates ? `<span class="badge err" title="dont sécurité">${h.security_updates}</span>` : ''}</td>
         <td>${h.reboot_required ? '<span class="pill warn">requis</span>' : '—'}</td>
@@ -455,6 +455,14 @@ function diskList(h) {
   }).join(' &nbsp; ');
 }
 
+const failedUnits = (h) => JSON.parse(h.failed_units || '[]');
+function rebootCheck(h) {
+  if (h.reboot_pending_since) return `lancé le ${fmtDate(h.reboot_pending_since)}, retour attendu`;
+  const c = h.reboot_check ? JSON.parse(h.reboot_check) : null;
+  if (!c) return '—';
+  return `${fmtDate(c.boot_time)} <span class="muted small">vérifié en ${esc(c.minutes)} min, ${c.failed_units.length ? `${esc(c.failed_units.length)} service(s) en échec` : 'aucun service en échec'}</span>`;
+}
+
 async function pageHost(id) {
   await loadGroups();
   let tab = sessionStorage.getItem('hostTab') || 'updates';
@@ -475,6 +483,8 @@ async function pageHost(id) {
       ${h.last_patch_status === 'failed' ? `<div class="alert error"><b>Dernier patch en échec</b> (${fmtDate(h.last_patch_at)}) : ${esc(h.last_patch_error || '')}</div>` : ''}
       ${h.update_error ? `<div class="alert error"><b>Liste des mises à jour non rafraîchie depuis le ${fmtDate(h.update_error_since)}</b> — dernière liste connue affichée.<br>${esc(h.update_error)}</div>` : ''}
       ${h.disk_alerts && h.disk_alerts.length ? `<div class="alert warn"><b>Disque presque plein</b> — un patch risque d'échouer faute de place :<br>${h.disk_alerts.map(esc).join('<br>')}</div>` : ''}
+      ${h.reboot_late ? `<div class="alert error"><b>Redémarrage non confirmé</b> — lancé le ${fmtDate(h.reboot_pending_since)}${h.reboot_job_id ? ` (job #${esc(h.reboot_job_id)})` : ''}, ${h.state === 'offline' ? 'la machine n\'est pas revenue' : 'la machine répond mais n\'a pas redémarré'}.</div>` : ''}
+      ${failedUnits(h).length ? `<div class="alert warn"><b>Service(s) en échec</b> : <span class="mono">${failedUnits(h).map(esc).join(', ')}</span></div>` : ''}
       ${warns.length ? `<div class="alert warn">${warns.map(esc).join('<br>')}</div>` : ''}
       ${h.status === 'pending' ? '<div class="alert warn">Agent pas encore enrôlé : exécutez la commande d\'installation sur la machine.</div>' : ''}
       <div class="grid two">
@@ -487,6 +497,7 @@ async function pageHost(id) {
           <dt>Dernier contact</dt><dd>${ago(h.last_seen)} <span class="muted small">${fmtDate(h.last_seen)}</span></dd>
           <dt>Dernier inventaire</dt><dd>${fmtDate(h.last_inventory_at)}</dd>
           <dt>Redémarrage requis</dt><dd>${h.reboot_required ? '<span class="pill warn">oui</span>' : 'non'}</dd>
+          <dt>Dernier redémarrage</dt><dd>${rebootCheck(h)}</dd>
           <dt>Espace libre</dt><dd>${diskList(h)}</dd>
           <dt>Groupe</dt><dd>${can('operator') ? `<select id="grp">${groupOptions(h.group_id)}</select>` : esc(h.group_name || '—')}</dd>
         </dl></div>

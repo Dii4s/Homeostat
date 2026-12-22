@@ -41,6 +41,14 @@ pub struct HostRow {
     pub update_error_since: Option<String>,
     /// JSON `[{mount, total_bytes, free_bytes}]`.
     pub disks: String,
+    /// JSON : services en échec au dernier inventaire.
+    pub failed_units: String,
+    pub reboot_pending_since: Option<String>,
+    pub reboot_job_id: Option<i64>,
+    /// JSON : bilan du dernier redémarrage lancé par Homeostat.
+    pub reboot_check: Option<String>,
+    #[serde(skip)]
+    pub reboot_late_notified: i64,
     pub last_seen: Option<String>,
     pub last_inventory_at: Option<String>,
     pub created_at: String,
@@ -60,12 +68,15 @@ pub struct HostRow {
     /// Systèmes de fichiers sous le seuil d'espace libre.
     #[sqlx(skip)]
     pub disk_alerts: Vec<String>,
+    /// Pas revenue dans le délai après un redémarrage.
+    #[sqlx(skip)]
+    pub reboot_late: bool,
 }
 
 const HOST_SELECT: &str = "
 SELECT h.id, h.name, h.os, h.group_id, g.name AS group_name, h.status, h.notes, h.hostname, h.os_name, h.os_version,
        h.kernel, h.arch, h.ip_addresses, h.agent_version, h.reboot_required, h.warnings, h.update_error, h.update_error_since,
-       h.disks, h.last_seen, h.last_inventory_at,
+       h.disks, h.failed_units, h.reboot_pending_since, h.reboot_job_id, h.reboot_check, h.reboot_late_notified, h.last_seen, h.last_inventory_at,
        h.created_at, h.enroll_expires_at,
        (SELECT COUNT(*) FROM updates u WHERE u.host_id = h.id AND u.banned IS NULL) AS pending_updates,
        (SELECT COUNT(*) FROM updates u WHERE u.host_id = h.id AND u.banned IS NULL AND u.security = 1) AS security_updates,
@@ -82,6 +93,8 @@ fn compute_state(st: &AppState, h: &mut HostRow) {
     let disks: Vec<homeostat_common::DiskUsage> =
         serde_json::from_str(&h.disks).unwrap_or_default();
     h.disk_alerts = crate::health::disk_alerts(&st.cfg.agents, &h.os, &disks);
+    h.reboot_late =
+        h.reboot_pending_since.is_some() && h.reboot_late_notified == crate::health::LATE_ALERTED;
     let online = h
         .last_seen
         .as_deref()
@@ -92,7 +105,10 @@ fn compute_state(st: &AppState, h: &mut HostRow) {
         "pending".into()
     } else if !online {
         "offline".into()
-    } else if h.last_patch_status.as_deref() == Some("failed") || h.update_error.is_some() {
+    } else if h.last_patch_status.as_deref() == Some("failed")
+        || h.update_error.is_some()
+        || h.reboot_late
+    {
         "error".into()
     } else {
         "online".into()
