@@ -826,7 +826,7 @@ Préfixe `/api`, JSON, cookie de session ; header `X-CSRF-Token` pour POST/PUT/P
 | GET/POST | `/contacts` · PUT/DELETE `/contacts/{id}` · POST `/contacts/test` | admin |
 | GET | `/monitoring` (état du parc) | jeton Zabbix |
 | POST/DELETE | `/monitoring/token` | admin |
-| GET | `/monitoring/templates/{homeostat-zabbix-7.0.yaml\|homeostat-zabbix-8.0.yaml}` | viewer |
+| GET | `/monitoring/templates/{zabbix-7.0.yaml\|zabbix-8.0.yaml}` | viewer |
 | GET/POST | `/users` · PATCH/DELETE `/users/{id}` | admin |
 
 Hors `/api` : `/auth/oidc/login`, `/auth/oidc/callback`, `/healthz`, `/install.sh`, `/install.ps1`, `/downloads/*`.
