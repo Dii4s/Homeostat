@@ -4,6 +4,8 @@ name: Release
 # - automatiquement après une CI verte sur main, si la version de Cargo.toml n'a pas
 #   encore de tag (le job « tag » crée v<version>) ;
 # - ou par un tag v* poussé à la main.
+# La description vient de CHANGELOG.md. Le job « notes » la remet aussi à jour sur les
+# Releases déjà publiées : corriger CHANGELOG.md suffit.
 on:
   push:
     tags: ["v*"]
@@ -67,11 +69,17 @@ jobs:
         with:
           name: homeostat-dist
           path: dist/
+      - name: Description
+        if: needs.tag.outputs.tag != '' || startsWith(github.ref, 'refs/tags/v')
+        env:
+          TAG: ${{ needs.tag.outputs.tag || github.ref_name }}
+        run: sh packaging/release-notes.sh "$TAG" > "$RUNNER_TEMP/notes.md"
       - name: Publication GitHub Release
         if: needs.tag.outputs.tag != '' || startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.tag.outputs.tag || github.ref_name }}
+          body_path: ${{ runner.temp }}/notes.md
           files: |
             dist/*.deb
             dist/agents/homeostat-agent-windows-amd64.exe
@@ -79,3 +87,25 @@ jobs:
             dist/agents/install-agent.ps1
             dist/SHA256SUMS
 
+  notes:
+    needs: [tag, packages]
+    if: always() && needs.tag.result == 'success' && needs.packages.result != 'failure'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+      - name: Descriptions des Releases à jour avec CHANGELOG.md
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release list --limit 200 --json tagName --jq '.[].tagName' > tags
+          while read -r tag; do
+            sh packaging/release-notes.sh "$tag" > notes.md || continue
+            gh release view "$tag" --json body --jq .body </dev/null | tr -d '\r' > actuel.md
+            if diff -qB notes.md actuel.md >/dev/null; then
+              echo "$tag : à jour"
+            else
+              gh release edit "$tag" --notes-file notes.md </dev/null
+            fi
+          done < tags

@@ -1,0 +1,109 @@
+# Versions
+
+Ce fichier alimente la description des Releases GitHub : une section par version, la plus récente en haut.
+La CI refuse une version sans section.
+
+## 0.3.0
+
+**Nouveautés**
+
+- **Contacts** (Paramètres → Contacts) : e-mail (SMTP), Discord, Telegram, ntfy, Gotify et webhook. Chaque contact a ses événements et un bouton d'essai.
+- **Conteneurs Docker Compose** : case « Cette machine a Docker » à l'ajout d'un host, ou onglet Conteneurs ensuite.
+  - Si Docker ou Compose manque, l'onglet montre ce qui a été cherché, ce qui manque et la commande pour corriger.
+  - Mise à jour service par service. Si la nouvelle image ne démarre pas, l'ancienne est remise en service et cette version n'est plus proposée automatiquement.
+  - Un conteneur peut être banni, sur le host ou dans une politique (`docker:postgres*`).
+- **Fréquence de vérification** : 5 min, 30 min, 1 h, 1 jour ou personnalisée, avec toutes les mises à jour ou la sécurité uniquement.
+- **Zabbix** (Paramètres → Zabbix) : un fichier pour 7.0 LTS et un pour 8.0, chacun avec un modèle pour un serveur natif et un pour un serveur en conteneur.
+
+**Changements**
+
+- Le mode « Instantané » s'appelle maintenant « Automatique ». Les politiques existantes sont conservées.
+- Après un échec, le mode automatique reprend dès qu'une mise à jour a réussi, sans attendre la fin de l'heure.
+
+**À savoir**
+
+- Le retour à l'ancienne image ne restaure pas les données d'un conteneur : bannir les bases de données, ou les sauvegarder avant.
+- « Sécurité uniquement » ne filtre pas les conteneurs : un registre ne dit pas si une image corrige une faille.
+
+**Mise à niveau** : installer le nouveau serveur, la base est migrée au démarrage. Seule la gestion des conteneurs demande un agent 0.3.0 ; il s'installe sans réenrôler la machine.
+
+## 0.2.0
+
+**Nouveautés**
+
+- **Nouvelle interface** : thèmes sombre et clair, menu par sections avec compteurs.
+- **Dashboard** : état du parc, systèmes, mises à jour en attente sur 30 jours, alertes ouvertes.
+- **Journal en direct** des patchs, avec étapes et avancement.
+- **Page Alertes** : gravité, historique, résolution automatique ou manuelle.
+- **Recherche globale** (`Ctrl K`) dans les hosts, les paquets et les patchs.
+- **Suivi de l'ajout d'un host** : agent connecté, inventaire reçu, prêt.
+
+**Corrections**
+
+- La sélection de mises à jour n'est plus perdue quand la fiche du host se rafraîchit.
+
+**Mise à niveau** : l'ordre serveur / agents n'a pas d'importance. Le journal en direct demande un agent 0.2.0.
+
+## 0.1.3
+
+**Nouveautés**
+
+- **Contrôle après redémarrage** : quand Homeostat redémarre une machine, il vérifie qu'elle revient et qu'aucun service n'est tombé en échec. Le bilan est dans le job et sur la fiche du host.
+- Webhooks `host.reboot_timeout`, `host.reboot_failed_units` et `host.rebooted`.
+
+**Corrections**
+
+- Relancer la commande d'installation sur une machine déjà enrôlée ne casse plus rien : le certificat est conservé.
+- Les scripts gardent des fins de ligne Linux, même dans un clone fait sous Windows.
+
+## 0.1.2
+
+**Nouveautés**
+
+- **Webhooks hors ligne et de retour** (`host.offline`, `host.online`), une seule fois par absence.
+- **Espace disque** : alerte avant qu'un patch n'échoue faute de place (`/`, `/boot`, `/var` et volumes Windows).
+- Les paquets retenus par `apt-mark hold` sont affichés comme tels.
+- Option **Nettoyer après un patch réussi** (`apt-get autoremove`), désactivée par défaut.
+- Les applications Windows installées pour un seul utilisateur sont listées, avec un avertissement.
+
+**Corrections**
+
+- Une réparation interrompue est reprise, et n'est déclarée réussie que si dpkg et apt sont vraiment sains.
+- Les paquets à moitié installés sont réinstallés.
+- Après une coupure, un patch ne reste plus « envoyé » pendant 10 minutes.
+- Après la reprise d'un patch interrompu, le redémarrage prévu a bien lieu, dans la fenêtre de maintenance.
+- L'aperçu d'une réparation compte aussi les paquets à configurer.
+- Les accents de la commande d'installation Windows s'affichent correctement.
+
+## 0.1.1
+
+**Corrections du patch Debian**
+
+- apt et dpkg continuent si l'agent s'arrête pendant un patch ; l'agent reprend ensuite le job et rapporte le vrai résultat.
+- « Redémarrage requis » n'est plus affiché en permanence.
+- Dépôts injoignables : l'erreur est signalée, la dernière liste connue est gardée et aucun patch n'est lancé.
+- Plus de redémarrage après un patch en échec ou si des paquets sont mal configurés.
+- Le bilan est calculé sur l'état réel des paquets, et l'erreur affichée nomme le paquet en cause.
+- Un patch planifié ne part plus jusqu'à 59 secondes en avance.
+
+**Nouveautés**
+
+- Job **Réparer**, avec un aperçu des suppressions avant de les appliquer.
+- **Fenêtre de maintenance** : un patch planifié qui n'a pas pu démarrer à temps est reporté au créneau suivant.
+- Un job bloqué peut être abandonné.
+
+**Sécurité**
+
+- Le mot de passe administrateur initial n'est plus écrit dans les journaux, et doit être changé à la première connexion.
+
+**Mise à niveau depuis la 0.1.0** : installer l'agent 0.1.1 à la main (`apt install ./homeostat-agent_0.1.1-1_amd64.deb`) **avant** de lancer un patch. Si un patch met à jour l'agent 0.1.0, dpkg est interrompu et la machine est à réparer.
+
+## 0.1.0
+
+Première version (tag seul, sans Release).
+
+- Serveur avec interface web (7272) et canal agents mTLS (7171) ; agents Debian 13 et Windows.
+- Mises à jour apt, Windows Update et winget : manuelles, instantanées ou planifiées, par host, groupe ou pour tout le parc.
+- Bannissement de mises à jour par catégorie ou une par une.
+- Comptes locaux, LDAP / Active Directory et OIDC, avec trois rôles et un journal d'audit.
+- Installation par paquet `.deb` ou Docker.

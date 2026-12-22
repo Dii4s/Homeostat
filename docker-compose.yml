@@ -1,6 +1,7 @@
 # Homeostat — déploiement Docker
 #   1. Adaptez HOMEOSTAT_SERVER__PUBLIC_HOST (nom/IP par lequel les agents joignent ce serveur)
-#   2. docker compose up -d && docker compose logs -f   (mot de passe admin initial affiché)
+#   2. docker compose up -d --build
+#   3. Mot de passe admin initial : docker compose exec homeostat cat /data/initial-admin-password
 services:
   homeostat:
     build: .

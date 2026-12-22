@@ -18,7 +18,7 @@ Gestion centralisée des mises à jour pour parcs **Debian 13** et **Windows**, 
 - **Notifications** : e-mail, Discord, Telegram, ntfy, Gotify, webhook
 - Modèles **Zabbix** 7.0 LTS et 8.0, serveur natif ou en conteneur
 
-📘 **Toute la documentation technique : [`docs/TECHNIQUE.md`](docs/TECHNIQUE.md)**
+📘 **Toute la documentation technique : [`docs/TECHNIQUE.md`](docs/TECHNIQUE.md)** · **Nouveautés par version : [`CHANGELOG.md`](CHANGELOG.md)**
 
 ---
 

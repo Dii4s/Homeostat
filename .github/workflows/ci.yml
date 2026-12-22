@@ -31,5 +31,7 @@ jobs:
         run: cargo clippy --workspace --locked -- -D warnings -A clippy::too_many_arguments -A clippy::type_complexity
       - name: Agent Windows (compilation croisée)
         run: cargo clippy -p homeostat-agent --target x86_64-pc-windows-gnu --locked -- -D warnings -A clippy::too_many_arguments
+      - name: Version décrite dans CHANGELOG.md
+        run: sh packaging/release-notes.sh "$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
       - name: Scripts shell
         run: bash -n packaging/scripts/install-agent.sh && for f in packaging/debian/*/*; do sh -n "$f"; done

@@ -1114,10 +1114,12 @@ GitHub Actions :
 
 Publier une version :
 
-Incrémenter `workspace.package.version` dans `Cargo.toml` (et `Cargo.lock`), pousser sur `main` :
+Incrémenter `workspace.package.version` dans `Cargo.toml` (et `Cargo.lock`), décrire la version dans
+`CHANGELOG.md` (section `## <version>`, exigée par la CI et reprise dans la Release), pousser sur `main` :
 le tag et la Release sont créés automatiquement une fois la CI verte. Un tag `v*` poussé à la main
 fonctionne aussi. Les tags créés par le workflow (jeton `GITHUB_TOKEN`) ne relancent pas
-d'autres workflows : la construction se fait dans le même workflow.
+d'autres workflows : la construction se fait dans le même workflow. Corriger une ancienne section de
+`CHANGELOG.md` met aussi à jour la description de la Release correspondante.
 
 ---
 
