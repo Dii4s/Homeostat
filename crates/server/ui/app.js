@@ -557,7 +557,8 @@ async function pageHosts() {
         h.disk_alerts && h.disk_alerts.length && pill('warn', 'hard-drive', 'Disque', h.disk_alerts.join(' ; ')),
         failedUnits(h).length && pill('warn', 'triangle-alert', 'Services', failedUnits(h).join(', ')),
         h.docker_issue && pill('warn', 'container', 'Docker', DOCKER_ISSUE[h.docker_issue]),
-        h.last_containers_status === 'failed' && pill(h.broken_containers ? 'err' : 'warn', 'container', 'Conteneurs', h.last_containers_error || ''),
+        h.container_faults && pill('err', 'container', 'Conteneurs', h.container_faults),
+        !h.container_faults && h.last_containers_status === 'failed' && pill(h.broken_containers ? 'err' : 'warn', 'container', 'Conteneurs', h.last_containers_error || ''),
       ].filter(Boolean); return `<tr class="clickable" data-href="#/hosts/${h.id}">
         ${can('operator') ? `<td class="check"><input type="checkbox" class="sel" value="${h.id}" aria-label="Sélectionner ${esc(h.name)}" ${sel.has(h.id) ? 'checked' : ''} ${h.status !== 'active' ? 'disabled' : ''}></td>` : ''}
         <td>${hostLink(h.id, h.name)}<div class="small muted">${esc(JSON.parse(h.ip_addresses || '[]').slice(0, 1).join('') || h.hostname || '')}</div></td>
@@ -708,6 +709,7 @@ function hostProblems(h) {
   if (h.disk_alerts && h.disk_alerts.length) v.push(todo(false, '<b class="strong">Disque presque plein</b>', `Un patch risque d'échouer faute de place. ${h.disk_alerts.map(esc).join('<br>')}`));
   if (failedUnits(h).length) v.push(todo(false, '<b class="strong">Services en échec</b>', `<span class="mono">${failedUnits(h).map(esc).join(', ')}</span>`));
   if (h.docker_issue) v.push(todo(false, `<b class="strong">${DOCKER_ISSUE[h.docker_issue]}</b>`, 'La gestion des conteneurs est activée sur ce host, mais l\'agent ne peut pas les suivre. <button class="link" data-go="containers">Voir ce qui manque et la solution</button>'));
+  if (h.container_faults) v.push(todo(true, '<b class="strong">Conteneur à recréer</b>', h.container_faults.split('\n').map(esc).join('<br>')));
   if (h.last_containers_status === 'failed') v.push(todo(h.broken_containers > 0, `<a class="lk" href="#/jobs/${h.last_containers_id}">Mise à jour de conteneurs en échec</a>`, esc(h.last_containers_error || 'Voir le journal'), ago(h.last_containers_at)));
   JSON.parse(h.warnings || '[]').forEach((w) => v.push(todo(false, '<b class="strong">Avertissement de l\'agent</b>', esc(w))));
   return v.length ? `<section class="panel flush">${v.join('')}</section>` : '';
@@ -944,7 +946,7 @@ async function containersTab(el, h, policy, render, shown) {
   if (!shown()) return;
   const banOf = (c) => bans.find((b) => b.pattern.toLowerCase() === `docker:${c.name}`.toLowerCase());
   const todoList = list.filter((c) => c.state === 'available' && !c.banned);
-  const state = (c) => (c.banned ? pill('', 'ban', 'Banni') : c.rejected ? pill('err', 'circle-x', 'Refusée', 'La nouvelle version n\'a pas démarré, l\'ancienne a été remise. Elle n\'est plus installée automatiquement, mais vous pouvez la relancer.')
+  const state = (c) => (c.fault ? pill('err', 'circle-x', 'À recréer') : c.banned ? pill('', 'ban', 'Banni') : c.rejected ? pill('err', 'circle-x', 'Refusée', 'La nouvelle version n\'a pas démarré, l\'ancienne a été remise. Elle n\'est plus installée automatiquement, mais vous pouvez la relancer.')
     : { up_to_date: pill('ok', 'circle-check', 'À jour'), available: pill('warn', 'download', 'Nouvelle version'), unknown: pill('', 'triangle-alert', 'Non vérifié') }[c.state] || pill('', '', 'Non géré'));
   const auto = policy.mode !== 'manual' && policy.containers;
   el.innerHTML = `<div class="grid wide"><div class="stack">
@@ -952,7 +954,7 @@ async function containersTab(el, h, policy, render, shown) {
       <div class="table-wrap"><table><thead><tr>${op ? '<th class="check"><input type="checkbox" id="u-all" aria-label="Tout sélectionner"></th>' : ''}<th>Conteneur</th><th>Projet</th><th>État</th>${op ? '<th></th>' : ''}</tr></thead><tbody>
       ${list.map((c) => { const own = banOf(c); return `<tr class="${c.banned ? 'banned' : ''}">${op ? `<td class="check">${todoList.includes(c) ? `<input type="checkbox" class="u-sel" value="${esc(c.name)}" aria-label="Sélectionner ${esc(c.name)}">` : ''}</td>` : ''}
         <td style="overflow-wrap:anywhere"><b>${esc(c.name)}</b>${c.running ? '' : ` <span class="pill small">à l'arrêt</span>`}<div class="small muted"><span class="mono">${esc(c.image)}</span>${c.version ? `, version ${esc(c.version)}` : ''}</div>
-          ${c.banned || c.note ? `<div class="small muted">${esc(c.banned || c.note)}</div>` : ''}</td>
+          ${c.fault ? `<div class="small">${esc(c.fault)}</div>` : ''}${c.banned || c.note ? `<div class="small muted">${esc(c.banned || c.note)}</div>` : ''}</td>
         <td class="muted">${esc(c.project || '')}</td><td>${state(c)}</td>
         ${op ? `<td class="num">${own ? `<button class="btn small" data-unban="${own.id}">Autoriser</button>` : c.banned || c.state === 'unmanaged' ? '' : `<button class="btn small" data-cban="${esc(c.name)}">Bannir</button>`}</td>` : ''}</tr>`; }).join('')}
       </tbody></table></div></section>` : '<div class="panel empty">Docker répond, mais aucun conteneur n\'est présent</div>'}</div>

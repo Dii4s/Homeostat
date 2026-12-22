@@ -124,6 +124,16 @@ pub fn problems(h: &HostRow) -> Vec<Problem> {
             since: None,
         });
     }
+    if let Some(faults) = &h.container_faults {
+        v.push(Problem {
+            kind: "container_fault",
+            critical: true,
+            key: faults.clone(),
+            message: faults.replace('\n', " ; "),
+            job_id: None,
+            since: None,
+        });
+    }
     // Un échec sans suite à donner (conteneur banni ou mis à jour depuis) n'est plus un problème.
     let stopped = h.broken_containers > 0;
     if h.last_containers_status.as_deref() == Some("failed")

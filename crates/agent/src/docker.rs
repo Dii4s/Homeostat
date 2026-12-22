@@ -199,6 +199,8 @@ struct Found {
     exit_code: i64,
     health: Option<String>,
     network_mode: String,
+    /// Dernière erreur de démarrage donnée par Docker.
+    error: String,
     version: Option<String>,
 }
 
@@ -234,6 +236,7 @@ impl Found {
             exit_code: d["State"]["ExitCode"].as_i64().unwrap_or(0),
             health: string(&d["State"]["Health"]["Status"]).filter(|h| h != "none"),
             network_mode: string(&d["HostConfig"]["NetworkMode"]).unwrap_or_default(),
+            error: string(&d["State"]["Error"]).unwrap_or_default(),
             version: label("org.opencontainers.image.version"),
         })
     }
@@ -722,6 +725,10 @@ pub async fn report(digests: &tokio::sync::Mutex<Digests>, force: bool) -> Docke
             return report;
         }
     };
+    let faults: HashMap<String, String> = found
+        .iter()
+        .filter_map(|f| Some((f.name.clone(), lost_network(f, &found)?)))
+        .collect();
     found.retain(|f| !f.oneoff);
     let cfgs = configs(compose.as_ref(), &found).await;
     let mut list = vec![];
@@ -776,6 +783,7 @@ pub async fn report(digests: &tokio::sync::Mutex<Digests>, force: bool) -> Docke
                 current: own.first().cloned(),
                 latest,
                 note: note.or_else(|| known.and_then(|d| d.error.clone())),
+                fault: faults.get(&f.name).cloned(),
             }
         })
         .collect();
@@ -803,12 +811,24 @@ struct Target {
     healthy: bool,
 }
 
+/// Conteneur qui passe par le réseau du service mis à jour.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Dependent {
+    name: String,
+    /// Projet, service et nombre d'exemplaires ; `None` : lancé sans Compose.
+    service: Option<(Project, String, usize)>,
+}
+
 /// Avancement, écrit après chaque service pour reprendre après un arrêt de l'agent.
 #[derive(Debug, Serialize, Deserialize)]
 struct State {
     compose: Compose,
     targets: Vec<Target>,
     next: usize,
+    /// Relevés avant de remplacer le service en cours : après une coupure de la machine,
+    /// Docker ne peut plus les relancer et rien ne les distingue de conteneurs arrêtés.
+    #[serde(default)]
+    dependents: Option<Vec<Dependent>>,
     cleanup: bool,
     applied: Vec<String>,
     failed: Vec<String>,
@@ -951,6 +971,7 @@ pub async fn update(
         compose,
         targets,
         next: 0,
+        dependents: None,
         cleanup,
         applied: vec![],
         failed: vec![],
@@ -990,6 +1011,9 @@ pub async fn resume(
     let Some(engine) = engine else {
         return Some(failure("Docker ne répond pas après la reprise"));
     };
+    if !log.is_empty() && !log.ends_with('\n') {
+        log.push('\n');
+    }
     log.push_str("Reprise de la mise à jour des conteneurs.\n");
     Some(run_targets(ctx, &engine, digests, &mut state, log).await)
 }
@@ -1011,9 +1035,14 @@ async fn run_targets(
 ) -> Outcome {
     live::expect(state.targets.len(), vec![]);
     while state.next < state.targets.len() {
-        save(ctx, state);
         live::done(state.next);
         let t = state.targets[state.next].clone();
+        let dependents = match state.dependents.take() {
+            Some(d) => Ok(d),
+            None => engine.containers().await.map(|f| dependents_of(&f, &t)),
+        };
+        state.dependents = dependents.as_ref().ok().cloned();
+        save(ctx, state);
         log.push_str(&format!(
             "\n=== {} / {} ({}) ===\n",
             t.project.name, t.service, t.image
@@ -1023,9 +1052,18 @@ async fn run_targets(
             engine,
             compose: &state.compose,
             t: &t,
+            dependents: dependents.as_deref().unwrap_or_default(),
             cleanup: state.cleanup,
         };
-        match job.run(log).await {
+        let mut lost = vec![];
+        let done = match &dependents {
+            Ok(_) => job.run(log, &mut lost).await,
+            Err(e) => Err(Failure {
+                why: format!("liste des conteneurs, rien n'a été changé : {}", e.1),
+                rejected: false,
+            }),
+        };
+        match done {
             Ok(true) => state.applied.extend(t.containers.clone()),
             Ok(false) => {}
             Err(Failure { why, rejected }) => {
@@ -1037,10 +1075,16 @@ async fn run_targets(
                 }
             }
         }
+        for (name, why) in lost {
+            log.push_str(&format!("ERREUR : {why}\n"));
+            state.errors.push(why);
+            state.failed.push(name);
+        }
         // L'image téléchargée peut être plus récente que la dernière réponse du registre.
         digests.lock().await.known.remove(&t.image);
         live::sync(log);
         state.next += 1;
+        state.dependents = None;
     }
     live::done(state.next);
     save(ctx, state);
@@ -1064,12 +1108,18 @@ struct Step<'a> {
     engine: &'a Engine,
     compose: &'a Compose,
     t: &'a Target,
+    dependents: &'a [Dependent],
     cleanup: bool,
 }
 
 impl Step<'_> {
-    /// `Ok(true)` : nouvelle image en service ; `Ok(false)` : rien de nouveau.
-    async fn run(&self, log: &mut String) -> Result<bool, Failure> {
+    /// `Ok(true)` : nouvelle image en service ; `Ok(false)` : rien de nouveau. `lost` reçoit
+    /// les conteneurs qui dépendent du service et n'ont pas pu être recréés.
+    async fn run(
+        &self,
+        log: &mut String,
+        lost: &mut Vec<(String, String)>,
+    ) -> Result<bool, Failure> {
         let t = self.t;
         let backup = backup_tag(t);
         // Sans étiquette, l'ancienne image pourrait disparaître dès le téléchargement.
@@ -1095,14 +1145,19 @@ impl Step<'_> {
                 log,
             )
             .await;
-        if let Err(e) = pulled {
-            let _ = self.engine.remove_image(&backup).await;
-            return Err(Failure {
-                why: format!("téléchargement impossible, rien n'a été changé : {e:#}"),
-                rejected: false,
-            });
-        }
         let new_id = self.engine.image_id(&t.image).await;
+        if let Err(e) = pulled {
+            // Reprise après une coupure, réseau pas encore revenu : l'image est déjà là et le
+            // service peut-être déjà remplacé. S'arrêter ici laisserait le travail à moitié fait.
+            if new_id.is_none() || new_id.as_deref() == Some(t.old_id.as_str()) {
+                let _ = self.engine.remove_image(&backup).await;
+                return Err(Failure {
+                    why: format!("téléchargement impossible, rien n'a été changé : {e:#}"),
+                    rejected: false,
+                });
+            }
+            log.push_str("Registre injoignable, mais la nouvelle image est déjà sur la machine.\n");
+        }
         if new_id.as_deref() == Some(t.old_id.as_str()) {
             log.push_str("Image déjà à jour.\n");
             let _ = self.engine.remove_image(&backup).await;
@@ -1114,9 +1169,11 @@ impl Step<'_> {
             Err(e) => Err(format!("{e:#}")),
         };
         if let Err(why) = up {
-            return Err(self.rollback(&backup, why, log).await);
+            let failure = self.rollback(&backup, new_id.as_deref(), why, log).await;
+            self.dependents(log, lost).await;
+            return Err(failure);
         }
-        self.dependents(log).await;
+        self.dependents(log, lost).await;
         if self.cleanup {
             live::step(JobStep::Cleanup);
             let _ = self.engine.remove_image(&backup).await;
@@ -1132,7 +1189,13 @@ impl Step<'_> {
     }
 
     /// Remet l'ancienne image en service.
-    async fn rollback(&self, backup: &str, why: String, log: &mut String) -> Failure {
+    async fn rollback(
+        &self,
+        backup: &str,
+        new_id: Option<&str>,
+        why: String,
+        log: &mut String,
+    ) -> Failure {
         let t = self.t;
         log.push_str(&format!("La nouvelle image ne démarre pas : {why}\n"));
         self.container_logs(log).await;
@@ -1144,10 +1207,15 @@ impl Step<'_> {
                 Err(e) => Err(format!("{e:#}")),
             },
         };
-        self.dependents(log).await;
         let why = match restored {
             Ok(()) => {
                 let _ = self.engine.remove_image(backup).await;
+                if let (true, Some(id)) = (self.cleanup, new_id) {
+                    match self.engine.remove_image(id).await {
+                        Ok(()) => log.push_str("Image refusée supprimée.\n"),
+                        Err(e) => log.push_str(&format!("Image refusée gardée : {}\n", e.1)),
+                    }
+                }
                 format!("la nouvelle image ne démarre pas ({why}), l'ancienne a été remise en service")
             }
             Err(e) => format!(
@@ -1167,38 +1235,31 @@ impl Step<'_> {
             .await
     }
 
-    /// Conteneurs qui passent par le réseau de celui qui vient d'être recréé (VPN par
-    /// exemple) : ils pointent sur l'ancien et doivent être recréés aussi.
-    async fn dependents(&self, log: &mut String) {
-        let Ok(found) = self.engine.containers().await else {
-            return;
-        };
-        let t = self.t;
-        let mut done: Vec<(Project, String)> = vec![];
-        for f in found.iter().filter(|f| f.running && shares_network(f, t)) {
-            let (Some(p), Some(s)) = (f.project.clone(), f.service.clone()) else {
-                log.push_str(&format!(
-                    "AVERTISSEMENT : {} utilise le réseau de {} et n'est pas géré par Compose : à relancer à la main.\n",
-                    f.name, t.service
-                ));
+    /// Recrée les conteneurs qui passent par le réseau de celui qui vient d'être remplacé
+    /// (VPN par exemple) : ils pointent sur l'ancien, qui n'existe plus.
+    async fn dependents(&self, log: &mut String, lost: &mut Vec<(String, String)>) {
+        let parent = &self.t.service;
+        for d in self.dependents {
+            let Some((project, service, n)) = &d.service else {
+                let why = format!("{} utilisait le réseau de {parent} et n'est pas géré par Compose : à recréer à la main", d.name);
+                lost.push((d.name.clone(), why));
                 continue;
             };
-            if done.contains(&(p.clone(), s.clone())) {
-                continue;
-            }
-            let n = found
-                .iter()
-                .filter(|o| o.running && o.project == f.project && o.service == f.service)
-                .count();
             log.push_str(&format!(
-                "{} utilise le réseau de {} : recréé aussi.\n",
-                f.name, t.service
+                "{} utilise le réseau de {parent} : recréé aussi.\n",
+                d.name
             ));
-            let args = up_args(&[(&s, n)], true);
-            if let Err(e) = self.compose("dependents", &p, &args, UP_TIMEOUT, log).await {
-                log.push_str(&format!("AVERTISSEMENT : {} non recréé : {e:#}\n", f.name));
+            let args = up_args(&[(service, *n)], true);
+            if let Err(e) = self
+                .compose("dependents", project, &args, UP_TIMEOUT, log)
+                .await
+            {
+                let why = format!(
+                    "{} utilise le réseau de {parent} et n'a pas pu être recréé : {e:#}",
+                    d.name
+                );
+                lost.push((d.name.clone(), why));
             }
-            done.push((p, s));
         }
     }
 
@@ -1311,6 +1372,46 @@ fn shares_network(f: &Found, t: &Target) -> bool {
         .is_some_and(|c| t.ids.iter().chain(&t.containers).any(|x| x == c))
 }
 
+/// Conteneurs en marche qui passent par le réseau de ce service, un par service Compose.
+fn dependents_of(found: &[Found], t: &Target) -> Vec<Dependent> {
+    let mut v: Vec<Dependent> = vec![];
+    for f in found.iter().filter(|f| f.running && shares_network(f, t)) {
+        let service = match (&f.project, &f.service) {
+            (Some(p), Some(s)) if !f.oneoff => {
+                let same = |o: &&Found| {
+                    o.running && !o.oneoff && o.project == f.project && o.service == f.service
+                };
+                Some((p.clone(), s.clone(), found.iter().filter(same).count()))
+            }
+            _ => None,
+        };
+        if service.is_none() || v.iter().all(|d| d.service != service) {
+            v.push(Dependent {
+                name: f.name.clone(),
+                service,
+            });
+        }
+    }
+    v
+}
+
+/// Le conteneur dont celui-ci utilise le réseau a été supprimé : il est coupé du réseau, ou
+/// Docker n'arrive plus à le démarrer. Un conteneur arrêté volontairement n'est pas signalé.
+fn lost_network(f: &Found, all: &[Found]) -> Option<String> {
+    let parent = f.network_mode.strip_prefix("container:")?;
+    let gone = !all.iter().any(|o| o.id == parent || o.name == parent);
+    if !gone || !(f.running || f.error.to_lowercase().contains("no such container")) {
+        return None;
+    }
+    let fix = match (&f.project, &f.service) {
+        (Some(p), Some(s)) => format!("dans {}, lancer « docker compose up -d {s} »", p.dir),
+        _ => "à recréer à la main".into(),
+    };
+    Some(format!(
+        "le conteneur dont il utilise le réseau n'existe plus : {fix}"
+    ))
+}
+
 #[derive(Debug, PartialEq)]
 enum Health {
     Good,
@@ -1385,6 +1486,7 @@ mod tests {
             exit_code: 0,
             health: None,
             network_mode: "site_default".into(),
+            error: String::new(),
             version: None,
         }
     }
@@ -1404,6 +1506,88 @@ mod tests {
             services: HashMap::from([("web".into(), s)]),
             unset: unset.iter().map(|s| s.to_string()).collect(),
         })
+    }
+
+    /// Retour 4, H2 : coupure de la machine pendant la mise à jour d'un VPN.
+    #[test]
+    fn shared_network_survives_a_power_cut() {
+        let vpn = found("site-vpn-1", "vpn");
+        let mut client = found("site-client-1", "client");
+        client.network_mode = "container:id-site-vpn-1".into();
+        let mut idle = client.clone();
+        idle.name = "site-idle-1".into();
+        idle.service = Some("idle".into());
+        idle.running = false;
+        let mut alone = client.clone();
+        alone.name = "solo".into();
+        (alone.project, alone.service) = (None, None);
+        let all = vec![vpn.clone(), client.clone(), idle.clone(), alone.clone()];
+        let (t, _) = targets(
+            &all,
+            &HashMap::from([(
+                vpn.project.clone().unwrap(),
+                Ok(ProjectConfig {
+                    services: HashMap::from([(
+                        "vpn".into(),
+                        ServiceConfig {
+                            image: Some("nginx:1.29".into()),
+                            build: false,
+                            hash: Some("h1".into()),
+                        },
+                    )]),
+                    unset: vec![],
+                }),
+            )]),
+            &["site-vpn-1".into()],
+            &[],
+        );
+        // Relevés avant le remplacement : le client en marche, pas celui qui était arrêté.
+        let d = dependents_of(&all, &t[0]);
+        assert_eq!(
+            d.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(),
+            ["site-client-1", "solo"]
+        );
+        assert_eq!(d[0].service.as_ref().unwrap().1, "client");
+        assert!(d[1].service.is_none());
+
+        // La liste passe la reprise, et l'état écrit par un agent 0.3.0 reste lisible.
+        let state = State {
+            compose: Compose {
+                program: "docker".into(),
+                plugin: true,
+            },
+            targets: t,
+            next: 0,
+            dependents: Some(d.clone()),
+            cleanup: false,
+            applied: vec![],
+            failed: vec![],
+            rejected: vec![],
+            errors: vec![],
+        };
+        let mut v = serde_json::to_value(&state).unwrap();
+        let back: State = serde_json::from_value(v.clone()).unwrap();
+        assert_eq!(back.dependents, Some(d));
+        v.as_object_mut().unwrap().remove("dependents");
+        assert!(serde_json::from_value::<State>(v)
+            .unwrap()
+            .dependents
+            .is_none());
+
+        // Après la coupure : le VPN a un nouvel identifiant.
+        let mut new_vpn = vpn;
+        new_vpn.id = "id-neuf".into();
+        client.running = false;
+        client.error = "No such container: id-site-vpn-1".into();
+        let after = [new_vpn, client.clone(), idle.clone()];
+        let why = lost_network(&client, &after).unwrap();
+        assert!(
+            why.contains("/srv/site") && why.contains("up -d client"),
+            "{why}"
+        );
+        // Arrêté volontairement avant, ou parent présent : rien à signaler.
+        assert!(lost_network(&idle, &after).is_none());
+        assert!(lost_network(&all[1], &all).is_none());
     }
 
     #[test]

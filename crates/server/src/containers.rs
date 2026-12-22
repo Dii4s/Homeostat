@@ -61,8 +61,8 @@ pub async fn save(db: &Db, host_id: &str, r: &DockerReport) -> sqlx::Result<()> 
             None => true,
         });
         sqlx::query(
-            "INSERT OR REPLACE INTO containers (host_id, name, image, project, service, running, version, state, current, latest, note, rejected)
-             VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT OR REPLACE INTO containers (host_id, name, image, project, service, running, version, state, current, latest, note, rejected, fault)
+             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
         )
         .bind(host_id)
         .bind(&c.name)
@@ -76,6 +76,7 @@ pub async fn save(db: &Db, host_id: &str, r: &DockerReport) -> sqlx::Result<()> 
         .bind(&c.latest)
         .bind(&c.note)
         .bind(rejected)
+        .bind(&c.fault)
         .execute(&mut *tx)
         .await?;
     }

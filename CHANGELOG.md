@@ -3,6 +3,30 @@
 Ce fichier alimente la description des Releases GitHub : une section par version, la plus récente en haut.
 La CI refuse une version sans section.
 
+## 0.3.1
+
+Corrections uniquement, issues des essais de la 0.3.0.
+
+**Conteneurs**
+
+- Coupure de la machine pendant la mise à jour d'un service dont d'autres conteneurs utilisent le réseau (VPN) : ces conteneurs restaient arrêtés alors que le job était réussi. Ils sont maintenant recréés à la reprise.
+- Si l'un d'eux ne peut pas être recréé, le job est en échec au lieu d'un simple avertissement.
+- Un conteneur dont le réseau a disparu est marqué « À recréer », avec une alerte critique et la commande à lancer.
+- Avec « Nettoyer après un patch réussi », l'image d'une version refusée est supprimée.
+
+**Serveur**
+
+- La mise à jour du paquet ne pose plus de question sur `server.toml` et n'échoue plus sans terminal. Le fichier en place est gardé. Une mise à jour vers 0.3.0 restée bloquée se termine en installant la 0.3.1.
+- Après un redémarrage du serveur, Zabbix et la console n'annoncent plus tout le parc hors ligne.
+- Telegram : « jeton du bot refusé par Telegram » au lieu de « réponse 401 Unauthorized Unauthorized ».
+
+**Agents**
+
+- Debian : un autre `apt` en cours n'ouvre plus une fausse alerte « dépôts injoignables », l'agent attend son tour (10 min au plus).
+- Windows : les définitions de Defender comptent comme des mises à jour de sécurité. Avec « Sécurité uniquement », elles sont donc installées automatiquement.
+
+**Mise à niveau** : serveur, puis agents (les corrections des conteneurs, d'apt et de Windows sont dans l'agent). Pas de réenrôlement.
+
 ## 0.3.0
 
 **Nouveautés**

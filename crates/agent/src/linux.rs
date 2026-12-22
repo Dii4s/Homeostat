@@ -701,10 +701,42 @@ pub fn apt_error_message(output: &str) -> String {
     }
 }
 
+/// Un autre apt tient le verrou des listes. `DPkg::Lock::Timeout` ne fait attendre que pour
+/// les verrous de dpkg et des archives, pas pour celui-là.
+fn lists_locked(output: &str) -> bool {
+    output.lines().map(str::trim).any(|l| {
+        l.starts_with("E: ")
+            && l.contains("lock")
+            && l.contains("/lists")
+            && (l.contains("Could not get lock") || l.contains("Unable to lock"))
+    })
+}
+
 async fn apt_update(log: &mut String) -> Result<()> {
+    const WAIT: Duration = Duration::from_secs(600);
+    let start = std::time::Instant::now();
+    loop {
+        let out = run_apt_update().await?;
+        let text = out.combined();
+        if lists_locked(&text) {
+            if start.elapsed() < WAIT {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                continue;
+            }
+            log.push_str(&text);
+            bail!(
+                "apt est utilisé par un autre programme depuis plus de 10 min : {}",
+                apt_error_message(&text)
+            );
+        }
+        return check_apt_update(&out, log);
+    }
+}
+
+async fn run_apt_update() -> Result<Output> {
     // Error-Mode=any (apt ≥ 2.7) : code ≠ 0 si un dépôt échoue ; ignoré par les apt plus
     // anciens, d'où l'analyse du texte en plus.
-    let out = run(
+    run(
         "apt-get",
         &[
             "-q",
@@ -717,7 +749,10 @@ async fn apt_update(log: &mut String) -> Result<()> {
         APT_ENV,
         Duration::from_secs(900),
     )
-    .await?;
+    .await
+}
+
+fn check_apt_update(out: &Output, log: &mut String) -> Result<()> {
     let text = out.combined();
     log.push_str(&text);
     let errs = apt_update_errors(&text);
@@ -1554,6 +1589,18 @@ mod tests {
         let ok = "Hit:1 http://deb.debian.org/debian trixie InRelease\nGet:2 http://security.debian.org trixie-security InRelease [43.4 kB]\n\
                   Reading package lists...\nW: http://repo.example/dists/x/InRelease: Key is stored in legacy trusted.gpg keyring\n";
         assert!(apt_update_errors(ok).is_empty());
+    }
+
+    /// Retour 4, point O : un autre apt en cours n'est pas un dépôt injoignable.
+    #[test]
+    fn busy_lists_are_not_a_repository_error() {
+        assert!(lists_locked(
+            "Reading package lists...\nE: Could not get lock /var/lib/apt/lists/lock. It is held by process 812 (apt-get)\n\
+             E: Unable to lock directory /var/lib/apt/lists/\n"
+        ));
+        assert!(!lists_locked(
+            "E: Failed to fetch http://x.invalid/dists/lock/lists  Could not resolve 'x.invalid'\n"
+        ));
     }
 
     /// Bug 5 : le vrai message d'apt est remonté.

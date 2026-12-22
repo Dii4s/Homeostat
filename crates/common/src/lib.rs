@@ -282,6 +282,9 @@ pub struct Container {
     pub latest: Option<String>,
     #[serde(default)]
     pub note: Option<String>,
+    /// Conteneur hors service qu'il faut recréer : la raison et la solution.
+    #[serde(default)]
+    pub fault: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

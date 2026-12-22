@@ -2,6 +2,8 @@
 set -e
 if [ "$1" = "purge" ]; then
     rm -rf /var/lib/homeostat /var/log/homeostat
+    rm -f /etc/homeostat/server.toml /etc/homeostat/server.toml.dpkg-*
+    rmdir --ignore-fail-on-non-empty /etc/homeostat 2>/dev/null || true
     userdel homeostat >/dev/null 2>&1 || true
     groupdel homeostat >/dev/null 2>&1 || true
 fi

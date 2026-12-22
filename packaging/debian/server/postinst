@@ -10,6 +10,14 @@ if [ "$1" = "configure" ]; then
                 --shell /usr/sbin/nologin --comment "Homeostat server" homeostat
     fi
     install -d -o homeostat -g homeostat -m 0750 /var/lib/homeostat /var/log/homeostat
+    # Créé une seule fois : ensuite, ce fichier est à l'administrateur.
+    install -d -m 0755 /etc/homeostat
+    if [ ! -e /etc/homeostat/server.toml ]; then
+        homeostat-server sample-config > /etc/homeostat/server.toml.new
+        mv /etc/homeostat/server.toml.new /etc/homeostat/server.toml
+    fi
+    # Reste d'une mise à jour 0.3.0 arrêtée sur la question de dpkg.
+    rm -f /etc/homeostat/server.toml.dpkg-new
     chown root:homeostat /etc/homeostat/server.toml
     chmod 0640 /etc/homeostat/server.toml
 

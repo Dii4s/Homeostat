@@ -234,6 +234,28 @@ struct SendError {
     retry: bool,
 }
 
+/// `réponse 403 Forbidden : détail`, sans répéter un détail qui ne dit que le nom du code.
+fn refusal(status: reqwest::StatusCode, detail: &str) -> String {
+    let detail = detail.trim();
+    if detail.is_empty() || status.canonical_reason() == Some(detail) {
+        format!("réponse {status}")
+    } else {
+        format!("réponse {status} : {detail}")
+    }
+}
+
+/// Refus de Telegram, en clair. Un jeton mal formé donne 404, un jeton inconnu 401.
+fn telegram_refusal(message: String) -> String {
+    let m = message.to_lowercase();
+    if m.starts_with("réponse 401") || m.starts_with("réponse 404") {
+        "jeton du bot refusé par Telegram".into()
+    } else if m.contains("chat not found") {
+        "conversation introuvable : vérifiez son identifiant, et que le bot y a été ajouté ou a reçu un message".into()
+    } else {
+        message
+    }
+}
+
 async fn http(req: reqwest::RequestBuilder) -> Result<(), SendError> {
     // L'adresse peut contenir un jeton : jamais dans un message d'erreur.
     let r = req.timeout(Duration::from_secs(20)).send().await;
@@ -255,7 +277,7 @@ async fn http(req: reqwest::RequestBuilder) -> Result<(), SendError> {
         .take(200)
         .collect::<String>();
     Err(SendError {
-        message: format!("réponse {status} {detail}").trim_end().to_string(),
+        message: refusal(status, &detail),
         retry: status.is_server_error() || status.as_u16() == 429,
     })
 }
@@ -390,6 +412,13 @@ async fn send(st: &AppState, target: &Target, n: &Notice) -> Result<(), SendErro
         _ => req,
     })
     .await
+    .map_err(|e| match target {
+        Target::Telegram { .. } => SendError {
+            message: telegram_refusal(e.message),
+            ..e
+        },
+        _ => e,
+    })
 }
 
 /// Réunit des événements en un message, du plus grave au moins grave.
@@ -785,6 +814,31 @@ mod tests {
         );
         assert!(d.text.starts_with("❌"));
         assert_eq!(d.body["events"].as_array().unwrap().len(), 2);
+    }
+
+    /// Retour 4, point Q : « réponse 401 Unauthorized Unauthorized ».
+    #[test]
+    fn refusals_are_readable() {
+        use reqwest::StatusCode as S;
+        let r = |s, d| refusal(s, d);
+        assert_eq!(
+            r(S::UNAUTHORIZED, "Unauthorized"),
+            "réponse 401 Unauthorized"
+        );
+        assert_eq!(r(S::FORBIDDEN, "banni"), "réponse 403 Forbidden : banni");
+        for (s, d) in [
+            (S::UNAUTHORIZED, "Unauthorized"),
+            (S::NOT_FOUND, "Not Found"),
+        ] {
+            assert_eq!(
+                telegram_refusal(r(s, d)),
+                "jeton du bot refusé par Telegram"
+            );
+        }
+        assert!(
+            telegram_refusal(r(S::BAD_REQUEST, "Bad Request: chat not found"))
+                .starts_with("conversation introuvable")
+        );
     }
 
     /// Un serveur qui accepte la connexion puis se tait ne bloque pas l'envoi.

@@ -65,10 +65,10 @@ extended-description = """\
 Serveur central Homeostat : inventaire logiciel et application des mises a jour \
 des hotes Debian et Windows via des agents (canal mTLS sur 7171), interface web sur 7272."""
 maintainer-scripts = "../../packaging/debian/server"
-conf-files = ["/etc/homeostat/server.toml"]
+# /etc/homeostat/server.toml est créé par postinst, pas livré : il y est modifié dès
+# l'installation, et dpkg poserait une question à chaque mise à jour de l'exemple.
 assets = [
   ["target/release/homeostat-server", "usr/bin/", "755"],
-  ["../../packaging/server.toml.example", "etc/homeostat/server.toml", "640"],
   ["../../packaging/server.toml.example", "usr/share/doc/homeostat-server/server.toml.example", "644"],
   ["../../packaging/debian/homeostat-server.service", "lib/systemd/system/", "644"],
   ["../../dist/agents/*", "usr/share/homeostat/agents/", "644"],

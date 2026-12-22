@@ -50,6 +50,9 @@ pub struct HostRow {
     pub reboot_check: Option<String>,
     #[serde(skip)]
     pub reboot_late_notified: i64,
+    /// Absence déjà constatée (et signalée).
+    #[serde(skip)]
+    pub offline_notified: i64,
     /// Démarrage de la machine, relevé au dernier inventaire.
     pub boot_time: Option<String>,
     pub enrolled_at: Option<String>,
@@ -76,6 +79,8 @@ pub struct HostRow {
     pub pending_containers: i64,
     /// Conteneurs à l'arrêt après une mise à jour ratée.
     pub broken_containers: i64,
+    /// `nom : raison` des conteneurs à recréer, un par ligne.
+    pub container_faults: Option<String>,
     pub last_containers_id: Option<i64>,
     pub last_containers_status: Option<String>,
     pub last_containers_at: Option<String>,
@@ -96,7 +101,7 @@ pub struct HostRow {
 const HOST_SELECT: &str = "
 SELECT h.id, h.name, h.os, h.group_id, g.name AS group_name, h.status, h.notes, h.hostname, h.os_name, h.os_version,
        h.kernel, h.arch, h.ip_addresses, h.agent_version, h.reboot_required, h.warnings, h.update_error, h.update_error_since,
-       h.disks, h.failed_units, h.reboot_pending_since, h.reboot_job_id, h.reboot_check, h.reboot_late_notified, h.last_seen, h.last_inventory_at,
+       h.disks, h.failed_units, h.reboot_pending_since, h.reboot_job_id, h.reboot_check, h.reboot_late_notified, h.offline_notified, h.last_seen, h.last_inventory_at,
        h.boot_time, h.enrolled_at, h.cert_expires_at,
        h.created_at, h.enroll_expires_at,
        (SELECT COUNT(*) FROM updates u WHERE u.host_id = h.id AND u.banned IS NULL) AS pending_updates,
@@ -113,11 +118,19 @@ SELECT h.id, h.name, h.os, h.group_id, g.name AS group_name, h.status, h.notes, 
        (SELECT COUNT(*) FROM containers c WHERE c.host_id = h.id) AS container_count,
        (SELECT COUNT(*) FROM containers c WHERE c.host_id = h.id AND c.state = 'available' AND c.banned IS NULL) AS pending_containers,
        (SELECT COUNT(*) FROM containers c WHERE c.host_id = h.id AND c.rejected IS NOT NULL AND c.running = 0) AS broken_containers,
+       (SELECT GROUP_CONCAT(c.name || ' : ' || c.fault, char(10)) FROM containers c WHERE c.host_id = h.id AND c.fault IS NOT NULL) AS container_faults,
        (SELECT j.id FROM jobs j WHERE j.host_id = h.id AND j.kind = 'containers' AND j.status IN ('success','failed') ORDER BY j.id DESC LIMIT 1) AS last_containers_id,
        (SELECT j.status FROM jobs j WHERE j.host_id = h.id AND j.kind = 'containers' AND j.status IN ('success','failed') ORDER BY j.id DESC LIMIT 1) AS last_containers_status,
        (SELECT j.finished_at FROM jobs j WHERE j.host_id = h.id AND j.kind = 'containers' AND j.status IN ('success','failed') ORDER BY j.id DESC LIMIT 1) AS last_containers_at,
        (SELECT j.error FROM jobs j WHERE j.host_id = h.id AND j.kind = 'containers' AND j.status IN ('success','failed') ORDER BY j.id DESC LIMIT 1) AS last_containers_error
 FROM hosts h LEFT JOIN groups g ON g.id = h.group_id";
+
+/// Host en ligne ? Tant que le serveur vient de démarrer, les agents n'ont pas encore rappelé :
+/// l'état d'avant l'arrêt est gardé. Sinon la console et Zabbix annonceraient tout le parc
+/// hors ligne.
+fn reachable(silent: Option<i64>, uptime: i64, limit: i64, known_offline: bool) -> bool {
+    silent.is_some_and(|s| s < limit || (uptime < limit && !known_offline))
+}
 
 fn compute_state(st: &AppState, h: &mut HostRow) {
     let disks: Vec<homeostat_common::DiskUsage> =
@@ -130,12 +143,16 @@ fn compute_state(st: &AppState, h: &mut HostRow) {
         .as_deref()
         .and_then(|r| serde_json::from_str::<homeostat_common::DockerReport>(r).ok())
         .and_then(|r| r.issue);
-    let online = h
-        .last_seen
-        .as_deref()
-        .and_then(db::parse)
-        .map(|t| (Utc::now() - t).num_seconds() < st.cfg.agents.offline_after_secs)
-        .unwrap_or(false);
+    let now = Utc::now();
+    let online = reachable(
+        h.last_seen
+            .as_deref()
+            .and_then(db::parse)
+            .map(|t| (now - t).num_seconds()),
+        (now - st.started_at).num_seconds(),
+        st.cfg.agents.offline_after_secs,
+        h.offline_notified != 0,
+    );
     h.state = if h.status == "pending" {
         "pending".into()
     } else if !online {
@@ -511,7 +528,7 @@ pub async fn host_containers(
     Path(id): Path<String>,
 ) -> ApiResult<Json<Vec<ContainerRow>>> {
     let rows = sqlx::query_as(
-        "SELECT name, image, project, service, running, version, state, current, latest, note, banned,
+        "SELECT name, image, project, service, running, version, state, current, latest, note, banned, fault,
                 rejected IS NOT NULL AS rejected
          FROM containers WHERE host_id = ? ORDER BY project IS NULL, project, name",
     )
@@ -534,6 +551,7 @@ pub struct ContainerRow {
     latest: Option<String>,
     note: Option<String>,
     banned: Option<String>,
+    fault: Option<String>,
     /// Cette version n'a pas démarré : elle n'est plus proposée automatiquement.
     rejected: bool,
 }
@@ -1424,6 +1442,7 @@ pub async fn settings(State(st): State<Shared>, u: CurrentUser) -> ApiResult<Jso
 
 #[cfg(test)]
 mod tests {
+    use super::reachable;
     use super::system_label;
 
     #[test]
@@ -1433,5 +1452,15 @@ mod tests {
         assert_eq!(l("Windows 11 Pro"), "Windows 11");
         assert_eq!(l("Microsoft Windows Server 2022 Standard"), "Server 2022");
         assert_eq!(system_label("windows", None), "Windows");
+    }
+
+    /// Retour 4, point S : pas de fausse absence au retour du serveur.
+    #[test]
+    fn hosts_keep_their_state_while_the_server_starts() {
+        assert!(reachable(Some(400), 20, 180, false));
+        assert!(!reachable(Some(400), 20, 180, true));
+        assert!(!reachable(Some(400), 200, 180, false));
+        assert!(reachable(Some(30), 200, 180, true));
+        assert!(!reachable(None, 20, 180, false));
     }
 }

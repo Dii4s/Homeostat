@@ -502,7 +502,7 @@ résultat est réessayé 30 fois (backoff jusqu'à 5 min). Un job « envoyé » 
   (décision reportée). Une session fermée = applications non listées.
 * **Windows Update** : script `wu_scan.ps1` → `Microsoft.Update.Session` /
   `Search("IsInstalled=0 and IsHidden=0 and Type='Software'")`. Sécurité = catégorie
-  *Security Updates* ou *Critical Updates* (**GUID**, donc indépendant de la langue) ou
+  *Security Updates*, *Critical Updates* ou *Definition Updates* (Defender) (**GUID**, donc indépendant de la langue) ou
   sévérité MSRC renseignée. Respecte la configuration WU de la machine (WSUS/GPO inclus).
 * **Installation WU** : `wu_install.ps1` re-cherche, filtre par **UpdateID**, accepte les EULA,
   télécharge, installe, renvoie le code par MAJ (2 = OK, 3 = OK avec erreurs, 4 = échec, 5 = annulé)
@@ -550,8 +550,13 @@ dans son unité systemd (un redémarrage de l'agent ne l'interrompt pas, la mise
 conteneur doit ensuite tenir 15 s sans redémarrer et, s'il a un contrôle de santé, le réussir (5 min max).
 Sinon l'ancienne image, gardée sous `homeostat-precedent/<projet>-<service>`, est remise en service, le job
 est en échec, et cette version est marquée **Refusée** : elle n'est plus proposée automatiquement, la
-suivante le sera. Les conteneurs qui partagent le réseau d'un service remplacé
-(`network_mode: service:…`) sont recréés.
+suivante le sera. Avec « Nettoyer après un patch réussi », l'image refusée est supprimée après le retour
+arrière.
+
+Les conteneurs en marche qui partagent le réseau d'un service (`network_mode: service:…`) sont notés avant
+son remplacement, puis recréés, y compris après une coupure de la machine en pleine mise à jour. Si l'un
+d'eux ne peut pas l'être, le job est en échec. Un conteneur dont le réseau a disparu, quelle qu'en soit la
+cause, est marqué **À recréer** et ouvre une alerte critique avec la commande à lancer.
 
 > Le retour arrière remet l'**image**, pas les **données** : une base migrée par la nouvelle version ne
 > revient pas en arrière. Bannir les services concernés, ou les sauvegarder avant.
@@ -706,7 +711,7 @@ de l'état des hosts, au plus une ouverte par host et par type :
 
 | Type | Gravité |
 |---|---|
-| Dernier patch en échec, machine pas revenue d'un redémarrage | critique |
+| Dernier patch en échec, machine pas revenue d'un redémarrage, conteneur à recréer | critique |
 | Hors ligne, liste des MAJ non rafraîchie, disque presque plein, services en échec, Docker introuvable ou arrêté, conteneurs non mis à jour | attention |
 
 Une alerte se ferme d'elle-même quand le problème disparaît. Un opérateur peut la **marquer résolue** :
@@ -762,7 +767,8 @@ Macros à remplir : `{$HOMEOSTAT.URL}` (`https://serveur:7272`, joignable depuis
 `{$HOMEOSTAT.TOKEN}` ; `{$HOMEOSTAT.CONTAINER}` si le conteneur ne s'appelle pas `homeostat`. L'état du parc
 vient de `GET /api/monitoring` (`Authorization: Bearer <jeton>`, lecture seule, compteurs et état des hosts) ;
 chaque host Homeostat est découvert et suivi (en ligne, MAJ, sécurité, conteneurs, redémarrage, disque,
-dernier patch, Docker). Remplacer ou révoquer le jeton coupe l'accès tout de suite.
+dernier patch, Docker). Après un démarrage du serveur, chaque host garde son état d'avant l'arrêt pendant
+`offline_after_secs`, le temps que les agents rappellent. Remplacer ou révoquer le jeton coupe l'accès tout de suite.
 
 Modifier un modèle : éditer `packaging/zabbix/generate.py`, puis le lancer (`python3-yaml`) ; il écrit les deux
 fichiers, embarqués dans le serveur.
@@ -1007,7 +1013,9 @@ Le `postinst` :
 
 1. crée l'utilisateur système `homeostat` ;
 2. crée `/var/lib/homeostat` et `/var/log/homeostat` (0750) ;
-3. renseigne `public_host` avec le **FQDN** de la machine (première installation) ;
+3. crée `/etc/homeostat/server.toml` s'il n'existe pas et y renseigne `public_host` avec le **FQDN** de la
+   machine. Le fichier n'appartient pas à dpkg : une mise à jour ne le remplace jamais et ne pose aucune
+   question ;
 4. active et démarre `homeostat-server.service` (systemd durci : `ProtectSystem=strict`,
    `NoNewPrivileges`, etc.) ;
 5. affiche l'URL et le **mot de passe admin initial**.
@@ -1017,7 +1025,7 @@ binaire Linux, `.exe` Windows, `install-agent.ps1`) : les commandes « Ajouter u
 sans accès Internet.
 
 Désinstallation : `apt remove homeostat-server` (données conservées) ;
-`apt purge` supprime données, journaux et utilisateur.
+`apt purge` supprime configuration, données, journaux et utilisateur.
 
 ---
 
@@ -1136,6 +1144,10 @@ Sauvegarde à chaud cohérente : `sqlite3 homeostat.db ".backup /sauvegarde/home
 `apt install ./homeostat-server_<nouvelle>.deb` (migrations automatiques, service redémarré) ou
 `git pull && docker compose up -d --build` (image reconstruite localement, volume `/data` conservé).
 
+Vers 0.3.0 seulement, dpkg pose une question sur `server.toml`, ou s'arrête sans terminal (`end of file on
+stdin at conffile prompt`). Passer directement à la 0.3.1 ou plus : elle termine aussi une mise à jour restée
+bloquée, et garde le fichier en place.
+
 ### Mise à jour des agents
 
 * **Debian** : installer le nouvel agent **seul**, avant de patcher :
@@ -1151,6 +1163,7 @@ Sauvegarde à chaud cohérente : `sqlite3 homeostat.db ".backup /sauvegarde/home
   agents 0.2.0.
 * **0.3.0** : l'ordre n'a pas d'importance non plus. Les conteneurs demandent des agents 0.3.0 ; sur un
   agent plus ancien, l'onglet le dit et rien n'est envoyé.
+* **0.3.1** : les corrections de conteneurs, d'apt et de Windows Update sont dans l'agent, le mettre à jour aussi.
 
 ### Dépannage
 
@@ -1162,7 +1175,7 @@ Sauvegarde à chaud cohérente : `sqlite3 homeostat.db ".backup /sauvegarde/home
 | `curl: (90) SSL: public key does not match pinned public key` | La commande vient d'un autre serveur, ou `server.key` a changé : régénérer la commande dans l'UI |
 | Host « Hors ligne » | `systemctl status homeostat-agent` / service Windows ; pare-feu sur 7171 ; `public_host` résolu depuis l'agent ? |
 | Debian : `apt-get update a échoué` (avertissement) | Dépôt injoignable/clé GPG : voir le journal du job, `apt-get update` à la main |
-| Debian : verrou dpkg | `unattended-upgrades` en cours : l'agent attend jusqu'à 10 min |
+| Debian : verrou dpkg ou `/var/lib/apt/lists/lock` | `unattended-upgrades` ou un autre apt en cours : l'agent attend jusqu'à 10 min |
 | « déjà enrôlée » | Commande d'installation rejouée. Même machine : rien n'est changé, l'installation continue (code 0). Autre machine : ajouter un host, ou *Réenrôler* |
 | « Redémarrage non confirmé » | Machine bloquée au démarrage (console de l'hyperviseur), ou redémarrage annulé (`shutdown -c`) |
 | Accents cassés à l'installation Windows (`Ã©`) | Commande générée avant 0.1.2 : `DownloadString` décodait le script en ANSI. Régénérer la commande dans l'UI (elle force UTF-8 : `$wc.Encoding=[Text.Encoding]::UTF8`) |
