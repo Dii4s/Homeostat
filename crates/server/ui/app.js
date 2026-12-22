@@ -1,7 +1,7 @@
 /* Homeostat — interface web (SPA sans dépendance) */
 'use strict';
 
-const S = { user: null, settings: null, groups: [], timer: null, route: '' };
+const S = { user: null, settings: null, groups: [], timer: null, counts: null, redraw: null, route: '' };
 
 // ---------------------------------------------------------------------------
 // Utilitaires
@@ -81,7 +81,7 @@ async function run(fn, okMsg) {
 function modal(title, bodyHtml, { wide = false, foot = '' } = {}) {
   const root = $('#modal-root');
   root.innerHTML = `<div class="modal-bg"><div class="modal ${wide ? 'wide' : ''}">
-    <div class="modal-head"><h2>${esc(title)}</h2><button class="x" data-close>&times;</button></div>
+    <div class="modal-head"><h2>${esc(title)}</h2><button class="icon-btn" data-close title="Fermer" aria-label="Fermer">${ico('x')}</button></div>
     <div class="modal-body">${bodyHtml}</div>${foot ? `<div class="modal-foot">${foot}</div>` : ''}</div></div>`;
   const bg = $('.modal-bg', root);
   const close = () => (root.innerHTML = '');
@@ -101,28 +101,37 @@ function confirmBox(title, text, danger = true) {
   });
 }
 
+async function copyText(text) {
+  try { await navigator.clipboard.writeText(text); toast('Copié dans le presse-papiers', 'ok'); }
+  catch { toast('Copie impossible sans HTTPS : sélectionnez le texte', 'err'); }
+}
 function copyBtn(text) {
   const id = 'cp' + Math.random().toString(36).slice(2);
-  setTimeout(() => {
-    const b = document.getElementById(id);
-    if (b) b.onclick = async () => {
-      try { await navigator.clipboard.writeText(text); toast('Copié dans le presse-papiers', 'ok'); }
-      catch { toast('Copie impossible (contexte non sécurisé) : sélectionnez le texte', 'err'); }
-    };
-  });
-  return `<button class="btn small" id="${id}">Copier</button>`;
+  setTimeout(() => { const b = document.getElementById(id); if (b) b.onclick = () => copyText(text); });
+  return `<button class="btn small" type="button" id="${id}">${ico('copy', 's')}Copier</button>`;
 }
 
-const osIcon = (os) => `<span class="os"><span class="os-ico ${esc(os)}">${os === 'windows' ? '⊞' : '◉'}</span>${os === 'windows' ? 'Windows' : 'Debian'}</span>`;
+// Icônes : sprite Lucide (icons.svg), dans la version de ce script.
+const V = (document.currentScript?.src.split('?')[1]) || '';
+const ico = (name, cls = '') => `<svg class="i ${cls}" aria-hidden="true"><use href="icons.svg?${V}#${name}"/></svg>`;
+const pill = (kind, icon, text, title = '') => `<span class="pill ${kind}"${title ? ` title="${esc(title)}"` : ''}>${icon ? ico(icon, 's') : ''}${text}</span>`;
+const plural = (n, one, many = one + 's') => `${n} ${n > 1 ? many : one}`;
+
+const osName = (h) => esc(h.os_name || (h.os === 'windows' ? 'Windows' : 'Debian'));
+const osFamily = (os) => (os === 'windows' ? 'Windows' : 'Debian');
 const STATE = {
-  online: ['ok', 'En ligne'], offline: ['', 'Hors ligne'], error: ['err', 'En erreur'], pending: ['warn', 'Enrôlement en attente'],
+  online: ['ok', 'wifi', 'En ligne'], offline: ['', 'wifi-off', 'Hors ligne'], error: ['err', 'circle-x', 'En erreur'], pending: ['warn', 'clock', 'À enrôler'],
 };
-const statePill = (s) => { const [c, l] = STATE[s] || ['', s]; return `<span class="pill ${c}">${l}</span>`; };
+const statePill = (s) => { const [c, i, l] = STATE[s] || ['', '', s]; return pill(c, i, l); };
 const JOB_STATUS = {
-  queued: ['', 'En file'], sent: ['accent', 'Envoyé'], running: ['accent', 'En cours'], success: ['ok', 'Réussi'],
-  failed: ['err', 'Échec'], cancelled: ['', 'Annulé'],
+  queued: ['', 'clock', 'En file'], sent: ['accent', 'clock', 'Envoyé'], running: ['', '', 'En cours'], success: ['ok', 'circle-check', 'Réussi'],
+  failed: ['err', 'circle-x', 'Échec'], cancelled: ['', 'ban', 'Annulé'],
 };
-const jobPill = (s) => { const [c, l] = JOB_STATUS[s] || ['', s]; return `<span class="pill ${c}">${s === 'running' ? '<span class="spin"></span>' : ''}${l}</span>`; };
+const jobPill = (s, progress) => {
+  if (s === 'running') return `<span class="live">En cours${progress ? `, ${progress[0]} sur ${progress[1]}` : ''}</span>`;
+  const [c, i, l] = JOB_STATUS[s] || ['', '', s];
+  return pill(c, i, l);
+};
 const KIND = { scan: 'Scan', upgrade: 'Patch', reboot: 'Redémarrage', repair: 'Réparation' };
 const TRIGGER = { manual: 'Manuel', instant: 'Instantané', schedule: 'Planifié', system: 'Système' };
 const MODE = { manual: 'Manuel', instant: 'Instantané', scheduled: 'Planifié' };
@@ -155,6 +164,8 @@ function policySummary(p) {
 // ---------------------------------------------------------------------------
 async function showLogin(error) {
   clearInterval(S.timer);
+  clearInterval(S.counts);
+  $('#modal-root').innerHTML = '';
   $('#app').classList.add('hidden');
   $('#login').classList.remove('hidden');
   try {
@@ -225,11 +236,87 @@ async function enterApp() {
   $('#login').classList.add('hidden');
   if (S.user.must_change_password) await forcePasswordChange();
   $('#app').classList.remove('hidden');
-  const roleLbl = { admin: 'Administrateur', operator: 'Opérateur', viewer: 'Lecture seule' }[S.user.role];
-  $('#whoami').innerHTML = `<b>${esc(S.user.display_name || S.user.username)}</b><br>${roleLbl} · ${esc(S.user.source)}`;
+  const source = { local: 'compte local', ldap: 'LDAP', oidc: 'SSO' }[S.user.source] || esc(S.user.source);
+  $('#whoami').innerHTML = `${esc(S.user.display_name || S.user.username)}<small>${ROLES[S.user.role]}, ${source}</small>`;
   $$('#nav a[data-min-role]').forEach((a) => a.classList.toggle('hidden', !can(a.dataset.minRole)));
   try { S.settings = await api('GET', '/settings'); } catch { /* ignore */ }
   route();
+  refreshCounts();
+  clearInterval(S.counts);
+  S.counts = setInterval(() => { if (S.user && !document.hidden) refreshCounts(); }, 15000);
+}
+
+// Compteurs du menu.
+async function refreshCounts() {
+  let c;
+  try { c = await api('GET', '/summary'); } catch { return; }
+  const set = (k, text, cls = '') => { const e = $(`[data-count=${k}]`); e.textContent = text; e.className = `count ${cls}`; };
+  set('hosts', c.hosts || '');
+  set('groups', c.groups || '');
+  set('running', c.running ? `${c.running} en cours` : '');
+  set('alerts', c.alerts || '', c.critical ? 'bad' : c.alerts ? 'mid' : '');
+}
+
+// ---------------------------------------------------------------------------
+// Thème et recherche globale
+// ---------------------------------------------------------------------------
+function themeButton() {
+  const dark = document.documentElement.dataset.theme === 'dark';
+  const b = $('#theme');
+  b.innerHTML = ico(dark ? 'sun' : 'moon');
+  b.title = dark ? 'Passer en clair' : 'Passer en sombre';
+  b.setAttribute('aria-label', b.title);
+}
+$('#theme').addEventListener('click', () => {
+  const t = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+  document.documentElement.dataset.theme = t;
+  try { localStorage.setItem('theme', t); } catch { /* stockage refusé : le choix dure jusqu'au rechargement */ }
+  themeButton();
+});
+themeButton();
+$$('[data-ico]').forEach((e) => e.insertAdjacentHTML('afterbegin', ico(e.dataset.ico)));
+
+const Search = {
+  seq: 0,
+  close() { $('#results').classList.add('hidden'); },
+  async run() {
+    const q = $('#q').value.trim();
+    const seq = ++this.seq;
+    if (q.length < 2 && !/^#?\d+$/.test(q)) return this.close();
+    let r;
+    try { r = await api('GET', '/search?q=' + encodeURIComponent(q)); } catch { return; }
+    if (seq !== this.seq) return; // une frappe plus récente a pris le relais
+    const part = (title, icon, rows) => (rows.length ? `<b>${title}</b>${rows.map(([href, name, hint]) => `<a href="${href}">${ico(icon, 's')}<span>${esc(name)}</span><span>${esc(hint)}</span></a>`).join('')}` : '');
+    const html = part('Hosts', 'server', r.hosts.map((h) => [`#/hosts/${encodeURIComponent(h.id)}`, h.name, h.pending ? `${h.pending} MAJ en attente` : h.os_name || osFamily(h.os)]))
+      + part('Paquets', 'package', r.packages.map((p) => [`#/software?q=${encodeURIComponent(p.name)}`, p.name, `${plural(p.hosts, 'host')}${p.outdated ? `, ${p.outdated} à mettre à jour` : ''}`]))
+      + part('Patchs', 'history', r.jobs.map((j) => [`#/jobs/${j.id}`, `${KIND[j.kind]} #${j.id} sur ${j.host_name}`, (JOB_STATUS[j.status] || ['', '', j.status])[2].toLowerCase()]));
+    $('#results').innerHTML = html || '<p>Aucun résultat</p>';
+    $('#results a')?.classList.add('sel');
+    $('#results').classList.remove('hidden');
+  },
+  move(d) {
+    const a = $$('#results a');
+    if (!a.length) return;
+    const i = (a.findIndex((x) => x.classList.contains('sel')) + d + a.length) % a.length;
+    a.forEach((x, k) => x.classList.toggle('sel', k === i));
+    a[i].scrollIntoView({ block: 'nearest' });
+  },
+};
+{
+  let deb;
+  const q = $('#q');
+  q.addEventListener('input', () => { clearTimeout(deb); deb = setTimeout(() => Search.run(), 180); });
+  q.addEventListener('focus', () => { if (q.value) Search.run(); });
+  q.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); Search.move(e.key === 'ArrowDown' ? 1 : -1); }
+    else if (e.key === 'Enter') { e.preventDefault(); if (!$('#results').classList.contains('hidden')) $('#results a.sel')?.click(); }
+    else if (e.key === 'Escape') { Search.close(); q.blur(); }
+  });
+  $('#results').addEventListener('click', (e) => { if (e.target.closest('a')) { Search.seq++; Search.close(); q.value = ''; q.blur(); } });
+  document.addEventListener('pointerdown', (e) => { if (!e.target.closest('#search')) Search.close(); });
+  document.addEventListener('keydown', (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k' && S.user && !$('#modal-root').innerHTML) { e.preventDefault(); q.focus(); q.select(); }
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -245,6 +332,7 @@ const ROUTES = [
   [/^#\/software$/, pageSoftware],
   [/^#\/jobs$/, pageJobs],
   [/^#\/jobs\/(\d+)$/, pageJob],
+  [/^#\/alerts$/, pageAlerts],
   [/^#\/logs$/, pageLogs],
   [/^#\/users$/, pageUsers],
   [/^#\/settings$/, pageSettings],
@@ -253,6 +341,7 @@ const ROUTES = [
 async function route() {
   if (!S.user) return;
   clearInterval(S.timer);
+  S.redraw = null;
   let h = location.hash.split('?')[0] || '#/dashboard';
   if (h === '#/' || h === '#' || h.startsWith('#/login')) h = '#/dashboard';
   const top = h.split('/')[1];
@@ -279,52 +368,131 @@ const main = () => $('#main');
 // ---------------------------------------------------------------------------
 // Dashboard
 // ---------------------------------------------------------------------------
+// Un problème : icône, titre, détail, date.
+const todo = (critical, title, text, when = '') => `<div class="todo">${ico(critical ? 'circle-x' : 'triangle-alert', critical ? 'crit' : 'warn')}<div>${title}<p>${text}</p></div>${when ? `<span>${when}</span>` : ''}</div>`;
+const hostLink = (id, name) => `<a class="lk" href="#/hosts/${esc(id)}">${esc(name)}</a>`;
+
 async function pageDashboard() {
+  let last = '';
   const render = async () => {
-    const d = await api('GET', '/dashboard');
-    const max = Math.max(1, ...d.daily.map((x) => x.applied));
-    const days = [];
-    for (let i = 13; i >= 0; i--) {
-      const dt = new Date(Date.now() - i * 86400000).toISOString().slice(0, 10);
-      days.push(d.daily.find((x) => x.date === dt) || { date: dt, applied: 0, failed: 0 });
-    }
+    const [d, al] = await Promise.all([api('GET', '/dashboard'), api('GET', '/alerts?limit=4')]);
+    // Rien de neuf : on ne redessine qu'une fois par minute (dates relatives).
+    const sig = JSON.stringify([d, al, Math.floor(Date.now() / 60000)]);
+    if (sig === last || $('#chart .tip:not([hidden])')) return;
+    last = sig;
+    const patches = d.patch_jobs_30d + d.patches_failed_30d;
+    const kpi = (href, icon, label, value, hint) => `<a href="${href}"><span class="l">${ico(icon, 's')}${label}</span><div class="v">${value}</div><span class="h">${hint}</span></a>`;
+    const offline = d.hosts_offline ? `, ${d.hosts_offline} hors ligne` : '';
     main().innerHTML = `
-      <div class="page-head"><div><h1>Dashboard</h1><div class="sub muted">Vue d'ensemble du parc — actualisée automatiquement</div></div>
-        <div class="actions">${can('operator') ? '<a class="btn primary" href="#/hosts?add=1">+ Ajouter un host</a>' : ''}</div></div>
-      <div class="grid kpis">
-        <a class="kpi accent" href="#/hosts"><div class="label">Hosts</div><div class="value">${d.hosts_total}</div><div class="hint">${d.by_os.debian || 0} Debian · ${d.by_os.windows || 0} Windows</div></a>
-        <a class="kpi ok" href="#/hosts?state=online"><div class="label">En ligne</div><div class="value">${d.hosts_online}</div><div class="hint">${d.hosts_offline} hors ligne · ${d.hosts_pending} en attente</div></a>
-        <a class="kpi err" href="#/hosts?state=error"><div class="label">Hosts en erreur</div><div class="value">${d.hosts_error}</div><div class="hint">dernier patch en échec${d.hosts_disk_low ? ` · <b>${d.hosts_disk_low} disque(s) presque plein(s)</b>` : ''}</div></a>
-        <div class="kpi warn"><div class="label">MAJ en attente</div><div class="value">${d.updates_pending}</div><div class="hint">${d.updates_security} de sécurité · ${d.hosts_with_updates} host(s)</div></div>
-        <div class="kpi ok"><div class="label">MAJ effectuées (30 j)</div><div class="value">${d.updates_applied_30d}</div><div class="hint">${d.updates_applied_total} au total · ${d.patch_jobs_30d} patch(s)</div></div>
-        <div class="kpi"><div class="label">Redémarrage requis</div><div class="value">${d.hosts_reboot_required}</div><div class="hint">${d.jobs_failed_7d} job(s) en échec (7 j)</div></div>
+      <div class="page-head"><div><h1>Vue du parc</h1><div class="sub muted">${d.hosts_total
+        ? d.hosts_with_updates ? `${plural(d.hosts_with_updates, 'host')} sur ${d.hosts_total} ${d.hosts_with_updates > 1 ? 'ont' : 'a'} des mises à jour en attente` : 'Aucune mise à jour en attente'
+        : 'Ajoutez un premier host pour commencer'}</div></div>
+        <div class="actions">${can('operator') ? `${d.hosts_total ? `<button class="btn" id="scan-all">${ico('refresh-cw', 's')}Tout scanner</button>` : ''}<button class="btn primary" id="add-host">${ico('plus', 's')}Ajouter un host</button>` : ''}</div></div>
+      <div class="panel strip">
+        ${kpi('#/hosts', 'server', 'Hosts en ligne', d.hosts_online, `sur ${d.hosts_total}${offline}`)}
+        ${kpi('#/hosts?filter=updates', 'package', 'Mises à jour en attente', d.updates_pending, `sur ${plural(d.hosts_with_updates, 'host')}`)}
+        ${kpi('#/hosts?filter=security', 'shield-alert', 'De sécurité', d.updates_security, `sur ${plural(d.hosts_with_security, 'host')}`)}
+        ${kpi('#/hosts?filter=reboot', 'rotate-cw', 'Redémarrages requis', d.hosts_reboot_required, d.reboot_hosts.length ? esc(d.reboot_hosts.slice(0, 2).join(', ')) + (d.reboot_hosts.length > 2 ? '…' : '') : 'aucun')}
+        ${kpi('#/jobs?kind=upgrade', 'history', 'Patchs réussis, 30 jours', d.patch_jobs_30d, patches ? `sur ${patches} terminés` : 'aucun lancé')}
+      </div>
+      <div class="grid three">
+        <section class="panel"><h2>État du parc</h2>${donut(d)}</section>
+        <section class="panel"><h2>Systèmes</h2>${osBars(d.systems)}</section>
+        <section class="panel"><div class="panel-head"><h2>Mises à jour en attente, 30 jours</h2><div class="legend"><span><i style="background:var(--s1)"></i>Total</span><span><i style="background:var(--s2)"></i>Sécurité</span></div></div><div id="chart" class="linechart"></div></section>
       </div>
       <div class="grid two">
-        <div class="panel"><div class="page-head" style="margin:0 0 6px"><h2 style="margin:0">Mises à jour appliquées — 14 derniers jours</h2>
-          <div class="legend"><span><i style="background:var(--accent)"></i>appliquées</span><span><i style="background:var(--err)"></i>jobs en échec</span></div></div>
-          <div class="chart">${days.map((x) => `<div class="bar" title="${x.date} : ${x.applied} MAJ, ${x.failed} échec(s)">
-            <span class="val">${x.applied || ''}</span>
-            <div class="fill" style="height:${Math.round((x.applied / max) * 120)}px"></div>
-            ${x.failed ? `<div class="fill failed" style="height:${Math.min(30, 6 * x.failed)}px"></div>` : ''}
-            <span class="lbl">${x.date.slice(8, 10)}/${x.date.slice(5, 7)}</span></div>`).join('')}</div>
-        </div>
-        <div class="panel flush"><h2>Hosts en erreur</h2>${d.error_hosts.length ? `<table><tbody>${d.error_hosts.map((h) => `
-            <tr class="clickable" data-href="#/hosts/${esc(h.id)}"><td><b>${esc(h.name)}</b><div class="small muted">${esc(h.error || '')}</div></td><td class="small muted">${fmtDate(h.at)}</td></tr>`).join('')}</tbody></table>`
-            : '<div class="empty">Aucun host en erreur ✔</div>'}</div>
-      </div>
-      <div class="grid half" style="margin-top:16px">
-        <div class="panel flush"><h2>Derniers jobs</h2>${d.recent_jobs.length ? `<table><thead><tr><th>Host</th><th>Type</th><th>Statut</th><th class="num">MAJ</th><th>Date</th></tr></thead><tbody>
-          ${d.recent_jobs.map((j) => `<tr class="clickable" data-href="#/jobs/${j.id}"><td>${esc(j.host_name)}</td><td>${KIND[j.kind]} <span class="muted small">${TRIGGER[j.trigger] || ''}</span></td>
-          <td>${jobPill(j.status)}</td><td class="num">${j.applied_count || ''}</td><td class="small muted">${fmtDate(j.at)}</td></tr>`).join('')}</tbody></table>` : '<div class="empty">Aucun job pour le moment</div>'}</div>
-        <div class="panel flush"><h2>Hosts avec le plus de MAJ en attente</h2>${d.top_hosts.length ? `<table><tbody>
-          ${d.top_hosts.map((h) => `<tr class="clickable" data-href="#/hosts/${esc(h.id)}"><td>${osIcon(h.os)}</td><td><b>${esc(h.name)}</b></td>
-          <td class="num"><span class="badge warn">${h.pending}</span> ${h.security ? `<span class="badge err" title="sécurité">${h.security}</span>` : ''}</td></tr>`).join('')}</tbody></table>` : '<div class="empty">Tout est à jour ✔</div>'}</div>
+        <section class="panel flush"><div class="panel-head"><h2>Derniers patchs</h2><a href="#/jobs">Tout voir</a></div>${d.recent_jobs.length ? `<div class="table-wrap"><table><thead><tr><th>Host</th><th>Opération</th><th>Résultat</th><th class="num">MAJ</th><th>Quand</th></tr></thead><tbody>
+          ${d.recent_jobs.slice(0, 7).map((j) => `<tr class="clickable" data-href="#/jobs/${j.id}"><td><a class="lk" href="#/jobs/${j.id}">${esc(j.host_name)}</a></td><td class="muted">${KIND[j.kind]}, ${(TRIGGER[j.trigger] || j.trigger).toLowerCase()}</td>
+          <td>${jobPill(j.status, j.progress)}</td><td class="num">${j.progress ? j.progress[0] : j.applied_count || ''}</td><td class="muted nowrap">${j.status === 'running' ? 'maintenant' : ago(j.at)}</td></tr>`).join('')}</tbody></table></div>` : '<div class="empty">Aucun patch pour le moment</div>'}</section>
+        <section class="panel flush"><div class="panel-head"><h2>Alertes ouvertes</h2>${al.open ? `<a href="#/alerts">${al.open > 1 ? `Les ${al.open} alertes` : 'Voir'}</a>` : ''}</div>${al.alerts.length
+          ? al.alerts.map((a) => todo(a.severity === 'critical', hostLink(a.host_id, a.host_name), esc(a.message), ago(a.opened_at))).join('')
+          : '<div class="empty">Aucune alerte ouverte</div>'}</section>
       </div>`;
+    lineChart($('#chart'), d.history);
     bindRows();
+    if ($('#add-host')) $('#add-host').onclick = async () => { await loadGroups(); addHostModal(render); };
+    if ($('#scan-all')) $('#scan-all').onclick = async () => {
+      const hosts = (await run(() => api('GET', '/hosts'))).filter((h) => h.status === 'active').map((h) => h.id);
+      if (!hosts.length) return toast('Aucun host enrôlé', 'err');
+      const r = await run(() => api('POST', '/hosts/bulk', { host_ids: hosts, action: 'scan' }));
+      toast(`${plural(r.created.length, 'scan')} demandé${r.created.length > 1 ? 's' : ''}`, 'ok');
+    };
   };
   await render();
-  autoRefresh(render);
+  autoRefresh(render, 10000);
 }
+
+function donut(d) {
+  const parts = [['À jour', d.hosts_up_to_date, 'good', 'online'], ['À patcher', d.hosts_to_patch, 'warn', 'online'], ['En erreur', d.hosts_error, 'crit', 'error'],
+    ['Hors ligne', d.hosts_offline, 'off', 'offline'], ['À enrôler', d.hosts_pending, 's1', 'pending']].filter((p, i) => p[1] || i < 4);
+  const R = 52, C = 2 * Math.PI * R, shown = parts.filter((p) => p[1]).length;
+  let at = 0;
+  const arcs = parts.map(([n, v, k]) => {
+    if (!v) return '';
+    const len = (v / d.hosts_total) * C;
+    const s = `<circle cx="66" cy="66" r="${R}" stroke="var(--${k})" stroke-dasharray="${Math.max(len - (shown > 1 ? 2.5 : 0), 1)} ${C}" stroke-dashoffset="${-at}"><title>${n} : ${v}</title></circle>`;
+    at += len;
+    return s;
+  }).join('');
+  return `<div class="donut"><svg viewBox="0 0 132 132" role="img" aria-label="${parts.map(([n, v]) => `${n} : ${v}`).join(', ')}">
+    <g transform="rotate(-90 66 66)" fill="none" stroke-width="16">${arcs || `<circle cx="66" cy="66" r="${R}" stroke="var(--grid)"/>`}</g>
+    <text class="num" x="66" y="68" text-anchor="middle">${d.hosts_total}</text><text class="unit" x="66" y="84" text-anchor="middle">host${d.hosts_total > 1 ? 's' : ''}</text></svg>
+    <div class="leg">${parts.map(([n, v, k, s]) => `<a href="#/hosts?state=${s}${n === 'À patcher' ? '&filter=updates' : ''}"><span class="dot" style="background:var(--${k})"></span>${n}<b>${v}</b></a>`).join('')}</div></div>`;
+}
+
+function osBars(systems) {
+  if (!systems.length) return '<div class="empty">Aucun host</div>';
+  // Au-delà de 5 lignes, le reste est regroupé.
+  const rows = systems.length > 6 ? [...systems.slice(0, 5), ['Autres', systems.slice(5).reduce((n, s) => n + s[1], 0)]] : systems;
+  const max = Math.max(...rows.map((r) => r[1]));
+  return `<div class="bars">${rows.map(([n, v]) => `<div><span title="${esc(n)}">${esc(n)}</span><span><i style="width:${(v / max) * 100}%"></i></span><b>${v}</b></div>`).join('')}</div>`;
+}
+
+// history : [[jour, en attente, dont sécurité], …], un relevé par jour.
+function lineChart(el, history) {
+  if (history.length < 2) {
+    el.innerHTML = `<div class="empty">${history.length ? `Premier relevé aujourd'hui : ${history[0][1]} en attente, dont ${history[0][2]} de sécurité. La courbe commence demain.` : 'La courbe commence avec le premier inventaire.'}</div>`;
+    return;
+  }
+  const day = (s) => Date.parse(s + 'T12:00:00');
+  const label = (t, month = 'short') => new Date(t).toLocaleDateString('fr-FR', { day: 'numeric', month });
+  const pts = history.map(([d, total, sec]) => ({ t: day(d), total, sec }));
+  const W = Math.max(el.clientWidth, 280), H = 200, l = 34, r = 88, top = 12, b = 26;
+  const t0 = pts[0].t, t1 = pts[pts.length - 1].t;
+  const raw = Math.max(4, ...pts.map((p) => p.total));
+  const mag = 10 ** Math.floor(Math.log10(raw / 4));
+  const tick = Math.max(1, [1, 2, 2.5, 5, 10].map((m) => m * mag).find((m) => m * 4 >= raw && Number.isInteger(m)) || 10 * mag);
+  const ticks = [0, 1, 2, 3, 4].map((i) => i * tick).filter((v, i) => i === 0 || v - tick < raw);
+  const max = ticks[ticks.length - 1];
+  const x = (t) => l + ((t - t0) / (t1 - t0)) * (W - l - r);
+  const y = (v) => top + (1 - v / max) * (H - top - b);
+  const path = (k) => pts.map((p, i) => `${i ? 'L' : 'M'}${x(p.t).toFixed(1)} ${y(p[k]).toFixed(1)}`).join('');
+  const end = pts[pts.length - 1];
+  // Étiquettes de fin écartées si les deux courbes se touchent.
+  let ya = y(end.total), yb = y(end.sec);
+  if (yb - ya < 15) { const m = Math.min(Math.max((ya + yb) / 2, top + 8), H - b - 8); ya = m - 7.5; yb = m + 7.5; }
+  const n = Math.min(pts.length, W < 460 ? 3 : 5);
+  const marks = [...new Set(Array.from({ length: n }, (_, i) => Math.round((i * (pts.length - 1)) / (n - 1))))];
+  el.innerHTML = `<svg width="${W}" height="${H}" role="img" aria-label="Mises à jour en attente : ${end.total} aujourd'hui, dont ${end.sec} de sécurité">
+    ${ticks.map((v) => `<line x1="${l}" x2="${W - r}" y1="${y(v)}" y2="${y(v)}" stroke="var(--grid)"/><text x="${l - 8}" y="${y(v) + 4}" text-anchor="end">${v}</text>`).join('')}
+    ${marks.map((i) => `<text x="${x(pts[i].t)}" y="${H - 6}" text-anchor="middle">${label(pts[i].t)}</text>`).join('')}
+    <line class="cross" y1="${top}" y2="${H - b}" stroke="var(--ink3)" visibility="hidden"/>
+    ${[['total', '--s1'], ['sec', '--s2']].map(([k, c]) => `<path d="${path(k)}" fill="none" stroke="var(${c})" stroke-width="2" stroke-linejoin="round"/><circle cx="${x(end.t)}" cy="${y(end[k])}" r="4.5" fill="var(${c})" stroke="var(--panel)" stroke-width="2"/>`).join('')}
+    <text class="end" x="${W - r + 11}" y="${ya + 4}">${end.total} au total</text><text class="end" x="${W - r + 11}" y="${yb + 4}">${end.sec} sécurité</text></svg><div class="tip" hidden></div>`;
+  const tip = $('.tip', el), cross = $('.cross', el);
+  el.onpointermove = (e) => {
+    const px = e.clientX - el.getBoundingClientRect().left;
+    const p = pts.reduce((a, c) => (Math.abs(x(c.t) - px) < Math.abs(x(a.t) - px) ? c : a));
+    cross.setAttribute('x1', x(p.t)); cross.setAttribute('x2', x(p.t)); cross.setAttribute('visibility', 'visible');
+    tip.hidden = false;
+    tip.textContent = `${label(p.t, 'long')} : ${p.total} en attente, dont ${p.sec} de sécurité`;
+    tip.style.left = `${Math.max(0, Math.min(W - tip.offsetWidth, x(p.t) - tip.offsetWidth / 2))}px`;
+  };
+  el.onpointerleave = () => { tip.hidden = true; cross.setAttribute('visibility', 'hidden'); };
+  S.redraw = () => { if (el.isConnected) lineChart(el, history); };
+}
+let redrawTimer;
+addEventListener('resize', () => { clearTimeout(redrawTimer); redrawTimer = setTimeout(() => S.redraw && S.redraw(), 150); });
 
 function bindRows(root = document) {
   $$('tr[data-href]', root).forEach((tr) => tr.addEventListener('click', (e) => {
@@ -347,54 +515,67 @@ async function pageHosts() {
   await loadGroups();
   const params = new URLSearchParams(location.hash.split('?')[1] || '');
   main().innerHTML = `
-    <div class="page-head"><div><h1>Hosts</h1><div class="sub muted">Machines gérées par un agent Homeostat</div></div>
-      <div class="actions">${can('operator') ? '<button class="btn primary" id="add-host">+ Ajouter un host</button>' : ''}</div></div>
+    <div class="page-head"><div><h1>Hosts</h1><div class="sub muted" id="hosts-sub"></div></div>
+      <div class="actions">${can('operator') ? `<button class="btn primary" id="add-host">${ico('plus', 's')}Ajouter un host</button>` : ''}</div></div>
     <div class="toolbar">
-      <input type="search" id="f-search" placeholder="Rechercher (nom, hostname, IP)…">
-      <select id="f-os"><option value="">Tous les OS</option><option value="debian">Debian</option><option value="windows">Windows</option></select>
-      <select id="f-group">${groupOptions('', 'Tous les groupes')}</select>
-      <select id="f-state"><option value="">Tous les états</option><option value="online">En ligne</option><option value="offline">Hors ligne</option><option value="error">En erreur</option><option value="pending">Enrôlement en attente</option></select>
+      <input type="search" id="f-search" placeholder="Filtrer par nom ou adresse IP" aria-label="Filtrer">
+      <select id="f-state" aria-label="État"><option value="">Tous les états</option><option value="online">En ligne</option><option value="offline">Hors ligne</option><option value="error">En erreur</option><option value="pending">À enrôler</option></select>
+      <select id="f-need" aria-label="À faire"><option value="">Tous les besoins</option><option value="updates">Mises à jour en attente</option><option value="security">Mises à jour de sécurité</option><option value="reboot">Redémarrage requis</option></select>
+      <select id="f-os" aria-label="Système"><option value="">Tous les systèmes</option><option value="debian">Debian</option><option value="windows">Windows</option></select>
+      <select id="f-group" aria-label="Groupe">${groupOptions('', 'Tous les groupes')}</select>
     </div>
     <div id="bulk" class="bulkbar hidden"><b id="bulk-n"></b>
       <button class="btn small" data-bulk="scan">Scanner</button><button class="btn small primary" data-bulk="upgrade">Patcher</button>
       <button class="btn small danger" data-bulk="reboot">Redémarrer</button></div>
     <div class="panel flush"><div class="table-wrap" id="hosts-table"></div></div>`;
+  if (params.get('filter')) $('#f-need').value = params.get('filter');
   if (params.get('state')) $('#f-state').value = params.get('state');
   const sel = new Set();
   const render = async () => {
     const q = new URLSearchParams({ search: $('#f-search').value, os: $('#f-os').value, state: $('#f-state').value });
     if ($('#f-group').value) q.set('group', $('#f-group').value);
-    const hosts = await api('GET', '/hosts?' + q);
+    const need = { updates: (h) => h.pending_updates, security: (h) => h.security_updates, reboot: (h) => h.reboot_required }[$('#f-need').value];
+    const all_ = await api('GET', '/hosts?' + q);
+    if (!$('#hosts-table')) return;
+    const hosts = need ? all_.filter(need) : all_;
+    const filtered = need || [...q.values()].some(Boolean);
+    $('#hosts-sub').textContent = `${plural(hosts.length, 'host')}${filtered ? ' avec ces filtres' : ''}`;
+    const top = $('#hosts-table').scrollTop;
     $('#hosts-table').innerHTML = hosts.length ? `<table><thead><tr>
-      ${can('operator') ? '<th style="width:30px"><input type="checkbox" id="sel-all"></th>' : ''}
-      <th>Nom</th><th>OS</th><th>Groupe</th><th>État</th><th class="num">MAJ</th><th>Reboot</th><th>Dernier contact</th><th>Agent</th></tr></thead><tbody>
-      ${hosts.map((h) => `<tr class="clickable" data-href="#/hosts/${h.id}">
-        ${can('operator') ? `<td><input type="checkbox" class="sel" value="${h.id}" ${sel.has(h.id) ? 'checked' : ''} ${h.status !== 'active' ? 'disabled' : ''}></td>` : ''}
-        <td><b>${esc(h.name)}</b><div class="small muted">${esc(h.hostname || '')} ${esc(JSON.parse(h.ip_addresses || '[]').slice(0, 2).join(', '))}</div></td>
-        <td>${osIcon(h.os)}<div class="small muted">${esc(h.os_name || '')}</div></td>
-        <td>${esc(h.group_name || '—')}</td>
-        <td>${statePill(h.state)}${h.active_jobs ? ' <span class="pill accent nodot"><span class="spin"></span>job</span>' : ''}${h.disk_alerts && h.disk_alerts.length ? ` <span class="pill warn nodot" title="${esc(h.disk_alerts.join(' ; '))}">disque</span>` : ''}${failedUnits(h).length ? ` <span class="pill warn nodot" title="${esc(failedUnits(h).join(', '))}">services</span>` : ''}${h.reboot_late ? ' <span class="pill warn nodot" title="Redémarrage lancé, machine pas revenue dans le délai">redémarrage</span>' : ''}</td>
-        <td class="num">${h.status !== 'active' || !h.last_inventory_at ? '<span class="muted">—</span>' : h.pending_updates ? `<span class="badge warn">${h.pending_updates}</span>` : '<span class="badge ok">0</span>'}
-          ${h.security_updates ? `<span class="badge err" title="dont sécurité">${h.security_updates}</span>` : ''}</td>
-        <td>${h.reboot_required ? '<span class="pill warn">requis</span>' : '—'}</td>
-        <td class="small">${h.status === 'pending' ? 'expire ' + fmtDate(h.enroll_expires_at) : ago(h.last_seen)}</td>
-        <td class="small muted">${esc(h.agent_version || '')}</td></tr>`).join('')}</tbody></table>`
-      : '<div class="empty">Aucun host. Cliquez sur « Ajouter un host » pour enrôler votre première machine.</div>';
+      ${can('operator') ? '<th class="check"><input type="checkbox" id="sel-all" aria-label="Tout sélectionner"></th>' : ''}
+      <th>Host</th><th>Système</th><th>Groupe</th><th>État</th><th>Mises à jour</th><th>À surveiller</th><th>Dernier contact</th><th>Agent</th></tr></thead><tbody>
+      ${hosts.map((h) => { const known = h.status === 'active' && h.last_inventory_at; const watch = [
+        h.reboot_required && pill('warn', 'rotate-cw', 'Redémarrage requis'),
+        h.reboot_late && pill('err', 'rotate-cw', 'Pas revenue', 'Redémarrage lancé, machine pas revenue dans le délai'),
+        h.disk_alerts && h.disk_alerts.length && pill('warn', 'hard-drive', 'Disque', h.disk_alerts.join(' ; ')),
+        failedUnits(h).length && pill('warn', 'triangle-alert', 'Services', failedUnits(h).join(', ')),
+      ].filter(Boolean); return `<tr class="clickable" data-href="#/hosts/${h.id}">
+        ${can('operator') ? `<td class="check"><input type="checkbox" class="sel" value="${h.id}" aria-label="Sélectionner ${esc(h.name)}" ${sel.has(h.id) ? 'checked' : ''} ${h.status !== 'active' ? 'disabled' : ''}></td>` : ''}
+        <td>${hostLink(h.id, h.name)}<div class="small muted">${esc(JSON.parse(h.ip_addresses || '[]').slice(0, 1).join('') || h.hostname || '')}</div></td>
+        <td>${osName(h)}</td>
+        <td class="muted">${esc(h.group_name || '')}</td>
+        <td>${h.active_jobs ? '<span class="live">Au travail</span>' : statePill(h.state)}</td>
+        <td class="nowrap">${!known ? '' : h.pending_updates ? `${h.pending_updates}${h.security_updates ? ` ${pill('err', 'shield-alert', h.security_updates, 'dont sécurité')}` : ''}` : '<span class="muted">à jour</span>'}</td>
+        <td><span class="pills" style="margin:0">${watch.join('')}</span></td>
+        <td class="muted nowrap">${h.status === 'pending' ? `jeton jusqu'au ${fmtDate(h.enroll_expires_at)}` : ago(h.last_seen)}</td>
+        <td class="muted">${esc(h.agent_version || '')}</td></tr>`; }).join('')}</tbody></table>`
+      : `<div class="empty">${filtered ? 'Aucun host ne correspond à ces filtres' : 'Aucun host. Ajoutez-en un pour obtenir sa commande d\'installation.'}</div>`;
+    $('#hosts-table').scrollTop = top;
     bindRows($('#hosts-table'));
-    const upd = () => { $('#bulk').classList.toggle('hidden', !sel.size); $('#bulk-n').textContent = `${sel.size} host(s) sélectionné(s)`; };
+    const upd = () => { $('#bulk').classList.toggle('hidden', !sel.size); $('#bulk-n').textContent = `${plural(sel.size, 'host')} sélectionné${sel.size > 1 ? 's' : ''}`; };
     $$('.sel').forEach((c) => c.addEventListener('change', () => { c.checked ? sel.add(c.value) : sel.delete(c.value); upd(); }));
     const all = $('#sel-all');
     if (all) all.addEventListener('change', () => { $$('.sel:not(:disabled)').forEach((c) => { c.checked = all.checked; all.checked ? sel.add(c.value) : sel.delete(c.value); }); upd(); });
     upd();
   };
-  ['#f-os', '#f-group', '#f-state'].forEach((s) => $(s).addEventListener('change', render));
+  ['#f-os', '#f-group', '#f-state', '#f-need'].forEach((s) => $(s).addEventListener('change', render));
   let deb;
   $('#f-search').addEventListener('input', () => { clearTimeout(deb); deb = setTimeout(render, 250); });
   $$('[data-bulk]').forEach((b) => b.addEventListener('click', async () => {
     const action = b.dataset.bulk;
-    if (action !== 'scan' && !(await confirmBox('Action groupée', `Lancer « ${KIND[action]} » sur ${sel.size} host(s) ?`, action === 'reboot'))) return;
+    if (action !== 'scan' && !(await confirmBox('Action groupée', `${{ upgrade: 'Patcher', reboot: 'Redémarrer' }[action]} ${plural(sel.size, 'host')} ?`, action === 'reboot'))) return;
     const r = await run(() => api('POST', '/hosts/bulk', { host_ids: [...sel], action }));
-    toast(`${r.created.length} job(s) créé(s)${r.skipped.length ? `, ${r.skipped.length} ignoré(s)` : ''}`, 'ok');
+    toast(`${plural(r.created.length, 'opération')} en file${r.skipped.length ? `, ${plural(r.skipped.length, 'host')} déjà au travail ou injoignable${r.skipped.length > 1 ? 's' : ''}` : ''}`, 'ok');
     sel.clear(); render();
   }));
   if ($('#add-host')) $('#add-host').onclick = () => addHostModal(render);
@@ -403,175 +584,228 @@ async function pageHosts() {
   autoRefresh(render, 20000);
 }
 
+// Commande d'installation, puis suivi de l'enrôlement jusqu'au premier inventaire.
 function enrollView(name, os, e) {
   const cmd = os === 'windows' ? e.commands.windows : e.commands.debian;
-  return `<div class="alert ok">Host <b>${esc(name)}</b> créé. Exécutez la commande ci-dessous sur la machine
-      (${os === 'windows' ? '<b>PowerShell en administrateur</b>' : 'en <b>root</b> ou via <b>sudo</b>'}).</div>
-    <div class="codebox"><pre>${esc(cmd)}</pre>${copyBtn(cmd)}</div>
-    <p class="small muted">Jeton à usage unique, valable jusqu'au <b>${fmtDate(e.expires_at)}</b>. Le script vérifie l'identité du serveur
-      (empreinte épinglée) puis l'agent génère sa clé localement et obtient un certificat client (mTLS) sur le port 7171.</p>
-    <details><summary class="small">Installation manuelle</summary>
-      <div class="dl small" style="margin-top:10px">
+  return `<div class="cmd-head"><span>Sur la machine, ${os === 'windows' ? 'dans PowerShell en administrateur' : 'en root ou avec sudo'}</span>${copyBtn(cmd)}</div>
+    <div class="cmd">${esc(cmd)}</div>
+    <ol class="prog" id="enroll-steps"></ol>
+    <details style="margin-top:18px"><summary class="small muted">Installation manuelle</summary>
+      <dl class="dl small" style="margin-top:8px">
         <dt>Serveur</dt><dd class="mono">${esc(e.commands.server_url)}</dd>
         <dt>Jeton</dt><dd class="mono">${esc(e.token)}</dd>
         <dt>Empreinte CA</dt><dd class="mono">${esc(e.commands.ca_fingerprint)}</dd>
         <dt>Commande</dt><dd class="mono">homeostat-agent enroll --server ${esc(e.commands.server_url)} --token ${esc(e.token)} --ca-fingerprint ${esc(e.commands.ca_fingerprint)}</dd>
-      </div></details>`;
+      </dl></details>`;
+}
+
+// previous : enrolled_at avant la génération du jeton (réenrôlement d'un host déjà actif).
+function followEnroll(id, e, previous, onReady) {
+  const box = $('#enroll-steps');
+  const step = (cls, icon, title, text) => `<li class="${cls}">${ico(icon)}<div><b>${title}</b><small>${text}</small></div></li>`;
+  const tick = async () => {
+    if (!box.isConnected) return; // fenêtre fermée
+    let h = null;
+    try { h = (await api('GET', `/hosts/${id}`)).host; } catch { /* réessayé au tour suivant */ }
+    if (!box.isConnected) return;
+    if (h) {
+      const connected = h.status === 'active' && h.enrolled_at && h.enrolled_at !== previous;
+      const ready = connected && h.last_inventory_at && h.last_inventory_at >= h.enrolled_at;
+      const expired = !connected && new Date(e.expires_at) < new Date();
+      box.innerHTML = step('ok', 'circle-check', 'Jeton prêt', `Une seule utilisation, valable jusqu'au ${fmtDate(e.expires_at)}`)
+        + (connected ? step('ok', 'circle-check', 'Agent connecté', `${esc(h.hostname || '')}, agent ${esc(h.agent_version || '')}`)
+          : expired ? step('now', 'circle-x', 'Jeton expiré', 'Générez une nouvelle commande depuis la fiche du host')
+            : step('now', 'download', 'En attente de l\'agent', 'Lancez la commande ci-dessus, cette fenêtre se met à jour toute seule'))
+        + (ready ? step('ok', 'circle-check', 'Inventaire reçu', `${plural(h.package_count, 'logiciel')}, ${h.pending_updates ? `${h.pending_updates} mise${h.pending_updates > 1 ? 's' : ''} à jour en attente` : 'à jour'}`)
+          : step(connected ? 'now' : '', connected ? 'refresh-cw' : 'circle', 'Inventaire', connected ? 'Lecture des paquets et des mises à jour disponibles' : 'Paquets installés et mises à jour disponibles'))
+        + step(ready ? 'ok' : '', ready ? 'circle-check' : 'circle', 'Prêt', ready ? `${esc(h.name)} est suivi par Homeostat` : 'Le host apparaît dans le parc');
+      if (ready) { refreshCounts(); if (onReady) onReady(h); return; }
+      if (expired) return;
+    }
+    setTimeout(tick, document.hidden ? 8000 : 2000);
+  };
+  tick();
+}
+
+function enrollModal(h, e, onDone) {
+  const m = modal(`Installer l'agent sur ${h.name}`, enrollView(h.name, h.os, e), {
+    foot: `<a class="btn" href="#/hosts/${esc(h.id)}" id="see-host">Voir le host</a><button class="btn" data-close>Fermer</button>`,
+  });
+  $('#see-host', m.root).onclick = m.close;
+  followEnroll(h.id, e, h.enrolled_at, () => { $('#see-host')?.classList.add('primary'); if (onDone) onDone(); });
 }
 
 function addHostModal(onDone) {
+  const os = (v, name, hint, on) => `<label><input type="radio" name="os" value="${v}" ${on ? 'checked' : ''}><span><b class="strong">${name}</b><br><span class="small muted">${hint}</span></span></label>`;
   const m = modal('Ajouter un host', `
     <form id="add-form">
-      <label>Nom affiché<input name="name" required placeholder="ex : srv-web-01" autofocus></label>
-      <div style="font-weight:600;margin-bottom:6px">Système d'exploitation</div>
-      <div class="os-choice">
-        <label><input type="radio" name="os" value="debian" checked><span class="os-ico debian">◉</span><div><b>Debian</b><div class="small muted">Debian 13 (Trixie) — apt</div></div></label>
-        <label><input type="radio" name="os" value="windows"><span class="os-ico windows">⊞</span><div><b>Windows</b><div class="small muted">10 / 11 / Server — WU + winget</div></div></label>
-      </div>
+      <label>Nom affiché<input name="name" required maxlength="100" placeholder="srv-web-01"></label>
+      <div class="field-title">Système d'exploitation</div>
+      <div class="os-choice">${os('debian', 'Debian', '12, 13 et dérivées, par APT', true)}${os('windows', 'Windows', '10, 11, Server, par Windows Update et winget')}</div>
       <label>Groupe<select name="group_id">${groupOptions('')}</select></label>
-      <label>Notes<textarea name="notes" placeholder="Rôle, responsable, contraintes de redémarrage…"></textarea></label>
-    </form>`, { foot: '<button class="btn" data-close>Annuler</button><button class="btn primary" id="add-ok">Créer et générer la commande</button>' });
-  $('#add-ok', m.root).onclick = async () => {
-    const f = new FormData($('#add-form', m.root));
-    if (!f.get('name')) return toast('Nom requis', 'err');
+      <label>Notes<textarea name="notes" placeholder="Rôle, responsable, contraintes de redémarrage"></textarea></label>
+    </form>`, { foot: '<button class="btn" data-close>Annuler</button><button class="btn primary" id="add-ok" type="submit" form="add-form">Créer et générer la commande</button>' });
+  const f = $('#add-form', m.root);
+  f.name.focus();
+  f.onsubmit = async (ev) => {
+    ev.preventDefault();
+    const d = new FormData(f);
     const r = await run(() => api('POST', '/hosts', {
-      name: f.get('name'), os: f.get('os'), group_id: f.get('group_id') ? +f.get('group_id') : null, notes: f.get('notes'),
+      name: d.get('name'), os: d.get('os'), group_id: d.get('group_id') ? +d.get('group_id') : null, notes: d.get('notes'),
     }));
-    $('.modal-body', m.root).innerHTML = enrollView(r.host.name, r.host.os, r.enroll);
-    $('.modal-foot', m.root).innerHTML = `<a class="btn" href="#/hosts/${r.host.id}">Voir le host</a><button class="btn primary" id="done">Terminer</button>`;
-    $('#done', m.root).onclick = m.close;
-    $('.modal-foot a', m.root).onclick = m.close;
+    m.close();
+    enrollModal(r.host, r.enroll, onDone);
+    refreshCounts();
     if (onDone) onDone();
   };
 }
 
-const fmtBytes = (b) => (b >= 10 * 2 ** 30 ? `${Math.round(b / 2 ** 30)} Gio` : b >= 2 ** 30 ? `${(b / 2 ** 30).toFixed(1)} Gio` : `${Math.round(b / 2 ** 20)} Mio`);
-function diskList(h) {
+const fmtBytes = (b) => (b >= 10 * 2 ** 30 ? `${Math.round(b / 2 ** 30)} Gio` : b >= 2 ** 30 ? `${(b / 2 ** 30).toFixed(1).replace('.', ',')} Gio` : `${Math.round(b / 2 ** 20)} Mio`);
+function diskPanel(h) {
   const d = JSON.parse(h.disks || '[]');
-  if (!d.length) return '—';
-  return d.map((x) => {
+  return `<section class="panel"><h2>Espace disque</h2>${d.length ? d.map((x) => {
     const low = (h.disk_alerts || []).some((a) => a.startsWith(x.mount + ' :'));
-    return `<span class="${low ? 'pill warn nodot' : ''}"><span class="mono">${esc(x.mount)}</span> ${fmtBytes(x.free_bytes)} / ${fmtBytes(x.total_bytes)}</span>`;
-  }).join(' &nbsp; ');
+    return `<div class="disk ${low ? 'low' : ''}"><p><span class="mono">${esc(x.mount)}</span><span class="muted">${fmtBytes(x.free_bytes)} libres sur ${fmtBytes(x.total_bytes)}</span></p>
+      <em><i style="width:${x.total_bytes ? Math.round((1 - x.free_bytes / x.total_bytes) * 100) : 0}%"></i></em></div>`;
+  }).join('') : '<p class="muted">Pas encore relevé.</p>'}</section>`;
 }
 
 const failedUnits = (h) => JSON.parse(h.failed_units || '[]');
 function rebootCheck(h) {
   if (h.reboot_pending_since) return `lancé le ${fmtDate(h.reboot_pending_since)}, retour attendu`;
   const c = h.reboot_check ? JSON.parse(h.reboot_check) : null;
-  if (!c) return '—';
-  return `${fmtDate(c.boot_time)} <span class="muted small">vérifié en ${esc(c.minutes)} min, ${c.failed_units.length ? `${esc(c.failed_units.length)} service(s) en échec` : 'aucun service en échec'}</span>`;
+  if (!c) return 'aucun depuis Homeostat';
+  return `${fmtDate(c.boot_time)}, vérifié en ${esc(c.minutes)} min, ${c.failed_units.length ? `${plural(c.failed_units.length, 'service')} en échec` : 'aucun service en échec'}`;
+}
+function uptime(boot) {
+  if (!boot) return '—';
+  const h = Math.max(0, Math.floor((Date.now() - new Date(boot)) / 3600000));
+  return h < 1 ? 'moins d\'1 heure' : h < 48 ? plural(h, 'heure') : plural(Math.floor(h / 24), 'jour');
+}
+
+// Tout ce qui demande une action sur ce host.
+function hostProblems(h) {
+  const v = [];
+  if (h.status === 'pending') v.push(todo(false, '<b class="strong">Agent pas encore enrôlé</b>', 'Lancez la commande d\'installation sur la machine.'));
+  if (h.last_patch_status === 'failed') v.push(todo(true, `<a class="lk" href="#/jobs/${h.last_patch_id}">Dernier patch en échec</a>`, esc(h.last_patch_error || 'Voir le journal'), ago(h.last_patch_at)));
+  if (h.reboot_late) v.push(todo(true, '<b class="strong">Redémarrage non confirmé</b>', `${h.state === 'offline' ? 'La machine n\'est pas revenue' : 'La machine répond, mais n\'a pas redémarré'}${h.reboot_job_id ? ` (<a href="#/jobs/${esc(h.reboot_job_id)}">patch #${esc(h.reboot_job_id)}</a>)` : ''}`, ago(h.reboot_pending_since)));
+  if (h.update_error) v.push(todo(true, '<b class="strong">Liste des mises à jour non rafraîchie</b>', `${esc(h.update_error)}<br>La dernière liste connue reste affichée.`, ago(h.update_error_since)));
+  if (h.disk_alerts && h.disk_alerts.length) v.push(todo(false, '<b class="strong">Disque presque plein</b>', `Un patch risque d'échouer faute de place. ${h.disk_alerts.map(esc).join('<br>')}`));
+  if (failedUnits(h).length) v.push(todo(false, '<b class="strong">Services en échec</b>', `<span class="mono">${failedUnits(h).map(esc).join(', ')}</span>`));
+  JSON.parse(h.warnings || '[]').forEach((w) => v.push(todo(false, '<b class="strong">Avertissement de l\'agent</b>', esc(w))));
+  return v.length ? `<section class="panel flush">${v.join('')}</section>` : '';
+}
+
+const REBOOT = { never: 'jamais', if_required: 'si nécessaire', always: 'toujours' };
+const POLICY_FROM = { host: 'Politique propre à ce host', group: 'Politique du groupe', global: 'Politique globale' };
+function nextPatchPanel(h, p, source, next) {
+  const when = p.mode === 'manual' ? 'À la demande' : p.mode === 'instant' ? 'Dès qu\'une mise à jour est détectée' : next ? new Date(next).toLocaleString('fr-FR', { weekday: 'long', day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit' }) : '—';
+  const bans = blockedList(p.blocked).map((b) => BLOCK_LABEL[b] || b);
+  return `<section class="panel"><h2>Prochain patch</h2><div class="strong" style="font-size:16px">${esc(when[0].toUpperCase() + when.slice(1))}</div>
+    <p class="muted" style="margin:4px 0 0">${POLICY_FROM[source]}${source === 'group' && h.group_name ? ` ${esc(h.group_name)}` : ''} : ${p.update_scope === 'security' ? 'sécurité uniquement' : 'toutes les mises à jour'}, redémarrage ${REBOOT[p.reboot]}${p.mode === 'scheduled' ? `, fenêtre de ${esc(p.window_minutes)} min` : ''}${h.os === 'debian' && p.autoremove ? ', nettoyage après patch' : ''}.</p>
+    ${bans.length ? `<p class="small muted" style="margin:8px 0 0">Jamais installés : ${esc(bans.join(', ').toLowerCase())}</p>` : ''}
+    ${p.exclusions ? `<p class="small muted" style="margin:8px 0 0">Exclusions : <span class="mono">${esc(p.exclusions)}</span></p>` : ''}</section>`;
 }
 
 async function pageHost(id) {
   await loadGroups();
-  let tab = sessionStorage.getItem('hostTab') || 'updates';
+  const TABS = ['updates', 'system', 'network', 'packages', 'jobs', 'policy'];
+  let tab = sessionStorage.getItem('hostTab');
+  if (!TABS.includes(tab)) tab = 'updates';
+  let policyHtml = '';
   const render = async () => {
     const { host: h, policy, policy_source, next_run } = await api('GET', `/hosts/${id}`);
+    policyHtml = nextPatchPanel(h, policy, policy_source, next_run);
     const ips = JSON.parse(h.ip_addresses || '[]');
-    const warns = JSON.parse(h.warnings || '[]');
+    const op = can('operator'), active = h.status === 'active';
+    const btn = (act, icon, label, cls = '', title = '') => `<button class="btn ${cls}" data-act="${act}"${title ? ` title="${title}"` : ''}>${ico(icon, 's')}${label}</button>`;
+    const tabBtn = (k, icon, label, n = '') => `<button data-tab="${k}">${ico(icon, 's')}${label}${n !== '' ? ` <span>${n}</span>` : ''}</button>`;
+    // L'onglet affiché reste en place pendant que ses données se rechargent.
+    const kept = $('#tab') && $('#tab').dataset.tab === tab ? $('#tab').innerHTML : '';
+    const scroll = $('.tabs')?.scrollLeft || 0;
     main().innerHTML = `
-      <div class="page-head"><div><div class="small"><a href="#/hosts">← Hosts</a></div>
-        <h1>${esc(h.name)} ${statePill(h.state)}</h1><div class="sub muted">${osIcon(h.os)} · ${esc(h.os_name || 'inventaire non reçu')}</div></div>
-        <div class="actions">${can('operator') && h.status === 'active' ? `
-          <button class="btn" data-act="scan">Scanner</button>
-          <button class="btn primary" data-act="upgrade">Patcher maintenant</button>
-          <button class="btn danger" data-act="reboot">Redémarrer</button>
-          ${h.os === 'debian' ? '<button class="btn" data-act="repair" title="Aperçu puis réparation d\'un système de paquets cassé (dpkg --configure -a, apt-get -f install)">Réparer</button>' : ''}` : ''}
-          ${can('operator') ? `<button class="btn" id="regen">${h.status === 'pending' ? 'Commande d\'installation' : 'Réenrôler'}</button>
-          <button class="btn danger" id="del">Supprimer</button>` : ''}</div></div>
-      ${h.last_patch_status === 'failed' ? `<div class="alert error"><b>Dernier patch en échec</b> (${fmtDate(h.last_patch_at)}) : ${esc(h.last_patch_error || '')}</div>` : ''}
-      ${h.update_error ? `<div class="alert error"><b>Liste des mises à jour non rafraîchie depuis le ${fmtDate(h.update_error_since)}</b> — dernière liste connue affichée.<br>${esc(h.update_error)}</div>` : ''}
-      ${h.disk_alerts && h.disk_alerts.length ? `<div class="alert warn"><b>Disque presque plein</b> — un patch risque d'échouer faute de place :<br>${h.disk_alerts.map(esc).join('<br>')}</div>` : ''}
-      ${h.reboot_late ? `<div class="alert error"><b>Redémarrage non confirmé</b> — lancé le ${fmtDate(h.reboot_pending_since)}${h.reboot_job_id ? ` (job #${esc(h.reboot_job_id)})` : ''}, ${h.state === 'offline' ? 'la machine n\'est pas revenue' : 'la machine répond mais n\'a pas redémarré'}.</div>` : ''}
-      ${failedUnits(h).length ? `<div class="alert warn"><b>Service(s) en échec</b> : <span class="mono">${failedUnits(h).map(esc).join(', ')}</span></div>` : ''}
-      ${warns.length ? `<div class="alert warn">${warns.map(esc).join('<br>')}</div>` : ''}
-      ${h.status === 'pending' ? '<div class="alert warn">Agent pas encore enrôlé : exécutez la commande d\'installation sur la machine.</div>' : ''}
-      <div class="grid two">
-        <div class="panel"><dl class="dl">
-          <dt>Hostname</dt><dd>${esc(h.hostname || '—')}</dd>
-          <dt>Adresses IP</dt><dd class="mono">${esc(ips.join(', ') || '—')}</dd>
-          <dt>Version OS</dt><dd>${esc(h.os_version || '—')} <span class="muted">(${esc(h.arch || '')})</span></dd>
-          <dt>Noyau</dt><dd class="mono">${esc(h.kernel || '—')}</dd>
-          <dt>Agent</dt><dd>${esc(h.agent_version || '—')}</dd>
-          <dt>Dernier contact</dt><dd>${ago(h.last_seen)} <span class="muted small">${fmtDate(h.last_seen)}</span></dd>
-          <dt>Dernier inventaire</dt><dd>${fmtDate(h.last_inventory_at)}</dd>
-          <dt>Redémarrage requis</dt><dd>${h.reboot_required ? '<span class="pill warn">oui</span>' : 'non'}</dd>
-          <dt>Dernier redémarrage</dt><dd>${rebootCheck(h)}</dd>
-          <dt>Espace libre</dt><dd>${diskList(h)}</dd>
-          <dt>Groupe</dt><dd>${can('operator') ? `<select id="grp">${groupOptions(h.group_id)}</select>` : esc(h.group_name || '—')}</dd>
-        </dl></div>
-        <div class="panel"><h3>Politique de mise à jour</h3>
-          <p><b>${esc(policySummary(policy))}</b></p>
-          <p class="small muted">Source : ${policy_source === 'host' ? 'spécifique à ce host' : policy_source === 'group' ? 'héritée du groupe' : 'politique globale'}
-            ${next_run ? `<br>Prochaine exécution : <b>${fmtDate(next_run)}</b>` : ''}
-            <br>Redémarrage : ${{ never: 'jamais', if_required: 'si nécessaire', always: 'toujours' }[policy.reboot]}
-            ${h.os === 'debian' ? `<br>Nettoyage après patch : ${policy.autoremove ? 'oui (apt-get autoremove)' : 'non'}` : ''}
-            <br>Bannies : ${blockedList(policy.blocked).length ? blockedList(policy.blocked).map((b) => `<span class="pill nodot">${esc(BLOCK_LABEL[b] || b)}</span>`).join(' ') : '<span class="muted">aucune catégorie</span>'}
-            ${policy.exclusions ? `<br>Exclusions : <span class="mono">${esc(policy.exclusions)}</span>` : ''}</p>
-          <label>Notes<textarea id="notes" ${can('operator') ? '' : 'disabled'}>${esc(h.notes)}</textarea></label>
-        </div>
-      </div>
-      <div class="tabs">
-        <button data-tab="updates">Mises à jour (${h.pending_updates}${h.banned_updates ? ` + ${h.banned_updates} bannie${h.banned_updates > 1 ? 's' : ''}` : ''}${h.held_updates ? ` + ${h.held_updates} retenue${h.held_updates > 1 ? 's' : ''}` : ''})</button>
-        <button data-tab="packages">Applications installées (${h.package_count})</button>
-        <button data-tab="jobs">Historique</button>
-        <button data-tab="policy">Politique</button>
-      </div>
-      <div id="tab"></div>`;
+      <div class="page-head"><div><a class="back" href="#/hosts">${ico('arrow-left', 's')}Hosts</a><h1>${esc(h.name)}</h1>
+        <div class="pills">${h.state === 'error' ? statePill('online') : statePill(h.state)}
+          ${active && h.last_inventory_at ? (h.pending_updates ? pill(h.security_updates ? 'err' : 'warn', h.security_updates ? 'shield-alert' : 'package', `${h.pending_updates} mise${h.pending_updates > 1 ? 's' : ''} à jour${h.security_updates ? `, dont ${h.security_updates} de sécurité` : ''}`) : pill('ok', 'circle-check', 'À jour')) : ''}
+          ${h.reboot_required ? pill('warn', 'rotate-cw', 'Redémarrage requis') : ''}
+          ${h.last_patch_status === 'failed' ? pill('err', 'circle-x', 'Dernier patch en échec') : ''}
+          ${h.active_jobs ? pill('accent', 'clock', 'Opération en cours') : ''}</div></div>
+        <div class="actions">${op && active ? `${btn('scan', 'refresh-cw', 'Scanner')}${btn('reboot', 'rotate-cw', 'Redémarrer')}${h.os === 'debian' ? btn('repair', 'wrench', 'Réparer', '', 'Aperçu puis réparation d\'un système de paquets cassé') : ''}` : ''}
+          ${op ? `<button class="btn" id="regen">${ico('key-round', 's')}${active ? 'Réenrôler' : 'Commande d\'installation'}</button><button class="btn danger" id="del">${ico('trash-2', 's')}Supprimer</button>` : ''}
+          ${op && active ? btn('upgrade', 'play', 'Patcher', 'primary') : ''}</div></div>
+      <dl class="panel strip facts"><div><dt>Système</dt><dd>${h.os_name ? esc(h.os_name) : `${osFamily(h.os)}, inventaire non reçu`}</dd></div><div><dt>En marche depuis</dt><dd>${h.state === 'offline' ? 'hors ligne' : uptime(h.boot_time)}</dd></div>
+        <div><dt>Adresse IP</dt><dd>${esc(ips.find((x) => !x.includes(':')) || ips[0] || '—')}</dd></div><div><dt>Groupe</dt><dd>${h.group_id ? `<a href="#/groups/${h.group_id}">${esc(h.group_name)}</a>` : 'aucun'}</dd></div><div><dt>Dernier contact</dt><dd>${ago(h.last_seen)}</dd></div></dl>
+      ${hostProblems(h)}
+      <div class="tabs">${tabBtn('updates', 'package', 'Mises à jour', h.pending_updates)}${tabBtn('system', 'cpu', 'Système')}${tabBtn('network', 'network', 'Réseau')}${tabBtn('packages', 'hard-drive', 'Applications', h.package_count)}${tabBtn('jobs', 'history', 'Patchs')}${tabBtn('policy', 'calendar-clock', 'Politique')}</div>
+      <div id="tab" data-tab="${tab}">${kept}</div>`;
+    $('.tabs').scrollLeft = scroll;
     $$('.tabs button').forEach((b) => {
       b.classList.toggle('active', b.dataset.tab === tab);
-      b.onclick = () => { tab = b.dataset.tab; sessionStorage.setItem('hostTab', tab); $$('.tabs button').forEach((x) => x.classList.toggle('active', x === b)); renderTab(h); };
+      b.onclick = () => { tab = b.dataset.tab; sessionStorage.setItem('hostTab', tab); $('#tab').dataset.tab = tab; $$('.tabs button').forEach((x) => x.classList.toggle('active', x === b)); renderTab(h); };
     });
     $$('[data-act]').forEach((b) => (b.onclick = () => hostAction(h, b.dataset.act, render)));
-    if ($('#grp')) $('#grp').onchange = (e) => run(() => api('PATCH', `/hosts/${id}`, { group_id: e.target.value ? +e.target.value : null }), 'Groupe mis à jour').then(render);
-    if ($('#notes') && can('operator')) $('#notes').onchange = (e) => run(() => api('PATCH', `/hosts/${id}`, { notes: e.target.value }), 'Notes enregistrées');
     if ($('#del')) $('#del').onclick = async () => {
       if (!(await confirmBox('Supprimer le host', `Supprimer <b>${esc(h.name)}</b> ? Son certificat agent sera révoqué et son historique effacé.`))) return;
       await run(() => api('DELETE', `/hosts/${id}`), 'Host supprimé');
+      refreshCounts();
       location.hash = '#/hosts';
     };
     if ($('#regen')) $('#regen').onclick = async () => {
-      if (h.status === 'active' && !(await confirmBox('Réenrôler', 'Générer un nouveau jeton ? L\'agent actuel reste fonctionnel jusqu\'au réenrôlement (option --force).', false))) return;
-      const e = await run(() => api('POST', `/hosts/${id}/token`));
-      const m = modal('Commande d\'installation', enrollView(h.name, h.os, e), { wide: true });
-      void m;
+      if (active && !(await confirmBox('Réenrôler', 'Générer un nouveau jeton ? L\'agent actuel reste fonctionnel jusqu\'au réenrôlement (option --force).', false))) return;
+      enrollModal(h, await run(() => api('POST', `/hosts/${id}/token`)), render);
     };
-    renderTab(h);
+    await renderTab(h);
   };
 
   const renderTab = async (h) => {
     const el = $('#tab');
-    if (tab === 'updates') {
+    if (tab === 'system') {
+      el.innerHTML = `<div class="grid two"><section class="panel"><h2>Système</h2><dl class="dl">
+          <dt>Distribution</dt><dd>${osName(h)}</dd><dt>Version</dt><dd>${esc(h.os_version || '—')}${h.arch ? `, ${esc(h.arch)}` : ''}</dd>
+          <dt>${h.os === 'windows' ? 'Build' : 'Noyau en cours'}</dt><dd class="mono">${esc(h.kernel || '—')}</dd>
+          <dt>Démarrée le</dt><dd>${fmtDate(h.boot_time)}</dd><dt>Dernier redémarrage</dt><dd>${rebootCheck(h)}</dd>
+          <dt>Dernier inventaire</dt><dd>${fmtDate(h.last_inventory_at)}</dd>
+          <dt>Agent</dt><dd>${esc(h.agent_version || '—')}${h.cert_expires_at ? `, certificat valable jusqu'au ${new Date(h.cert_expires_at).toLocaleDateString('fr-FR')}` : ''}</dd></dl></section>
+        <div class="stack">${diskPanel(h)}<section class="panel"><h2>Classement</h2>
+          <label>Groupe${can('operator') ? `<select id="grp">${groupOptions(h.group_id)}</select>` : `<span class="muted">${esc(h.group_name || 'aucun')}</span>`}</label>
+          <label style="margin:0">Notes<textarea id="notes" ${can('operator') ? '' : 'disabled'}>${esc(h.notes)}</textarea></label></section></div></div>`;
+      if ($('#grp')) $('#grp').onchange = (e) => run(() => api('PATCH', `/hosts/${id}`, { group_id: e.target.value ? +e.target.value : null }), 'Groupe mis à jour').then(render);
+      if (can('operator')) $('#notes').onchange = (e) => run(() => api('PATCH', `/hosts/${id}`, { notes: e.target.value }), 'Notes enregistrées').then(() => { h.notes = e.target.value; });
+    } else if (tab === 'network') {
+      const ips = JSON.parse(h.ip_addresses || '[]');
+      el.innerHTML = `<section class="panel"><h2>Réseau</h2><dl class="dl"><dt>Nom d'hôte</dt><dd class="mono">${esc(h.hostname || '—')}</dd>
+        <dt>Adresses IP</dt><dd class="mono">${ips.map(esc).join('<br>') || '—'}</dd><dt>Dernier contact</dt><dd>${ago(h.last_seen)}, le ${fmtDate(h.last_seen)}</dd>
+        <dt>Enrôlé le</dt><dd>${fmtDate(h.enrolled_at)}</dd></dl></section>`;
+    } else if (tab === 'updates') {
       const [ups, bans] = await Promise.all([api('GET', `/hosts/${id}/updates`), api('GET', `/hosts/${id}/bans`)]);
       const op = can('operator');
       const banId = (u) => (u.source === 'windows_update' && u.kb ? u.kb.split(',')[0].trim() : u.id);
       const banOf = (u) => bans.find((b) => [u.id, u.name, ...(u.kb || '').split(',').map((k) => k.trim())].some((x) => x && x.toLowerCase() === b.pattern.toLowerCase()));
-      const cats = (u) => (u.categories || []).map((c) => `<span class="pill nodot small">${esc(c.label)}</span>`).join(' ');
-      el.innerHTML = `
-        ${op && ups.length ? '<div class="toolbar"><button class="btn primary small" id="inst-sel" disabled>Installer la sélection</button><span class="small muted">Les MAJ bannies ne sont jamais installées, même sélectionnées.</span></div>' : ''}
-        ${ups.length ? `<div class="panel flush"><div class="table-wrap"><table><thead><tr>${op ? '<th style="width:30px"><input type="checkbox" id="u-all"></th>' : ''}
-        <th>Mise à jour</th><th>Source</th><th>Version actuelle</th><th>Nouvelle version</th><th>Type</th>${op ? '<th></th>' : ''}</tr></thead><tbody>
-        ${ups.map((u) => { const own = banOf(u); return `<tr class="${u.banned ? 'banned' : ''}">${op ? `<td>${u.banned ? '' : `<input type="checkbox" class="u-sel" value="${esc(u.id)}">`}</td>` : ''}
-          <td><b>${esc(u.name)}</b>${u.kb ? ` <span class="muted small">${esc(u.kb)}</span>` : ''} ${cats(u)}
-            ${u.held ? '<div class="small"><span class="pill warn nodot">retenue sur la machine</span> <span class="muted">apt-mark hold : jamais installée par Homeostat (<code>apt-mark unhold</code> sur la machine pour la libérer)</span></div>'
-              : u.banned ? `<div class="small"><span class="pill err nodot">bannie</span> <span class="muted">${esc(u.banned)}</span></div>` : ''}</td>
-          <td>${SOURCE[u.source] || esc(u.source)}${u.origin ? `<div class="muted small">${esc(u.origin)}</div>` : ''}</td>
-          <td class="mono">${esc(u.current_version || '')}</td><td class="mono">${esc(u.new_version || '')}</td>
-          <td>${u.security ? `<span class="pill err">Sécurité${u.severity && u.source !== 'apt' ? ' · ' + esc(u.severity) : ''}</span>` : '<span class="pill">Standard</span>'}</td>
+      const cats = (u) => (u.categories || []).map((c) => `<span class="pill small">${esc(c.label)}</span>`).join(' ');
+      if (!el.isConnected || tab !== 'updates') return;
+      const apt = h.os === 'debian';
+      el.innerHTML = `<div class="grid wide"><div class="stack">
+        ${ups.length ? `<section class="panel flush">${op ? '<div class="panel-head" style="margin-bottom:10px"><span class="small muted">Cochez pour n\'installer qu\'une partie</span><button class="btn small" id="inst-sel" disabled>Installer la sélection</button></div>' : ''}
+        <div class="table-wrap"><table><thead><tr>${op ? '<th class="check"><input type="checkbox" id="u-all" aria-label="Tout sélectionner"></th>' : ''}
+        <th>${apt ? 'Paquet' : 'Mise à jour'}</th><th>Installée</th><th>Disponible</th><th></th>${op ? '<th></th>' : ''}</tr></thead><tbody>
+        ${ups.map((u) => { const own = banOf(u); return `<tr class="${u.banned ? 'banned' : ''}">${op ? `<td class="check">${u.banned ? '' : `<input type="checkbox" class="u-sel" value="${esc(u.id)}" aria-label="Sélectionner ${esc(u.name)}">`}</td>` : ''}
+          <td><b>${esc(u.name)}</b> ${cats(u)}<div class="small muted">${u.held ? '<code>apt-mark unhold</code> sur la machine pour le libérer'
+            : u.banned ? esc(u.banned) : [apt ? '' : SOURCE[u.source] || esc(u.source), esc(u.kb || ''), esc(u.origin || '')].filter(Boolean).join(', ')}</div></td>
+          <td class="mono ver muted">${esc(u.current_version || '')}</td><td class="mono ver">${esc(u.new_version || '')}</td>
+          <td>${u.held ? pill('', 'lock', 'Retenu sur la machine') : u.banned ? pill('', 'ban', 'Banni') : u.security ? pill('err', 'shield-alert', `Sécurité${u.severity && u.source !== 'apt' ? `, ${esc(u.severity)}` : ''}`) : ''}</td>
           ${op ? `<td class="num">${u.held ? '' : own ? `<button class="btn small" data-unban="${own.id}">Autoriser</button>`
             : u.banned ? '' : `<button class="btn small" data-ban="${esc(banId(u))}" data-name="${esc(u.name)}">Bannir</button>`}</td>` : ''}</tr>`; }).join('')}
-        </tbody></table></div></div>` : '<div class="panel empty">Aucune mise à jour en attente ✔</div>'}
-        <div class="panel" style="margin-top:16px"><h3>Bannissements propres à ce host</h3>
-          <p class="small muted">Nom ou Id de paquet, Id winget, ou KB ; <code>*</code> en fin = préfixe. S'ajoute aux catégories et exclusions de la politique (onglet Politique).</p>
-          ${bans.length ? `<table><thead><tr><th>Motif</th><th>Note</th><th>Par</th><th>Le</th>${op ? '<th></th>' : ''}</tr></thead><tbody>
-            ${bans.map((b) => `<tr><td class="mono">${esc(b.pattern)}</td><td class="small">${esc(b.note)}</td><td class="small">${esc(b.created_by)}</td>
-              <td class="small">${fmtDate(b.created_at)}</td>${op ? `<td class="num"><button class="btn small" data-unban="${b.id}">Retirer</button></td>` : ''}</tr>`).join('')}</tbody></table>`
-            : '<p class="muted">Aucun.</p>'}
-          ${op ? `<form id="ban-form" class="form-row" style="margin-top:10px"><label>Motif<input name="pattern" required maxlength="200" placeholder="ex : firefox*, Mozilla.Firefox, KB5034441"></label>
-            <label>Note<input name="note" maxlength="300" placeholder="raison (facultatif)"></label>
-            <div style="align-self:end"><button class="btn" type="submit">Bannir</button></div></form>` : ''}
-        </div>`;
+        </tbody></table></div></section>` : `<div class="panel empty">${h.last_inventory_at ? 'Aucune mise à jour en attente' : 'Inventaire pas encore reçu'}</div>`}
+        <section class="panel"><h2>Bannis sur ce host</h2>
+          <p class="small muted" style="margin-top:-6px">Nom ou identifiant de paquet, ou numéro de KB ; <code>*</code> à la fin pour un préfixe. S'ajoute à ce que la politique interdit déjà.</p>
+          ${bans.length ? `<table><thead><tr><th>Motif</th><th>Note</th><th>Par</th>${op ? '<th></th>' : ''}</tr></thead><tbody>
+            ${bans.map((b) => `<tr><td class="mono">${esc(b.pattern)}</td><td>${esc(b.note)}</td><td class="muted">${esc(b.created_by)}, ${fmtDate(b.created_at)}</td>
+              ${op ? `<td class="num"><button class="btn small" data-unban="${b.id}">Retirer</button></td>` : ''}</tr>`).join('')}</tbody></table>`
+            : op ? '' : '<p class="muted">Aucun.</p>'}
+          ${op ? `<form id="ban-form" class="ban-row"><label>Motif<input name="pattern" required maxlength="200" placeholder="${apt ? 'firefox*' : 'KB5034441'}"></label>
+            <label>Note<input name="note" maxlength="300" placeholder="Raison, facultatif"></label>
+            <button class="btn" type="submit">Bannir</button></form>` : ''}
+        </section></div><div class="stack">${diskPanel(h)}${policyHtml}</div></div>`;
       const ban = async (pattern, note) => { await run(() => api('POST', `/hosts/${id}/bans`, { pattern, note }), `« ${pattern} » banni sur ce host`); render(); };
       $$('[data-ban]', el).forEach((b) => (b.onclick = async () => {
         if (!(await confirmBox('Bannir la mise à jour', `Ne plus jamais installer <b>${esc(b.dataset.name)}</b> (<span class="mono">${esc(b.dataset.ban)}</span>) sur ce host ? Réversible à tout moment.`, false))) return;
@@ -581,24 +815,23 @@ async function pageHost(id) {
       if ($('#ban-form')) $('#ban-form').onsubmit = (e) => { e.preventDefault(); const f = e.target; ban(f.pattern.value.trim(), f.note.value.trim()); };
       const btn = $('#inst-sel');
       if (btn) {
-        const upd = () => { const n = $$('.u-sel:checked').length; btn.disabled = !n; btn.textContent = n ? `Installer la sélection (${n})` : 'Installer la sélection'; };
+        const upd = () => { const n = $$('.u-sel:checked').length; btn.disabled = !n; btn.textContent = n ? `Installer la sélection (${n})` : 'Installer la sélection'; btn.classList.toggle('primary', !!n); };
         $$('.u-sel').forEach((c) => c.addEventListener('change', upd));
         $('#u-all').onchange = (e) => { $$('.u-sel').forEach((c) => (c.checked = e.target.checked)); upd(); };
         btn.onclick = async () => {
           const only = $$('.u-sel:checked').map((c) => c.value);
-          await run(() => api('POST', `/hosts/${id}/actions`, { action: 'upgrade', only }), `Patch de ${only.length} élément(s) demandé`);
-          tab = 'jobs'; render();
+          await run(() => api('POST', `/hosts/${id}/actions`, { action: 'upgrade', only }), `Patch de ${plural(only.length, 'élément')} demandé`).then((r) => { if (r && r.job_id) location.hash = `#/jobs/${r.job_id}`; else render(); });
         };
       }
     } else if (tab === 'packages') {
-      el.innerHTML = `<div class="toolbar"><input type="search" id="p-q" placeholder="Filtrer les applications…">
+      el.innerHTML = `<div class="toolbar"><input type="search" id="p-q" placeholder="Filtrer les applications" aria-label="Filtrer">
         <select id="p-src"><option value="">Toutes sources</option>${h.os === 'windows' ? '<option value="registry">Registre</option>' : '<option value="apt">APT</option>'}</select></div>
         <div class="panel flush"><div class="table-wrap" id="p-list"></div></div>`;
       const load = async () => {
         const q = new URLSearchParams({ search: $('#p-q').value, source: $('#p-src').value });
         const ps = await api('GET', `/hosts/${id}/packages?${q}`);
         $('#p-list').innerHTML = ps.length ? `<table><thead><tr><th>Nom</th><th>Version</th><th>Éditeur / mainteneur</th><th>Arch.</th><th>Source</th></tr></thead><tbody>
-          ${ps.map((p) => `<tr><td><b>${esc(p.name)}</b>${p.user ? ` <span class="pill warn nodot small" title="Installée pour ce seul utilisateur : non mise à jour par Homeostat (winget tourne en SYSTEM)">utilisateur ${esc(p.user)}</span>` : ''}</td><td class="mono">${esc(p.version)}</td><td class="small muted">${esc(p.publisher || '')}</td>
+          ${ps.map((p) => `<tr><td><b>${esc(p.name)}</b>${p.user ? ` <span class="pill warn small" title="Installée pour ce seul utilisateur : non mise à jour par Homeostat (winget tourne en SYSTEM)">utilisateur ${esc(p.user)}</span>` : ''}</td><td class="mono">${esc(p.version)}</td><td class="small muted">${esc(p.publisher || '')}</td>
           <td class="small">${esc(p.arch || '')}</td><td class="small">${SOURCE[p.source] || esc(p.source)}</td></tr>`).join('')}</tbody></table>`
           : '<div class="empty">Aucune application (inventaire non reçu ?)</div>';
       };
@@ -624,7 +857,9 @@ async function pageHost(id) {
     }
   };
   await render();
-  autoRefresh(async () => { if (tab !== 'policy' && tab !== 'packages') await render(); }, 20000);
+  // Ne jamais effacer une sélection ou une saisie en cours.
+  const busy = () => $('.u-sel:checked') || /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName || '');
+  autoRefresh(async () => { if (tab !== 'policy' && tab !== 'packages' && !busy()) await render(); }, 20000);
 }
 
 async function hostAction(h, act, after) {
@@ -636,7 +871,7 @@ async function hostAction(h, act, after) {
   }
   if (act === 'upgrade') {
     const m = modal(`Patcher ${h.name}`, `
-      <p>Les mises à jour seront appliquées immédiatement selon les options ci-dessous (par défaut celles de la politique).</p>
+      <p style="margin-top:0">Le patch démarre tout de suite. Sans choix ci-dessous, la politique du host s'applique.</p>
       <label>Portée<select id="a-scope"><option value="">Selon la politique</option><option value="all">Toutes les mises à jour</option><option value="security">Sécurité uniquement</option></select></label>
       <label>Redémarrage<select id="a-reboot"><option value="">Selon la politique</option><option value="never">Jamais</option><option value="if_required">Si nécessaire</option><option value="always">Toujours</option></select></label>`,
     { foot: '<button class="btn" data-close>Annuler</button><button class="btn primary" id="a-ok">Lancer le patch</button>' });
@@ -644,8 +879,9 @@ async function hostAction(h, act, after) {
       const body = { action: 'upgrade' };
       if ($('#a-scope', m.root).value) body.scope = $('#a-scope', m.root).value;
       if ($('#a-reboot', m.root).value) body.reboot = $('#a-reboot', m.root).value;
-      await run(() => api('POST', `/hosts/${h.id}/actions`, body), 'Patch demandé');
-      m.close(); after();
+      const r = await run(() => api('POST', `/hosts/${h.id}/actions`, body), 'Patch demandé');
+      m.close();
+      if (r && r.job_id) location.hash = `#/jobs/${r.job_id}`; else after();
     };
     return;
   }
@@ -667,11 +903,11 @@ function policyEditor(el, p, { save, reset, os, after }) {
     .filter(([k]) => !os || (os === 'debian' ? k === 'apt' : k !== 'apt'));
   const ro = !can('operator');
   el.innerHTML = `<form class="pol-form">
-    <div style="font-weight:600;margin-bottom:6px">Déclenchement des mises à jour</div>
+    <div class="field-title">Déclenchement des mises à jour</div>
     <div class="seg">${Object.entries(MODE).map(([k, v]) => `<label><input type="radio" name="mode" value="${k}" ${p.mode === k ? 'checked' : ''}>${v}</label>`).join('')}</div>
     <p class="small muted mode-help"></p>
     <div class="sched">
-      <div style="font-weight:600;margin-bottom:6px">Jours</div>
+      <div class="field-title">Jours</div>
       <div class="checks">${DAYS.map((d, i) => `<label class="inline"><input type="checkbox" name="day" value="${i + 1}" ${days.includes(i + 1) ? 'checked' : ''}>${d}</label>`).join('')}</div>
       <div class="form-row"><label>Heure<input type="time" name="time" value="${esc(p.time)}"></label>
         <label>Fuseau horaire<input name="timezone" list="tzlist" value="${esc(p.timezone)}"></label>
@@ -687,13 +923,13 @@ function policyEditor(el, p, { save, reset, os, after }) {
         <option value="always" ${p.reboot === 'always' ? 'selected' : ''}>Toujours</option></select></label>
       <label>Scan d'inventaire (minutes)<input type="number" name="scan_interval" min="5" max="10080" value="${p.scan_interval}"></label>
     </div>
-    ${os === 'windows' ? '' : `<label class="inline"><input type="checkbox" name="autoremove" ${p.autoremove ? 'checked' : ''}><span>Nettoyer après un patch réussi
+    ${os === 'windows' ? '' : `<label class="inline" style="align-items:flex-start;margin-bottom:14px"><input type="checkbox" name="autoremove" style="margin-top:2px" ${p.autoremove ? 'checked' : ''}><span>Nettoyer après un patch réussi
       <br><span class="muted small">Debian : <code>apt-get autoremove</code> supprime les paquets devenus inutiles, dont les anciens noyaux (le noyau en cours et le plus récent sont toujours gardés).</span></span></label>`}
-    <div style="font-weight:600;margin-bottom:6px">Sources concernées <span class="muted small">(aucune cochée = toutes)</span></div>
+    <div class="field-title">Sources concernées <span class="muted small">(aucune cochée = toutes)</span></div>
     <div class="checks">${srcOpts.map(([k, v]) => `<label class="inline"><input type="checkbox" name="src" value="${k}" ${srcs.includes(k) ? 'checked' : ''}>${v}</label>`).join('')}</div>
-    <div style="font-weight:600;margin-bottom:6px">Catégories bannies <span class="muted small">(jamais installées, même en sélection manuelle)</span></div>
+    <div class="field-title">Catégories bannies <span class="muted small">(jamais installées, même en sélection manuelle)</span></div>
     <div class="checks block-checks">${BLOCK.filter(([, , , o]) => !os || !o || o === os).map(([k, l, d]) => `<label class="inline"><input type="checkbox" name="blk" value="${k}" ${blocked.includes(k) ? 'checked' : ''}><span>${l}<br><span class="muted small">${esc(d)}</span></span></label>`).join('')}</div>
-    <label>Exclusions <span class="muted small" style="font-weight:400">— une par ligne ou séparées par des virgules ; <code>*</code> en fin = préfixe (ex : <code>linux-image*</code>, <code>KB5034441</code>, <code>Mozilla.Firefox</code>)</span>
+    <label>Exclusions <span class="muted small" style="font-weight:400">Une par ligne ou séparées par des virgules ; <code>*</code> en fin = préfixe (ex : <code>linux-image*</code>, <code>KB5034441</code>, <code>Mozilla.Firefox</code>)</span>
       <textarea name="exclusions">${esc(p.exclusions)}</textarea></label>
     ${ro ? '' : `<div class="actions"><button class="btn primary" type="submit">Enregistrer</button>${reset ? '<button class="btn" type="button" id="pol-reset">Revenir à l\'héritage</button>' : ''}</div>`}
   </form>`;
@@ -741,7 +977,7 @@ async function pageGroups() {
   const groups = await loadGroups();
   main().innerHTML = `
     <div class="page-head"><div><h1>Groupes</h1><div class="sub muted">Regroupez les hosts pour leur appliquer une politique commune</div></div>
-      <div class="actions">${can('operator') ? '<button class="btn primary" id="add-group">+ Nouveau groupe</button>' : ''}</div></div>
+      <div class="actions">${can('operator') ? '<button class="btn primary" id="add-group">Nouveau groupe</button>' : ''}</div></div>
     <div class="panel flush">${groups.length ? `<table><thead><tr><th>Nom</th><th>Description</th><th class="num">Hosts</th><th>Politique</th></tr></thead><tbody>
       ${groups.map((g) => `<tr class="clickable" data-href="#/groups/${g.id}"><td><b>${esc(g.name)}</b></td><td class="muted">${esc(g.description)}</td>
         <td class="num">${g.host_count}</td><td>${g.policy_mode ? `<span class="pill accent">${MODE[g.policy_mode]}</span>` : '<span class="muted">héritée (globale)</span>'}</td></tr>`).join('')}
@@ -774,15 +1010,15 @@ async function pageGroup(id) {
   const own = await api('GET', `/policies/group/${id}`);
   const global = await api('GET', '/policies/global/0');
   main().innerHTML = `
-    <div class="page-head"><div><div class="small"><a href="#/groups">← Groupes</a></div><h1>${esc(g.name)}</h1><div class="sub muted">${esc(g.description)}</div></div>
+    <div class="page-head"><div><a class="back" href="#/groups">${ico('arrow-left', 's')}Groupes</a><h1>${esc(g.name)}</h1><div class="sub muted">${esc(g.description)}</div></div>
       <div class="actions">${can('operator') ? `<button class="btn" data-gact="scan">Scanner tout</button><button class="btn primary" data-gact="upgrade">Patcher tout</button>
         <button class="btn" id="g-edit">Modifier</button><button class="btn danger" id="g-del">Supprimer</button>` : ''}</div></div>
     <div class="grid two">
       <div class="panel"><h2>Politique du groupe</h2>${own ? '' : '<div class="alert">Le groupe hérite actuellement de la politique <b>globale</b>. Enregistrer crée une politique de groupe.</div>'}
         <div id="pol"></div></div>
       <div class="panel flush"><h2>Membres (${hosts.length})</h2>${hosts.length ? `<table><tbody>${hosts.map((h) => `
-        <tr class="clickable" data-href="#/hosts/${h.id}"><td>${osIcon(h.os)}</td><td><b>${esc(h.name)}</b></td><td>${statePill(h.state)}</td>
-        <td class="num">${h.pending_updates ? `<span class="badge warn">${h.pending_updates}</span>` : ''}</td></tr>`).join('')}</tbody></table>`
+        <tr class="clickable" data-href="#/hosts/${h.id}"><td>${hostLink(h.id, h.name)}</td><td class="muted">${osName(h)}</td><td>${statePill(h.state)}</td>
+        <td class="num nowrap">${h.pending_updates ? `${h.pending_updates} MAJ` : ''}</td></tr>`).join('')}</tbody></table>`
         : '<div class="empty">Aucun membre. Affectez des hosts depuis leur fiche.</div>'}</div>
     </div>`;
   bindRows();
@@ -799,9 +1035,9 @@ async function pageGroup(id) {
   };
   $$('[data-gact]').forEach((b) => (b.onclick = async () => {
     const action = b.dataset.gact;
-    if (action === 'upgrade' && !(await confirmBox('Patcher le groupe', `Appliquer les mises à jour sur les ${hosts.length} host(s) du groupe ?`, false))) return;
+    if (action === 'upgrade' && !(await confirmBox('Patcher le groupe', `Appliquer les mises à jour sur ${plural(hosts.length, 'host')} du groupe ?`, false))) return;
     const r = await run(() => api('POST', '/hosts/bulk', { group_id: +id, action }));
-    toast(`${r.created.length} job(s) créé(s)${r.skipped.length ? `, ${r.skipped.length} ignoré(s)` : ''}`, 'ok');
+    toast(`${plural(r.created.length, 'opération')} en file${r.skipped.length ? `, ${plural(r.skipped.length, 'host')} déjà au travail ou injoignable${r.skipped.length > 1 ? 's' : ''}` : ''}`, 'ok');
   }));
 }
 
@@ -817,7 +1053,7 @@ async function pagePolicies() {
       <div class="panel"><h2>Politique globale (par défaut)</h2><div id="pol"></div></div>
       <div class="panel flush"><h2>Politiques spécifiques</h2>${overrides.length ? `<table><thead><tr><th>Cible</th><th>Règle</th><th>Prochaine exécution</th></tr></thead><tbody>
         ${overrides.map((o) => `<tr class="clickable" data-href="${o.policy.scope === 'group' ? '#/groups/' : '#/hosts/'}${esc(o.policy.scope_id)}">
-          <td><span class="pill nodot ${o.policy.scope === 'group' ? 'accent' : ''}">${o.policy.scope === 'group' ? 'Groupe' : 'Host'}</span> <b>${esc(o.label || '?')}</b></td>
+          <td><span class="pill ${o.policy.scope === 'group' ? 'accent' : ''}">${o.policy.scope === 'group' ? 'Groupe' : 'Host'}</span> <b>${esc(o.label || '?')}</b></td>
           <td class="small">${esc(policySummary(o.policy))}</td><td class="small">${o.next_run ? fmtDate(o.next_run) : '—'}</td></tr>`).join('')}
         </tbody></table>` : '<div class="empty">Aucune politique spécifique : tous les hosts suivent la politique globale.</div>'}</div>
     </div>`;
@@ -829,9 +1065,10 @@ async function pagePolicies() {
 // Logiciels
 // ---------------------------------------------------------------------------
 async function pageSoftware() {
+  const params = new URLSearchParams(location.hash.split('?')[1] || '');
   main().innerHTML = `
-    <div class="page-head"><div><h1>Logiciels</h1><div class="sub muted">Inventaire transverse : quelles versions sont installées, et où</div></div></div>
-    <div class="toolbar"><input type="search" id="s-q" placeholder="Rechercher un logiciel ou paquet (ex : openssl, Firefox)…"></div>
+    <div class="page-head"><div><h1>Logiciels</h1><div class="sub muted">Versions installées sur tout le parc ; cliquez pour voir où</div></div></div>
+    <div class="toolbar"><input type="search" id="s-q" placeholder="Filtrer par nom, openssl par exemple" aria-label="Filtrer" value="${esc(params.get('q') || '')}"></div>
     <div class="panel flush"><div class="table-wrap" id="s-list"></div></div>`;
   const load = async () => {
     const rows = await api('GET', '/software?q=' + encodeURIComponent($('#s-q').value));
@@ -843,7 +1080,7 @@ async function pageSoftware() {
       const r = rows[+tr.dataset.i];
       const hs = await api('GET', `/software?name=${encodeURIComponent(r.name)}&source=${r.source}`);
       modal(r.name, `<table><thead><tr><th>Host</th><th>OS</th><th>Version</th></tr></thead><tbody>${hs.map((h) => `
-        <tr><td><a href="#/hosts/${esc(h.host_id)}" data-close>${esc(h.host_name)}</a></td><td>${osIcon(h.os)}</td><td class="mono">${esc(h.version)}</td></tr>`).join('')}</tbody></table>`, { wide: true });
+        <tr><td><a href="#/hosts/${esc(h.host_id)}" data-close>${esc(h.host_name)}</a></td><td>${osFamily(h.os)}</td><td class="mono">${esc(h.version)}</td></tr>`).join('')}</tbody></table>`, { wide: true });
     }));
   };
   let deb;
@@ -855,29 +1092,40 @@ async function pageSoftware() {
 // Jobs
 // ---------------------------------------------------------------------------
 function jobsTable(jobs, withHost = true) {
-  return jobs.length ? `<div class="panel flush"><div class="table-wrap"><table><thead><tr><th>#</th>${withHost ? '<th>Host</th>' : ''}<th>Type</th><th>Déclencheur</th>
-    <th>Statut</th><th class="num">Appliquées</th><th>Créé</th><th>Terminé</th></tr></thead><tbody>
-    ${jobs.map((j) => `<tr class="clickable" data-job="${j.id}"><td class="muted">${j.id}</td>${withHost ? `<td><b>${esc(j.host_name)}</b></td>` : ''}
-      <td>${KIND[j.kind]}</td><td class="small">${TRIGGER[j.trigger] || j.trigger}<div class="muted">${esc(j.requested_by)}</div></td>
-      <td>${jobPill(j.status)}${j.error ? `<div class="small muted" style="max-width:340px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="${esc(j.error)}">${esc(j.error)}</div>` : ''}</td>
-      <td class="num">${j.applied_count || ''}${j.failed_count ? ` <span class="badge err">${j.failed_count}</span>` : ''}</td>
-      <td class="small">${fmtDate(j.created_at)}</td><td class="small">${fmtDate(j.finished_at)}</td></tr>`).join('')}
-    </tbody></table></div></div>` : '<div class="panel empty">Aucun job</div>';
+  return jobs.length ? `<div class="panel flush"><div class="table-wrap"><table><thead><tr><th>#</th>${withHost ? '<th>Host</th>' : ''}<th>Opération</th><th>Déclenché</th>
+    <th>Résultat</th><th class="num">MAJ</th><th>Quand</th><th>Durée</th></tr></thead><tbody>
+    ${jobs.map((j) => `<tr class="clickable" data-job="${j.id}"><td><a class="${withHost ? 'muted' : 'lk'}" href="#/jobs/${j.id}">${j.id}</a></td>${withHost ? `<td><a class="lk" href="#/jobs/${j.id}">${esc(j.host_name)}</a></td>` : ''}
+      <td>${KIND[j.kind]}</td><td class="muted">${TRIGGER[j.trigger] || j.trigger}${j.requested_by && j.requested_by !== 'system' ? `, ${esc(j.requested_by)}` : ''}</td>
+      <td>${jobPill(j.status, j.progress)}${j.error ? `<div class="small muted clip" title="${esc(j.error)}">${esc(j.error)}</div>` : ''}</td>
+      <td class="num">${j.progress ? j.progress[0] : j.applied_count || ''}${j.failed_count ? ` ${pill('err', '', j.failed_count, 'en échec')}` : ''}</td>
+      <td class="nowrap" title="${fmtDate(j.finished_at || j.created_at)}">${ago(j.finished_at || j.started_at || j.created_at)}</td><td class="muted nowrap">${j.finished_at && j.started_at ? duration(j.started_at, j.finished_at) : ''}</td></tr>`).join('')}
+    </tbody></table></div></div>` : '<div class="panel empty">Aucune opération</div>';
 }
 function bindJobRows(root) {
-  $$('tr[data-job]', root).forEach((tr) => (tr.onclick = () => (location.hash = `#/jobs/${tr.dataset.job}`)));
+  $$('tr[data-job]', root).forEach((tr) => (tr.onclick = (e) => { if (!e.target.closest('a')) location.hash = `#/jobs/${tr.dataset.job}`; }));
+}
+function duration(a, b) {
+  const s = Math.max(0, Math.round((new Date(b) - new Date(a)) / 1000));
+  if (s < 60) return `${s} s`;
+  if (s < 3600) return `${Math.floor(s / 60)} min${s % 60 ? ` ${s % 60} s` : ''}`;
+  return `${Math.floor(s / 3600)} h ${String(Math.round((s % 3600) / 60)).padStart(2, '0')}`;
 }
 
 async function pageJobs() {
+  const params = new URLSearchParams(location.hash.split('?')[1] || '');
   main().innerHTML = `
-    <div class="page-head"><div><h1>Jobs</h1><div class="sub muted">Historique des scans, patchs et redémarrages</div></div></div>
+    <div class="page-head"><div><h1>Patchs</h1><div class="sub muted">Patchs, scans, redémarrages et réparations, du plus récent au plus ancien</div></div></div>
     <div class="toolbar">
-      <select id="j-status"><option value="">Tous statuts</option>${Object.entries(JOB_STATUS).map(([k, [, l]]) => `<option value="${k}">${l}</option>`).join('')}</select>
-      <select id="j-kind"><option value="">Tous types</option><option value="upgrade">Patch</option><option value="scan">Scan</option><option value="reboot">Redémarrage</option><option value="repair">Réparation</option></select>
+      <select id="j-kind" aria-label="Opération"><option value="">Toutes les opérations</option><option value="upgrade">Patchs</option><option value="scan">Scans</option><option value="reboot">Redémarrages</option><option value="repair">Réparations</option></select>
+      <select id="j-status" aria-label="Résultat"><option value="">Tous les résultats</option>${Object.entries(JOB_STATUS).map(([k, [, , l]]) => `<option value="${k}">${l}</option>`).join('')}</select>
     </div><div id="j-list"></div>`;
+  if (params.get('kind')) $('#j-kind').value = params.get('kind');
   const load = async () => {
     const q = new URLSearchParams({ status: $('#j-status').value, kind: $('#j-kind').value, limit: 300 });
-    $('#j-list').innerHTML = jobsTable(await api('GET', '/jobs?' + q));
+    const html = jobsTable(await api('GET', '/jobs?' + q));
+    const top = $('#j-list .table-wrap')?.scrollTop || 0;
+    $('#j-list').innerHTML = html;
+    if (top) $('#j-list .table-wrap').scrollTop = top;
     bindJobRows($('#j-list'));
   };
   $('#j-status').onchange = load;
@@ -886,50 +1134,176 @@ async function pageJobs() {
   autoRefresh(load, 10000);
 }
 
-async function pageJob(id) {
-  const render = async () => {
-    const j = await api('GET', `/jobs/${id}`);
-    const p = j.params || {};
-    main().innerHTML = `
-      <div class="page-head"><div><div class="small"><a href="#/jobs">← Jobs</a> · <a href="#/hosts/${esc(j.host_id)}">${esc(j.host_name)}</a></div>
-        <h1>Job #${j.id} — ${KIND[j.kind]} ${jobPill(j.status)}</h1></div>
-        <div class="actions">${can('operator') && ['queued', 'sent'].includes(j.status) ? '<button class="btn danger" id="cancel">Annuler</button>' : ''}
-          ${can('operator') && j.status === 'running' ? '<button class="btn danger" id="abandon">Abandonner</button>' : ''}
-          ${can('operator') && j.kind === 'repair' && !p.apply && j.status === 'success' ? '<button class="btn primary" id="repair-apply">Appliquer cette réparation</button>' : ''}</div></div>
-      <div class="grid half"><div class="panel"><dl class="dl">
-        <dt>Host</dt><dd><a href="#/hosts/${esc(j.host_id)}">${esc(j.host_name)}</a></dd>
-        <dt>Déclencheur</dt><dd>${TRIGGER[j.trigger] || j.trigger} (${esc(j.requested_by)})</dd>
-        <dt>Créé</dt><dd>${fmtDate(j.created_at)}</dd><dt>Démarré</dt><dd>${fmtDate(j.started_at)}</dd><dt>Terminé</dt><dd>${fmtDate(j.finished_at)}</dd>
-        ${j.kind === 'upgrade' ? `<dt>Portée</dt><dd>${p.scope === 'security' ? 'Sécurité uniquement' : 'Toutes'}</dd>
-          <dt>Redémarrage</dt><dd>${{ never: 'Jamais', if_required: 'Si nécessaire', always: 'Toujours' }[p.reboot] || '—'}</dd>
-          ${p.only && p.only.length ? `<dt>Sélection</dt><dd class="mono small">${esc(p.only.join(', '))}</dd>` : ''}
-          ${p.blocked && p.blocked.length ? `<dt>Catégories bannies</dt><dd class="small">${esc(p.blocked.map((b) => BLOCK_LABEL[b] || b).join(', '))}</dd>` : ''}
-          ${p.exclusions && p.exclusions.length ? `<dt>Exclusions</dt><dd class="mono small">${esc(p.exclusions.join(', '))}</dd>` : ''}` : ''}
-        ${j.kind === 'repair' ? `<dt>Mode</dt><dd>${p.apply ? 'Application' : 'Aperçu (aucune modification)'}</dd>
-          <dt>Suppressions</dt><dd class="mono small">${(j.removed || []).length ? `<span style="color:var(--err)">${esc(j.removed.join(', '))}</span>` : 'aucune'}</dd>` : ''}
-        ${j.not_after ? `<dt>Fenêtre jusqu'à</dt><dd>${fmtDate(j.not_after)}</dd>` : ''}
-        ${j.error ? `<dt>Erreur</dt><dd class="small" style="color:var(--err)">${esc(j.error)}</dd>` : ''}
-      </dl></div>
-      <div class="panel"><h3>Mises à jour appliquées (${(j.applied || []).length})</h3>${(j.applied || []).length
-        ? `<ul class="list-plain mono small">${j.applied.map((a) => `<li>${esc(a)}</li>`).join('')}</ul>` : '<p class="muted">—</p>'}</div></div>
-      <div class="panel" style="margin-top:16px"><h2>Journal d'exécution</h2><pre class="log">${esc(j.output || (['queued', 'sent', 'running'].includes(j.status) ? 'En attente du résultat de l\'agent…' : '(vide)'))}</pre></div>`;
-    if ($('#cancel')) $('#cancel').onclick = async () => { await run(() => api('POST', `/jobs/${id}/cancel`), 'Job annulé'); render(); };
-    if ($('#abandon')) $('#abandon').onclick = async () => {
-      if (!(await confirmBox('Abandonner le job', 'Le job passera en échec et un nouveau patch sera possible. <b>L\'agent peut encore être en train de patcher</b> : vérifiez l\'état de la machine (inventaire, « Réparer »).'))) return;
-      await run(() => api('POST', `/jobs/${id}/cancel`), 'Job abandonné'); render();
-    };
-    if ($('#repair-apply')) $('#repair-apply').onclick = async () => {
-      const rm = j.removed || [];
-      if (!(await confirmBox('Appliquer la réparation', `Exécuter <span class="mono">dpkg --configure -a</span> puis <span class="mono">apt-get -f install</span> sur <b>${esc(j.host_name)}</b> ?`
-        + (rm.length ? `<br><br><b style="color:var(--err)">${rm.length} paquet(s) seront SUPPRIMÉS</b> : <span class="mono">${esc(rm.join(', '))}</span>` : '<br><br>Aucun paquet ne sera supprimé.')
-        + '<br>Si la réparation réelle devait supprimer d\'autres paquets, l\'agent refusera.'))) return;
-      const r = await run(() => api('POST', `/hosts/${j.host_id}/actions`, { action: 'repair', apply: true, from_job: j.id }), 'Réparation lancée');
-      if (r && r.job_id) location.hash = `#/jobs/${r.job_id}`;
-    };
-    return j;
+// Étapes d'un patch : celles relevées par l'agent, puis celles à venir.
+const STEP_LABEL = { refresh: 'Recherche', download: 'Téléchargement', install: 'Installation', cleanup: 'Nettoyage' };
+function stepsBar(j, live, now, log) {
+  const steps = (live ? live.steps : j.steps) || [];
+  if (j.kind !== 'upgrade' || (!steps.length && j.status !== 'running') || (j.status === 'running' && !live)) return '';
+  const p = j.params || {};
+  const cell = (cls, title, text) => `<div class="${cls}"><b>${title}</b><small>${text}</small></div>`;
+  const cells = [];
+  steps.forEach((s, i) => {
+    const lastOne = i === steps.length - 1;
+    const end = lastOne ? j.finished_at : steps[i + 1].at;
+    const current = lastOne && j.status === 'running';
+    const cls = current ? 'now' : lastOne && j.status === 'failed' ? 'bad' : 'ok';
+    let text = duration(s.at, end || now);
+    const got = s.step === 'download' && log.match(/^Fetched (\S+) ([kMG]?)B in /m);
+    if (got && !current) text = `${got[1].replace('.', ',')} ${got[2]}o, ${text}`;
+    if (s.step === 'install' && current && live.total) text = `${live.done} sur ${live.total}, ${text}`;
+    if (s.step === 'install' && !current && (j.applied || []).length) text = `${plural(j.applied.length, 'mise')} à jour, ${text}`;
+    cells.push(cell(cls, STEP_LABEL[s.step] || esc(s.step), text));
+  });
+  if (j.status === 'running') {
+    // Une étape trop brève pour être relevée n'est pas annoncée après coup.
+    const all = ['refresh', 'download', 'install', ...(p.autoremove && j.host_os === 'debian' ? ['cleanup'] : [])];
+    const last = Math.max(-1, ...steps.map((x) => all.indexOf(x.step)));
+    all.slice(last + 1).forEach((x) => cells.push(cell('', STEP_LABEL[x], 'à venir')));
+    if (p.reboot && p.reboot !== 'never') cells.push(cell('', 'Redémarrage', p.reboot === 'always' ? 'à venir' : 'si nécessaire'));
+  }
+  const r = j.reboot;
+  if (r) {
+    if (r.state === 'done') cells.push(cell(r.new_failed_units.length ? 'late' : 'ok', 'Redémarrage', `revenue en ${r.minutes} min, ${r.failed_units.length ? `${plural(r.failed_units.length, 'service')} en échec` : 'services en ordre'}`));
+    else cells.push(cell(r.state === 'late' ? 'bad' : 'now', 'Redémarrage', r.state === 'late' ? 'pas confirmé dans le délai' : 'retour de la machine attendu'));
+  }
+  return `<div class="steps">${cells.join('')}</div>`;
+}
+
+// Journal affiché ligne par ligne ; seule la fin change pendant un patch.
+function logLine(l) {
+  const cls = l.startsWith('$ ') ? 'k' : /^ERREUR|^E: |^dpkg: error/.test(l) ? 'e' : /^AVERTISSEMENT|^W: /.test(l) ? 'w' : /^Résultat|mise\(s\) à jour éligible/.test(l) ? 'o' : '';
+  return cls ? `<span class="${cls}">${esc(l)}</span>` : esc(l);
+}
+function logView(pre) {
+  let rest = '';
+  pre.innerHTML = '<span></span><span></span>';
+  const [done, tail] = pre.children;
+  return {
+    reset() { rest = ''; done.textContent = ''; tail.textContent = ''; },
+    add(text) {
+      const follow = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 40;
+      const all = rest + text;
+      const cut = all.lastIndexOf('\n') + 1;
+      if (cut) done.insertAdjacentHTML('beforeend', all.slice(0, cut - 1).split('\n').map(logLine).join('\n') + '\n');
+      rest = all.slice(cut);
+      tail.textContent = rest;
+      if (follow) pre.scrollTop = pre.scrollHeight;
+    },
+    text: () => done.textContent + rest,
   };
-  const j = await render();
-  if (['queued', 'sent', 'running'].includes(j.status)) autoRefresh(render, 5000);
+}
+
+async function pageJob(id) {
+  const hash = S.route;
+  const j = await api('GET', `/jobs/${id}`);
+  const p = j.params || {};
+  const active = ['queued', 'sent', 'running'].includes(j.status);
+  const op = can('operator');
+  const by = j.trigger === 'manual' ? `Lancé par ${esc(j.requested_by)}` : { instant: 'Déclenché à la détection d\'une mise à jour', schedule: 'Lancé par la planification', system: 'Lancé par Homeostat' }[j.trigger] || '';
+  const facts = [];
+  if (j.kind === 'upgrade') {
+    facts.push(['Portée', p.scope === 'security' ? 'Sécurité uniquement' : 'Toutes les mises à jour'], ['Redémarrage', REBOOT[p.reboot] || '—']);
+    if (p.only && p.only.length) facts.push(['Sélection', `<span class="mono">${esc(p.only.join(', '))}</span>`]);
+    if (p.blocked && p.blocked.length) facts.push(['Jamais installés', esc(p.blocked.map((b) => BLOCK_LABEL[b] || b).join(', '))]);
+    if (p.exclusions && p.exclusions.length) facts.push(['Exclusions', `<span class="mono">${esc(p.exclusions.join(', '))}</span>`]);
+  }
+  if (j.kind === 'repair') facts.push(['Mode', p.apply ? 'Application' : 'Aperçu, aucune modification']);
+  if (j.not_after) facts.push(['Fenêtre jusqu\'à', fmtDate(j.not_after)]);
+  if (j.started_at) facts.push(['Démarré', fmtDate(j.started_at)]);
+  if (j.finished_at) facts.push(['Terminé', `${fmtDate(j.finished_at)}${j.started_at ? `, en ${duration(j.started_at, j.finished_at)}` : ''}`]);
+  const list = (title, items, cls = '') => (items && items.length ? `<section class="panel"><h2>${title} (${items.length})</h2><ul class="list-plain mono scroll ${cls}">${items.map((a) => `<li>${esc(a)}</li>`).join('')}</ul></section>` : '');
+  main().innerHTML = `
+    <div class="page-head"><div><a class="back" href="#/hosts/${esc(j.host_id)}">${ico('arrow-left', 's')}${esc(j.host_name)}</a>
+      <h1>${KIND[j.kind]} #${j.id} sur ${esc(j.host_name)}</h1><div class="sub muted">${by} ${ago(j.created_at)}</div>
+      <div class="pills">${active && j.status !== 'running' ? pill('', 'clock', 'En attente de l\'agent') : active ? '' : jobPill(j.status)}</div></div>
+      <div class="actions">${op && ['queued', 'sent'].includes(j.status) ? '<button class="btn danger" id="cancel">Annuler</button>' : ''}
+        ${op && j.status === 'running' ? '<button class="btn danger" id="abandon">Abandonner</button>' : ''}
+        ${op && j.kind === 'repair' && !p.apply && j.status === 'success' ? '<button class="btn primary" id="repair-apply">Appliquer cette réparation</button>' : ''}</div></div>
+    ${j.error ? `<section class="panel flush">${todo(j.status === 'failed', `<b class="strong">${j.status === 'failed' ? 'Échec' : 'Annulé'}</b>`, esc(j.error))}</section>` : ''}
+    <div id="steps"></div>
+    <div class="grid wide"><section class="panel flush"><div class="panel-head"><h2>Journal</h2><div class="actions"><span class="live hidden" id="live">En direct</span><button class="btn small" id="copy-log">${ico('copy', 's')}Copier</button></div></div>
+        <pre class="log ${active ? 'running' : ''}" id="log" tabindex="0"></pre></section>
+      <div class="stack"><section class="panel"><h2>Détails</h2><dl class="dl" style="grid-template-columns:110px minmax(0,1fr)">${facts.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('')}</dl></section>
+        ${list('Mises à jour appliquées', j.applied)}${list(j.kind === 'repair' && !p.apply ? 'Paquets à supprimer' : 'Paquets supprimés', j.removed)}</div></div>`;
+  const log = logView($('#log'));
+  let shown = j.output || '';
+  const wait = $('#log').lastElementChild;
+  const drawSteps = (live, now) => { const h = stepsBar(j, live, now, shown); if ($('#steps').innerHTML !== h) $('#steps').innerHTML = h; };
+  if (active) {
+    let rev = 0, from = 0, got = false;
+    const [maj, min] = (j.agent_version || '0.0').split('.').map(Number);
+    const tick = async () => {
+      if (S.route !== hash || !$('#log')) return;
+      let r = null;
+      try { if (!document.hidden) r = await api('GET', `/jobs/${id}/live?rev=${rev}&from=${from}`); } catch { if (!S.user) return; }
+      if (S.route !== hash || !$('#log')) return;
+      if (r) {
+        // Changement d'état (démarré, terminé) : la page est redessinée.
+        if (r.status !== j.status) { refreshCounts(); return $('#modal-root').innerHTML ? setTimeout(tick, 1500) : pageJob(id); }
+        if (r.live) {
+          const l = r.live.log;
+          if (!got || l.reset) { log.reset(); shown = ''; got = true; }
+          if (l.text) { log.add(l.text); shown += l.text; }
+          rev = l.rev; from = l.next;
+          $('#live').classList.remove('hidden');
+        }
+        drawSteps(r.live, r.now);
+      }
+      setTimeout(tick, 1500);
+    };
+    wait.textContent = j.status !== 'running' ? 'L\'agent prendra ce travail à son prochain contact.'
+      : maj > 0 || min >= 2 || j.kind === 'scan' ? 'En attente des premières lignes…'
+        : `L'agent ${j.agent_version || ''} n'envoie pas de journal en direct : le résultat complet arrivera à la fin. Mettez l'agent à jour pour suivre les patchs en temps réel.`;
+    tick();
+  } else {
+    log.add(shown || '(journal vide)');
+    drawSteps(null, j.finished_at);
+    $('#log').scrollTop = 0;
+    // Retour d'un redémarrage : ajouté au journal quand la machine revient.
+    if (j.reboot && j.reboot.state === 'pending') setTimeout(() => { if (S.route === hash && !$('#modal-root').innerHTML) pageJob(id); }, 15000);
+  }
+  $('#copy-log').onclick = () => copyText(log.text());
+  if ($('#cancel')) $('#cancel').onclick = async () => { await run(() => api('POST', `/jobs/${id}/cancel`), 'Opération annulée'); pageJob(id); };
+  if ($('#abandon')) $('#abandon').onclick = async () => {
+    if (!(await confirmBox('Abandonner', 'L\'opération passera en échec et un nouveau patch sera possible. <b>L\'agent peut encore être en train de patcher</b> : vérifiez l\'état de la machine (inventaire, « Réparer »).'))) return;
+    await run(() => api('POST', `/jobs/${id}/cancel`), 'Opération abandonnée'); pageJob(id);
+  };
+  if ($('#repair-apply')) $('#repair-apply').onclick = async () => {
+    const rm = j.removed || [];
+    if (!(await confirmBox('Appliquer la réparation', `Exécuter <span class="mono">dpkg --configure -a</span> puis <span class="mono">apt-get -f install</span> sur <b>${esc(j.host_name)}</b> ?`
+      + (rm.length ? `<br><br><b style="color:var(--crit-t)">${rm.length > 1 ? `${rm.length} paquets seront supprimés` : '1 paquet sera supprimé'}</b> : <span class="mono">${esc(rm.join(', '))}</span>` : '<br><br>Aucun paquet ne sera supprimé.')
+      + '<br>Si la réparation réelle devait supprimer d\'autres paquets, l\'agent refusera.'))) return;
+    const r = await run(() => api('POST', `/hosts/${j.host_id}/actions`, { action: 'repair', apply: true, from_job: j.id }), 'Réparation lancée');
+    if (r && r.job_id) location.hash = `#/jobs/${r.job_id}`;
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Alertes
+// ---------------------------------------------------------------------------
+async function pageAlerts() {
+  let resolved = false;
+  main().innerHTML = `<div class="page-head"><div><h1>Alertes</h1><div class="sub muted" id="al-sub"></div></div></div>
+    <div class="tabs"><button data-r="0" class="active">Ouvertes <span id="al-open"></span></button><button data-r="1">Résolues <span id="al-done"></span></button></div><div id="al-list"></div>`;
+  const load = async () => {
+    const want = resolved;
+    const d = await api('GET', `/alerts?resolved=${want}`);
+    if (want !== resolved || !$('#al-list')) return;
+    const crit = d.alerts.filter((a) => a.severity === 'critical').length;
+    if (!resolved) $('#al-sub').textContent = d.open ? [crit && `${plural(crit, 'critique')}`, d.alerts.length - crit && `${d.alerts.length - crit} à surveiller`].filter(Boolean).join(', ') : 'Rien à traiter';
+    $('#al-open').textContent = d.open;
+    $('#al-done').textContent = d.resolved;
+    const sev = (a) => (a.resolved_at ? pill('', 'circle-check', 'Résolue') : a.severity === 'critical' ? pill('err', 'circle-x', 'Critique') : pill('warn', 'triangle-alert', 'Attention'));
+    const text = (a) => `${esc(a.message)}${a.resolved_at ? ` <span class="muted">pendant ${duration(a.opened_at, a.resolved_at)}</span>` : ''}${a.job_id ? ` <a class="nowrap" href="#/jobs/${a.job_id}">voir le journal</a>` : ''}`;
+    $('#al-list').innerHTML = d.alerts.length ? `<div class="panel flush"><div class="table-wrap"><table><thead><tr><th>Gravité</th><th>Host</th><th>Alerte</th><th>${resolved ? 'Résolue' : 'Depuis'}</th><th></th></tr></thead><tbody>
+      ${d.alerts.map((a) => `<tr><td>${sev(a)}</td><td>${hostLink(a.host_id, a.host_name)}</td><td style="overflow-wrap:anywhere">${text(a)}</td><td class="muted nowrap" title="${fmtDate(a.resolved_at || a.opened_at)}">${ago(a.resolved_at || a.opened_at)}</td>
+        <td class="num nowrap">${a.resolved_at ? `<span class="muted">${a.resolved_by ? `par ${esc(a.resolved_by)}` : 'd\'elle-même'}</span>` : can('operator') ? `<button class="btn small" data-resolve="${a.id}">Marquer résolue</button>` : ''}</td></tr>`).join('')}</tbody></table></div></div>`
+      : `<div class="panel empty">${resolved ? 'Aucune alerte résolue pour le moment' : 'Aucune alerte ouverte. Une alerte s\'ouvre quand un host ne répond plus, qu\'un patch échoue, qu\'un disque se remplit ou qu\'un service tombe, et se ferme quand le problème disparaît.'}</div>`;
+    $$('[data-resolve]').forEach((b) => (b.onclick = async () => { b.disabled = true; try { await run(() => api('POST', `/alerts/${b.dataset.resolve}/resolve`), 'Alerte résolue'); } finally { load(); refreshCounts(); } }));
+  };
+  $$('.tabs button').forEach((b) => (b.onclick = () => { resolved = b.dataset.r === '1'; $$('.tabs button').forEach((x) => x.classList.toggle('active', x === b)); load(); }));
+  await load();
+  autoRefresh(load, 15000);
 }
 
 // ---------------------------------------------------------------------------
@@ -943,7 +1317,7 @@ async function pageLogs() {
   const load = async () => {
     const el = $('#l-body');
     if (tab === 'audit') {
-      if (!$('#a-q')) el.innerHTML = '<div class="toolbar"><input type="search" id="a-q" placeholder="Filtrer (utilisateur, action, host…)"></div><div id="a-list"></div>';
+      if (!$('#a-q')) el.innerHTML = '<div class="toolbar"><input type="search" id="a-q" placeholder="Filtrer par utilisateur, action ou host" aria-label="Filtrer"></div><div id="a-list"></div>';
       const rows = await api('GET', '/audit?limit=500&q=' + encodeURIComponent($('#a-q').value));
       $('#a-list').innerHTML = `<div class="panel flush"><div class="table-wrap"><table><thead><tr><th>Date</th><th>Acteur</th><th>Action</th><th>Cible</th><th>Détails</th></tr></thead><tbody>
         ${rows.map((r) => `<tr><td class="small">${fmtDate(r.ts)}</td><td><b>${esc(r.actor)}</b></td><td class="mono small">${esc(r.action)}</td><td>${esc(r.target)}</td><td class="small muted">${esc(r.details)}</td></tr>`).join('')}
@@ -969,16 +1343,16 @@ async function pageUsers() {
   const users = await api('GET', '/users');
   main().innerHTML = `
     <div class="page-head"><div><h1>Utilisateurs</h1><div class="sub muted">Comptes locaux ; les comptes LDAP/OIDC sont créés à la première connexion (rôle issu des groupes)</div></div>
-      <div class="actions"><button class="btn primary" id="u-add">+ Compte local</button></div></div>
+      <div class="actions"><button class="btn primary" id="u-add">Nouveau compte local</button></div></div>
     <div class="panel flush"><table><thead><tr><th>Identifiant</th><th>Nom</th><th>Source</th><th>Rôle</th><th>État</th><th>Dernière connexion</th><th></th></tr></thead><tbody>
-    ${users.map((u) => `<tr><td><b>${esc(u.username)}</b></td><td>${esc(u.display_name)}</td><td><span class="pill nodot">${esc(u.source.toUpperCase())}</span></td>
+    ${users.map((u) => `<tr><td><b>${esc(u.username)}</b></td><td>${esc(u.display_name)}</td><td><span class="pill">${esc(u.source.toUpperCase())}</span></td>
       <td>${ROLES[u.role]}</td><td>${u.disabled ? '<span class="pill err">désactivé</span>' : '<span class="pill ok">actif</span>'}</td>
       <td class="small">${fmtDate(u.last_login)}</td><td class="num"><button class="btn small" data-edit="${u.id}">Modifier</button></td></tr>`).join('')}
     </tbody></table></div>
     <div class="panel"><h3>Rôles</h3><ul class="list-plain small">
-      <li><b>Lecture seule</b> : consultation du dashboard, des hosts, inventaires et jobs.</li>
-      <li><b>Opérateur</b> : + ajout/suppression de hosts, groupes, politiques, lancement de scans/patchs/redémarrages, audit.</li>
-      <li><b>Administrateur</b> : + gestion des utilisateurs et journal technique du serveur.</li></ul></div>`;
+      <li><b>Lecture seule</b> : consultation du dashboard, des hosts, des inventaires et des patchs.</li>
+      <li><b>Opérateur</b> : en plus, ajoute et supprime des hosts, gère groupes et politiques, lance scans, patchs et redémarrages, clôt les alertes, lit l'audit.</li>
+      <li><b>Administrateur</b> : en plus, gère les utilisateurs et lit le journal technique du serveur.</li></ul></div>`;
   $('#u-add').onclick = () => {
     const m = modal('Nouveau compte local', `
       <label>Identifiant<input id="n-user"></label><label>Nom affiché<input id="n-name"></label>
@@ -1022,29 +1396,28 @@ async function pageSettings() {
   const s = (S.settings = await api('GET', '/settings'));
   const a = s.auth;
   main().innerHTML = `
-    <div class="page-head"><div><h1>Paramètres</h1><div class="sub muted">Homeostat ${esc(s.version)} — démarré ${ago(s.started_at)}</div></div></div>
-    <div class="grid half">
+    <div class="page-head"><div><h1>Paramètres</h1><div class="sub muted">Homeostat ${esc(s.version)}, démarré ${ago(s.started_at)}</div></div></div>
+    <div class="grid half"><div class="stack">
       <div class="panel"><h2>Canal agents (mTLS)</h2><dl class="dl">
         <dt>URL agents</dt><dd class="mono">${esc(s.agent_url)}</dd>
         <dt>Empreinte CA</dt><dd class="mono small">${esc(s.ca_fingerprint)}</dd>
         <dt>SHA-256 cert. 7171</dt><dd class="mono small">${esc(s.server_cert_sha256)}</dd></dl>
         <p class="small muted">Modifiable dans <code>server.toml</code> (<code>[server] public_host</code>, <code>extra_sans</code>, <code>public_agent_port</code>).</p></div>
+      <div class="panel"><h2>Agents disponibles au téléchargement</h2>${s.downloads.length ? `<table><tbody>${s.downloads.map((d) => `
+        <tr><td class="mono"><a href="/downloads/${encodeURIComponent(d.name)}">${esc(d.name)}</a></td><td class="num small muted">${fmtSize(d.size)}</td></tr>`).join('')}</tbody></table>`
+        : `<div class="alert warn">Aucun binaire agent dans ${esc(s.paths?.downloads_dir || 'downloads_dir')}. Les scripts d'installation en ont besoin (voir docs/TECHNIQUE.md).</div>`}</div>
+    </div><div class="stack">
       <div class="panel"><h2>Authentification</h2><dl class="dl">
         <dt>Comptes locaux</dt><dd>${a.local ? '<span class="pill ok">activés</span>' : '<span class="pill">désactivés</span>'}</dd>
         <dt>LDAP / AD</dt><dd>${a.ldap.enabled ? `<span class="pill ok">activé</span> <span class="mono small">${esc(a.ldap.url)}</span>` : '<span class="pill">désactivé</span>'}</dd>
         <dt>OIDC</dt><dd>${a.oidc.enabled ? `<span class="pill ok">activé</span> <span class="mono small">${esc(a.oidc.issuer)}</span>` : '<span class="pill">désactivé</span>'}</dd>
         <dt>Webhook</dt><dd>${s.notify.webhook ? `<span class="pill ok">activé</span> <span class="small muted">${s.notify.on_failure ? 'échecs' : ''}${s.notify.on_success ? ' + succès' : ''}</span>` : '<span class="pill">désactivé</span>'}</dd></dl>
         <p class="small muted">Configuration dans <code>server.toml</code> sections <code>[auth.ldap]</code>, <code>[auth.oidc]</code>, <code>[notify]</code>.</p></div>
-    </div>
-    <div class="grid half" style="margin-top:16px">
-      <div class="panel"><h2>Agents disponibles au téléchargement</h2>${s.downloads.length ? `<table><tbody>${s.downloads.map((d) => `
-        <tr><td class="mono"><a href="/downloads/${encodeURIComponent(d.name)}">${esc(d.name)}</a></td><td class="num small muted">${fmtSize(d.size)}</td></tr>`).join('')}</tbody></table>`
-        : `<div class="alert warn">Aucun binaire agent dans ${esc(s.paths?.downloads_dir || 'downloads_dir')}. Les scripts d'installation en ont besoin (voir docs/TECHNIQUE.md).</div>`}</div>
       <div class="panel"><h2>Mon mot de passe</h2>${S.user.source === 'local' ? `
         <form id="pw-form"><label>Mot de passe actuel<input type="password" name="current" autocomplete="current-password" required></label>
         <label>Nouveau mot de passe<input type="password" name="new" autocomplete="new-password" minlength="12" required></label>
         <button class="btn primary">Changer</button></form>` : '<p class="muted">Compte annuaire : mot de passe géré par LDAP / le fournisseur SSO.</p>'}</div>
-    </div>
+    </div></div>
     ${s.paths ? `<div class="panel"><h2>Chemins</h2><dl class="dl"><dt>Données</dt><dd class="mono">${esc(s.paths.data_dir)}</dd>
       <dt>Journaux</dt><dd class="mono">${esc(s.paths.log_dir)}</dd><dt>Téléchargements</dt><dd class="mono">${esc(s.paths.downloads_dir)}</dd></dl></div>` : ''}`;
   const f = $('#pw-form');

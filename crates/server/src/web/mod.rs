@@ -2,6 +2,7 @@
 
 pub mod api;
 pub mod auth;
+pub mod console;
 pub mod users;
 
 use crate::scripts;
@@ -57,6 +58,11 @@ pub fn router(st: Shared) -> Router {
         .route("/jobs", get(api::list_jobs))
         .route("/jobs/{id}", get(api::get_job))
         .route("/jobs/{id}/cancel", post(api::cancel_job))
+        .route("/jobs/{id}/live", get(console::job_live))
+        .route("/summary", get(console::summary))
+        .route("/search", get(console::search))
+        .route("/alerts", get(console::alerts))
+        .route("/alerts/{id}/resolve", post(console::resolve_alert))
         .route("/software", get(api::software))
         .route("/audit", get(api::audit))
         .route("/logs", get(api::server_logs))
@@ -127,12 +133,21 @@ async fn static_handler(uri: Uri) -> Response {
             } else {
                 "public, max-age=300"
             };
+            // La version dans l'URL des fichiers : jamais un ancien script après une mise à jour.
+            let data = if mime == mime_guess::mime::TEXT_HTML {
+                String::from_utf8_lossy(&f.data)
+                    .replace("{{v}}", env!("CARGO_PKG_VERSION"))
+                    .into_bytes()
+                    .into()
+            } else {
+                f.data
+            };
             (
                 [
                     (header::CONTENT_TYPE, mime.as_ref().to_string()),
                     (header::CACHE_CONTROL, cache.to_string()),
                 ],
-                f.data,
+                data,
             )
                 .into_response()
         }

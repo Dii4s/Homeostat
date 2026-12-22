@@ -4,15 +4,16 @@ Gestion centralisée des mises à jour pour parcs **Debian 13** et **Windows**, 
 
 ![Dashboard Homeostat (parc de test)](docs/images/dashboard.png)
 
-<sub>Dashboard sur un parc de test fictif : 13 hosts Debian/Windows, 2 en erreur, historique de patchs sur 14 jours.</sub>
+<sub>Dashboard sur un parc de test fictif : 12 hosts Debian et Windows.</sub>
 
 - Agents légers (binaire unique) qui remontent **paquets / applications installées** et **mises à jour disponibles** (apt, Windows Update, winget)
 - Patch **instantané**, **planifié** (jours + heure + fuseau) ou **manuel**, par **host** ou **groupe**
-- Interface web (port **7272**) : Dashboard, Hosts, Groupes, Planification, Logiciels, Jobs, Journaux, Utilisateurs
+- Interface web (port **7272**) : tableau de bord, hosts, planification, alertes, recherche globale (`Ctrl K`), thème clair ou sombre
+- **Journal en direct** des patchs : étape, avancement, sortie d'apt ou de winget
 - Canal agents **mTLS** (port **7171**) avec CA interne et enrôlement par jeton à usage unique
 - Authentification **locale**, **LDAP / Active Directory**, **OIDC**
 - Déploiement **Docker** ou **paquet `.deb` natif** (le service se crée tout seul)
-- Journaux fichiers à rotation, audit complet, sortie de chaque job, webhooks
+- Journaux fichiers à rotation, audit complet, sortie de chaque patch, webhooks
 
 📘 **Toute la documentation technique : [`docs/TECHNIQUE.md`](docs/TECHNIQUE.md)**
 
@@ -126,8 +127,8 @@ Réglages associés : sécurité seulement ou tout, redémarrage (jamais / si re
 
 ### 5. Vérifier
 
-- **Dashboard** : hosts en ligne / en erreur, MAJ en attente, MAJ effectuées.
-- **Jobs** : sortie complète de chaque patch.
+- **Dashboard** : état du parc, MAJ en attente et leur évolution, derniers patchs, alertes ouvertes.
+- **Patchs** : étapes et journal, en direct pendant l'exécution.
 - **Journaux** : journal applicatif et audit des actions.
 
 ### Désinstaller

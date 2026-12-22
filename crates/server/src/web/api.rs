@@ -49,6 +49,10 @@ pub struct HostRow {
     pub reboot_check: Option<String>,
     #[serde(skip)]
     pub reboot_late_notified: i64,
+    /// Démarrage de la machine, relevé au dernier inventaire.
+    pub boot_time: Option<String>,
+    pub enrolled_at: Option<String>,
+    pub cert_expires_at: Option<String>,
     pub last_seen: Option<String>,
     pub last_inventory_at: Option<String>,
     pub created_at: String,
@@ -59,6 +63,7 @@ pub struct HostRow {
     /// MAJ de paquets retenus sur la machine (apt-mark hold).
     pub held_updates: i64,
     pub package_count: i64,
+    pub last_patch_id: Option<i64>,
     pub last_patch_status: Option<String>,
     pub last_patch_at: Option<String>,
     pub last_patch_error: Option<String>,
@@ -77,12 +82,14 @@ const HOST_SELECT: &str = "
 SELECT h.id, h.name, h.os, h.group_id, g.name AS group_name, h.status, h.notes, h.hostname, h.os_name, h.os_version,
        h.kernel, h.arch, h.ip_addresses, h.agent_version, h.reboot_required, h.warnings, h.update_error, h.update_error_since,
        h.disks, h.failed_units, h.reboot_pending_since, h.reboot_job_id, h.reboot_check, h.reboot_late_notified, h.last_seen, h.last_inventory_at,
+       h.boot_time, h.enrolled_at, h.cert_expires_at,
        h.created_at, h.enroll_expires_at,
        (SELECT COUNT(*) FROM updates u WHERE u.host_id = h.id AND u.banned IS NULL) AS pending_updates,
        (SELECT COUNT(*) FROM updates u WHERE u.host_id = h.id AND u.banned IS NULL AND u.security = 1) AS security_updates,
        (SELECT COUNT(*) FROM updates u WHERE u.host_id = h.id AND u.banned IS NOT NULL AND u.held = 0) AS banned_updates,
        (SELECT COUNT(*) FROM updates u WHERE u.host_id = h.id AND u.held = 1) AS held_updates,
        (SELECT COUNT(*) FROM packages p WHERE p.host_id = h.id) AS package_count,
+       (SELECT j.id FROM jobs j WHERE j.host_id = h.id AND j.kind = 'upgrade' AND j.status IN ('success','failed') ORDER BY j.id DESC LIMIT 1) AS last_patch_id,
        (SELECT j.status FROM jobs j WHERE j.host_id = h.id AND j.kind = 'upgrade' AND j.status IN ('success','failed') ORDER BY j.id DESC LIMIT 1) AS last_patch_status,
        (SELECT j.finished_at FROM jobs j WHERE j.host_id = h.id AND j.kind = 'upgrade' AND j.status IN ('success','failed') ORDER BY j.id DESC LIMIT 1) AS last_patch_at,
        (SELECT j.error FROM jobs j WHERE j.host_id = h.id AND j.kind = 'upgrade' AND j.status IN ('success','failed') ORDER BY j.id DESC LIMIT 1) AS last_patch_error,
@@ -123,7 +130,7 @@ pub async fn load_hosts(st: &AppState) -> sqlx::Result<Vec<HostRow>> {
     Ok(rows)
 }
 
-async fn load_host(st: &AppState, id: &str) -> ApiResult<HostRow> {
+pub async fn load_host(st: &AppState, id: &str) -> ApiResult<HostRow> {
     let mut h: HostRow = sqlx::query_as(&format!("{HOST_SELECT} WHERE h.id = ?"))
         .bind(id)
         .fetch_optional(&st.db)
@@ -955,9 +962,17 @@ pub async fn list_jobs(
         .map(|r| json!({
             "id": r.0, "host_id": r.1, "host_name": r.2, "kind": r.3, "trigger": r.4, "requested_by": r.5,
             "status": r.6, "created_at": r.7, "started_at": r.8, "finished_at": r.9,
-            "applied_count": r.10, "failed_count": r.11, "error": r.12
+            "applied_count": r.10, "failed_count": r.11, "error": r.12,
+            "progress": progress(&st, r.0)
         }))
         .collect::<Vec<_>>())))
+}
+
+/// Avancement d'un job suivi en direct : `[installées, total]`.
+fn progress(st: &AppState, id: i64) -> Option<(usize, usize)> {
+    st.live
+        .read(id, |l| (l.done, l.total))
+        .filter(|(_, total)| *total > 0)
 }
 
 pub async fn get_job(
@@ -990,17 +1005,32 @@ pub async fn get_job(
     .fetch_optional(&st.db)
     .await?;
     let r = r.ok_or_else(ApiError::not_found)?;
-    let (not_after, removed, os): (Option<String>, String, String) =
-        sqlx::query_as("SELECT j.not_after, j.removed, h.os FROM jobs j JOIN hosts h ON h.id = j.host_id WHERE j.id = ?")
+    let (not_after, removed, os, steps, agent_version): (Option<String>, String, String, String, Option<String>) =
+        sqlx::query_as("SELECT j.not_after, j.removed, h.os, j.steps, h.agent_version FROM jobs j JOIN hosts h ON h.id = j.host_id WHERE j.id = ?")
             .bind(id)
             .fetch_one(&st.db)
             .await?;
+    let h = load_host(&st, &r.1).await?;
+    let check = h
+        .reboot_check
+        .as_deref()
+        .and_then(|c| serde_json::from_str::<Value>(c).ok())
+        .filter(|c| c["job_id"] == json!(id));
+    // Suite du redémarrage lancé par ce job.
+    let reboot = if h.reboot_job_id == Some(id) && h.reboot_pending_since.is_some() {
+        json!({ "state": if h.reboot_late { "late" } else { "pending" }, "since": h.reboot_pending_since })
+    } else if let Some(c) = check {
+        json!({ "state": "done", "minutes": c["minutes"], "failed_units": c["failed_units"], "new_failed_units": c["new_failed_units"] })
+    } else {
+        Value::Null
+    };
     Ok(Json(json!({
         "id": r.0, "host_id": r.1, "host_name": r.2, "kind": r.3,
         "params": serde_json::from_str::<Value>(&r.4).unwrap_or(Value::Null),
         "trigger": r.5, "requested_by": r.6, "status": r.7, "created_at": r.8, "started_at": r.9, "finished_at": r.10,
         "applied": serde_json::from_str::<Value>(&r.11).unwrap_or(Value::Null), "output": r.12, "error": r.13,
-        "not_after": not_after, "removed": serde_json::from_str::<Value>(&removed).unwrap_or(Value::Null), "host_os": os
+        "not_after": not_after, "removed": serde_json::from_str::<Value>(&removed).unwrap_or(Value::Null), "host_os": os,
+        "steps": serde_json::from_str::<Value>(&steps).unwrap_or(Value::Null), "reboot": reboot, "agent_version": agent_version
     })))
 }
 
@@ -1024,6 +1054,14 @@ pub async fn cancel_job(
                 "job en cours abandonné",
             )
             .await;
+            crate::live::flush(&st).await?;
+            let host: Option<String> = sqlx::query_scalar("SELECT host_id FROM jobs WHERE id = ?")
+                .bind(id)
+                .fetch_optional(&st.db)
+                .await?;
+            if let Some(h) = host {
+                crate::alerts::check_host(&st, &h).await;
+            }
             Ok(StatusCode::NO_CONTENT)
         }
         Some(_) => {
@@ -1036,6 +1074,28 @@ pub async fn cancel_job(
 // ---------------------------------------------------------------------------
 // Tableau de bord
 // ---------------------------------------------------------------------------
+
+/// « Debian 13 », « Windows 11 », « Server 2022 » : assez court pour un graphique.
+fn system_label(os: &str, os_name: Option<&str>) -> String {
+    let name = os_name.unwrap_or("").trim();
+    if name.is_empty() {
+        return if os == "windows" { "Windows" } else { "Debian" }.into();
+    }
+    let name = name
+        .replace("GNU/Linux", "")
+        .replace("Microsoft ", "")
+        .replace("Windows Server", "Server");
+    let words: Vec<&str> = name
+        .split_whitespace()
+        .take_while(|w| !w.starts_with('('))
+        .collect();
+    // On garde le nom jusqu'à la version : la suite (édition) n'aide pas à compter le parc.
+    let end = words
+        .iter()
+        .position(|w| w.starts_with(|c: char| c.is_ascii_digit()))
+        .map_or(words.len(), |i| i + 1);
+    words[..end].join(" ")
+}
 
 pub async fn dashboard(State(st): State<Shared>, _u: CurrentUser) -> ApiResult<Json<Value>> {
     let hosts = load_hosts(&st).await?;
@@ -1074,6 +1134,25 @@ pub async fn dashboard(State(st): State<Shared>, _u: CurrentUser) -> ApiResult<J
     .fetch_all(&st.db)
     .await?;
 
+    let patches_failed_30d: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM jobs WHERE kind = 'upgrade' AND status = 'failed' AND finished_at > ?")
+        .bind(&since30)
+        .fetch_one(&st.db)
+        .await?;
+    let history: Vec<(String, i64, i64)> =
+        sqlx::query_as("SELECT day, pending, security FROM fleet_daily WHERE day > ? ORDER BY day")
+            .bind(&since30[..10])
+            .fetch_all(&st.db)
+            .await?;
+    // Répartition des systèmes ; un host jamais inventorié n'a que sa famille.
+    let mut systems: std::collections::BTreeMap<String, i64> = Default::default();
+    for h in &hosts {
+        *systems
+            .entry(system_label(&h.os, h.os_name.as_deref()))
+            .or_default() += 1;
+    }
+    let mut systems: Vec<(String, i64)> = systems.into_iter().collect();
+    systems.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+
     let mut top: Vec<&HostRow> = hosts.iter().filter(|h| h.pending_updates > 0).collect();
     top.sort_by_key(|h| std::cmp::Reverse(h.pending_updates));
     let top_hosts: Vec<Value> = top
@@ -1088,6 +1167,13 @@ pub async fn dashboard(State(st): State<Shared>, _u: CurrentUser) -> ApiResult<J
     }
     Ok(Json(json!({
         "hosts_total": hosts.len(),
+        "hosts_up_to_date": hosts.iter().filter(|h| h.state == "online" && h.pending_updates == 0).count(),
+        "hosts_to_patch": hosts.iter().filter(|h| h.state == "online" && h.pending_updates > 0).count(),
+        "hosts_with_security": hosts.iter().filter(|h| h.security_updates > 0).count(),
+        "reboot_hosts": hosts.iter().filter(|h| h.reboot_required != 0).map(|h| &h.name).collect::<Vec<_>>(),
+        "patches_failed_30d": patches_failed_30d,
+        "systems": systems,
+        "history": history,
         "hosts_online": count("online") + count("error"),
         "hosts_offline": count("offline"),
         "hosts_pending": count("pending"),
@@ -1104,7 +1190,8 @@ pub async fn dashboard(State(st): State<Shared>, _u: CurrentUser) -> ApiResult<J
         "by_os": by_os,
         "daily": daily.into_iter().map(|(d, a, f)| json!({"date": d, "applied": a, "failed": f})).collect::<Vec<_>>(),
         "recent_jobs": recent.into_iter().map(|r| json!({
-            "id": r.0, "host_name": r.1, "kind": r.2, "trigger": r.3, "status": r.4, "at": r.5, "applied_count": r.6, "error": r.7
+            "id": r.0, "host_name": r.1, "kind": r.2, "trigger": r.3, "status": r.4, "at": r.5, "applied_count": r.6, "error": r.7,
+            "progress": progress(&st, r.0)
         })).collect::<Vec<_>>(),
         "error_hosts": hosts.iter().filter(|h| h.state == "error").map(|h| json!({
             "id": h.id, "name": h.name, "error": h.last_patch_error, "at": h.last_patch_at
@@ -1232,4 +1319,18 @@ pub async fn settings(State(st): State<Shared>, u: CurrentUser) -> ApiResult<Jso
         .map(|t| t.name())
         .collect::<Vec<_>>());
     Ok(Json(v))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::system_label;
+
+    #[test]
+    fn short_system_names() {
+        let l = |n| system_label("debian", Some(n));
+        assert_eq!(l("Debian GNU/Linux 13 (trixie)"), "Debian 13");
+        assert_eq!(l("Windows 11 Pro"), "Windows 11");
+        assert_eq!(l("Microsoft Windows Server 2022 Standard"), "Server 2022");
+        assert_eq!(system_label("windows", None), "Windows");
+    }
 }

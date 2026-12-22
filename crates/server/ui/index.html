@@ -5,38 +5,46 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Homeostat</title>
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="style.css">
+  <link rel="preload" href="fonts/inter.woff2" as="font" type="font/woff2" crossorigin>
+  <script src="theme.js?v={{v}}"></script>
+  <link rel="stylesheet" href="style.css?v={{v}}">
 </head>
 <body>
   <div id="app" class="app hidden">
     <aside class="sidebar">
-      <div class="brand">
-        <img src="favicon.svg" alt="" width="28" height="28">
-        <span>Homeostat</span>
-      </div>
+      <a class="brand" href="#/dashboard"><img src="favicon.svg" alt="" width="24" height="24"><span>Homeostat</span></a>
       <nav id="nav">
-        <a href="#/dashboard" data-route="dashboard"><span class="ico">◧</span>Dashboard</a>
-        <a href="#/hosts" data-route="hosts"><span class="ico">▤</span>Hosts</a>
-        <a href="#/groups" data-route="groups"><span class="ico">◫</span>Groupes</a>
-        <a href="#/policies" data-route="policies"><span class="ico">◷</span>Planification</a>
-        <a href="#/software" data-route="software"><span class="ico">▦</span>Logiciels</a>
-        <a href="#/jobs" data-route="jobs"><span class="ico">↻</span>Jobs</a>
-        <a href="#/logs" data-route="logs" data-min-role="operator"><span class="ico">≡</span>Journaux</a>
-        <a href="#/users" data-route="users" data-min-role="admin"><span class="ico">⚇</span>Utilisateurs</a>
-        <a href="#/settings" data-route="settings"><span class="ico">⚙</span>Paramètres</a>
+        <a href="#/dashboard" data-route="dashboard" data-ico="layout-dashboard">Dashboard</a>
+        <h6>Parc</h6>
+        <a href="#/hosts" data-route="hosts" data-ico="server">Hosts<span class="count" data-count="hosts"></span></a>
+        <a href="#/groups" data-route="groups" data-ico="folder-tree">Groupes<span class="count" data-count="groups"></span></a>
+        <a href="#/software" data-route="software" data-ico="package">Logiciels</a>
+        <h6>Opérations</h6>
+        <a href="#/jobs" data-route="jobs" data-ico="history">Patchs<span class="count" data-count="running"></span></a>
+        <a href="#/policies" data-route="policies" data-ico="calendar-clock">Planification</a>
+        <a href="#/alerts" data-route="alerts" data-ico="bell">Alertes<span class="count" data-count="alerts"></span></a>
+        <h6>Système</h6>
+        <a href="#/logs" data-route="logs" data-ico="scroll-text" data-min-role="operator">Journaux</a>
+        <a href="#/users" data-route="users" data-ico="users" data-min-role="admin">Utilisateurs</a>
+        <a href="#/settings" data-route="settings" data-ico="settings">Paramètres</a>
       </nav>
-      <div class="sidebar-foot">
-        <div id="whoami" class="whoami"></div>
-        <button id="logout" class="btn ghost small">Déconnexion</button>
-      </div>
+      <div class="who"><div id="whoami"></div><button id="logout" class="icon-btn" title="Déconnexion" aria-label="Déconnexion" data-ico="log-out"></button></div>
     </aside>
-    <main id="main" class="main"></main>
+    <div class="content">
+      <header class="topbar">
+        <div class="search" id="search">
+          <label data-ico="search"><input id="q" type="search" placeholder="Rechercher un host, un paquet, un patch" aria-label="Rechercher" autocomplete="off" spellcheck="false"><kbd>Ctrl K</kbd></label>
+          <div class="results hidden" id="results"></div>
+        </div>
+        <button id="theme" class="icon-btn"></button>
+      </header>
+      <main id="main" class="main"></main>
+    </div>
   </div>
 
   <div id="login" class="login hidden">
     <form id="login-form" class="login-card" autocomplete="on">
-      <div class="brand big"><img src="favicon.svg" alt="" width="40" height="40"><span>Homeostat</span></div>
-      <p class="muted">Gestion centralisée des mises à jour</p>
+      <div class="brand big"><img src="favicon.svg" alt="" width="34" height="34"><span>Homeostat</span></div>
       <div id="login-error" class="alert error hidden"></div>
       <div id="login-local">
         <label>Identifiant<input name="username" autocomplete="username" required></label>
@@ -52,7 +60,7 @@
   </div>
 
   <div id="modal-root"></div>
-  <div id="toasts" class="toasts"></div>
-  <script src="app.js"></script>
+  <div id="toasts" class="toasts" role="status"></div>
+  <script src="app.js?v={{v}}"></script>
 </body>
 </html>

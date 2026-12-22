@@ -3,6 +3,7 @@
 use anyhow::{Context, Result};
 use std::process::Stdio;
 use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 
 pub fn hostname() -> String {
@@ -51,6 +52,26 @@ pub async fn run(
     envs: &[(&str, &str)],
     timeout: Duration,
 ) -> Result<Output> {
+    exec(program, args, envs, timeout, false).await
+}
+
+/// Comme [`run`], en montrant la sortie standard dans le journal en direct du job.
+pub async fn run_live(
+    program: &str,
+    args: &[&str],
+    envs: &[(&str, &str)],
+    timeout: Duration,
+) -> Result<Output> {
+    exec(program, args, envs, timeout, true).await
+}
+
+async fn exec(
+    program: &str,
+    args: &[&str],
+    envs: &[(&str, &str)],
+    timeout: Duration,
+    live: bool,
+) -> Result<Output> {
     let mut cmd = Command::new(program);
     cmd.args(args)
         .stdin(Stdio::null())
@@ -65,17 +86,43 @@ pub async fn run(
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
     tracing::debug!(program, ?args, "exécution");
-    let child = cmd
+    let mut child = cmd
         .spawn()
         .with_context(|| format!("lancement de {program}"))?;
-    let out = tokio::time::timeout(timeout, child.wait_with_output())
+    let (mut so, mut se) = (child.stdout.take(), child.stderr.take());
+    let (mut stdout, mut stderr) = (vec![], vec![]);
+    let work = async {
+        tokio::try_join!(
+            read_all(so.as_mut(), &mut stdout, live),
+            read_all(se.as_mut(), &mut stderr, false),
+        )?;
+        child.wait().await
+    };
+    let status = tokio::time::timeout(timeout, work)
         .await
         .with_context(|| format!("{program}: délai de {}s dépassé", timeout.as_secs()))??;
     Ok(Output {
-        code: out.status.code().unwrap_or(-1),
-        stdout: decode(&out.stdout),
-        stderr: decode(&out.stderr),
+        code: status.code().unwrap_or(-1),
+        stdout: decode(&stdout),
+        stderr: decode(&stderr),
     })
+}
+
+/// Lit un flux jusqu'à la fin ; `live` : la montre au fur et à mesure dans le journal en direct.
+async fn read_all<R: AsyncRead + Unpin>(
+    r: Option<&mut R>,
+    buf: &mut Vec<u8>,
+    live: bool,
+) -> std::io::Result<()> {
+    let Some(r) = r else { return Ok(()) };
+    let mut shown = std::time::Instant::now();
+    while r.read_buf(buf).await? > 0 {
+        if live && shown.elapsed() > Duration::from_millis(500) {
+            crate::live::tail(&decode(buf));
+            shown = std::time::Instant::now();
+        }
+    }
+    Ok(())
 }
 
 /// Décodage tolérant (UTF-8, sinon UTF-16LE produit par certains outils Windows).

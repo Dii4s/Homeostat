@@ -117,7 +117,7 @@ homeostat/
 │   ├── common/                   # types du protocole partagés (serde)
 │   ├── server/
 │   │   ├── migrations/           # schéma SQLite (sqlx migrate, embarqué)
-│   │   ├── ui/                   # SPA : index.html, app.js, style.css, favicon.svg
+│   │   ├── ui/                   # SPA : index.html, app.js, theme.js, style.css, icons.svg, fonts/
 │   │   └── src/
 │   │       ├── main.rs           # CLI (run, info, reset-password, sample-config, healthcheck)
 │   │       ├── config.rs         # config TOML + surcharges d'environnement
@@ -126,14 +126,17 @@ homeostat/
 │   │       ├── agent_api.rs      # API 7171 (enrôlement, long-poll, inventaire, résultats)
 │   │       ├── scripts.rs        # install.sh / install.ps1 / downloads / commandes d'installation
 │   │       ├── policy.rs         # politiques, héritage, calcul des créneaux, création de jobs
+│   │       ├── live.rs           # journal des patchs en cours (mémoire, versé en base chaque tick)
+│   │       ├── alerts.rs         # alertes déduites de l'état des hosts
 │   │       ├── scheduler.rs      # boucle 30 s : instantané, planifié, expiration, purge
 │   │       ├── notify.rs         # webhooks
 │   │       ├── logging.rs        # tracing stdout + fichiers à rotation
-│   │       └── web/              # API REST UI : auth.rs (local/LDAP/OIDC), api.rs, users.rs
+│   │       └── web/              # API REST UI : auth.rs (local/LDAP/OIDC), api.rs, console.rs, users.rs
 │   └── agent/
 │       └── src/
 │           ├── main.rs           # CLI (run, enroll, inventory, status, service …)
 │           ├── runner.rs         # long-poll, scans périodiques, exécution séquentielle des jobs
+│           ├── live.rs           # étape, avancement et journal envoyés pendant un patch
 │           ├── client.rs         # client HTTP mTLS + enrôlement
 │           ├── tls.rs            # vérificateur à CA épinglée
 │           ├── linux.rs          # dpkg/apt
@@ -298,6 +301,7 @@ Toutes les charges utiles sont en JSON ; les types sont définis dans `crates/co
 | GET | `/api/v1/poll?wait=50` | mTLS | `PollResponse{jobs:[Job{id, kind, not_after?}], settings:{scan_interval_minutes}}` — bloque jusqu'à 55 s s'il n'y a rien |
 | POST | `/api/v1/inventory` | mTLS | `Inventory{hostname, os, os_info, ip_addresses, packages[], updates[], reboot_required, agent_version, collected_at, warnings[], disks[]}` → 204 |
 | POST | `/api/v1/jobs/{id}/start` | mTLS | 204, ou **409** si le job a été annulé entre-temps |
+| POST | `/api/v1/jobs/{id}/progress` | mTLS | `JobProgress{at, text, step?, done, total}` → `ProgressAck{resync}` ; **409** si le job n'est plus en cours |
 | POST | `/api/v1/jobs/{id}/result` | mTLS | `JobResult{outcome, output, applied[], failed[], reboot_required, rebooting}` → 204 |
 | GET | `/install.sh`, `/install.ps1` | aucune | scripts d'installation |
 | GET | `/downloads/{fichier}` | aucune | binaires/paquets agents de `downloads_dir` |
@@ -330,6 +334,16 @@ Champs ajoutés en 0.1.2 (tous optionnels, un agent ou serveur plus ancien les i
 `Inventory.disks[{mount, total_bytes, free_bytes}]`, `AvailableUpdate.held` (paquet retenu par
 `apt-mark hold`), `InstalledPackage.user` (application Windows installée pour un seul utilisateur).
 En 0.1.3 : `Inventory.boot_time` et `Inventory.failed_units`.
+
+**Journal en direct** (0.2.0) : pendant un patch, une réparation ou la reprise d'un patch, l'agent
+envoie chaque seconde ce qui a changé. `text` remplace la fin du journal à partir de l'octet `at` ;
+`step` vaut `refresh`, `download`, `install` ou `cleanup` ; `done`/`total` comptent les mises à jour.
+Si le serveur n'a pas le début (il a redémarré), il répond `resync: true` et l'agent renvoie tout.
+C'est un confort : le résultat final fait foi et contient toujours le journal complet.
+Compatibilité : un serveur antérieur répond 404, l'agent cesse alors d'envoyer ; un agent antérieur
+n'envoie rien, la page du patch le dit et affiche le journal à la fin.
+Windows Update installe tout en un seul lot : son compteur reste à 0 jusqu'à la fin du lot. winget
+compte application par application.
 
 **Une seule attente active par host** : une nouvelle requête `/poll` d'un host congédie la
 précédente, qui répond aussitôt avec une liste vide **sans prendre de job**. Sinon, après une
@@ -632,6 +646,21 @@ L'alerte disque est aussi affichée sur la fiche du host (« Disque presque plei
 des hosts (pastille *disque*) et le dashboard, **avant** qu'un patch n'échoue faute de place.
 Chaque événement est journalisé dans l'audit.
 
+### Alertes de la console
+
+La page **Alertes** est indépendante des webhooks (qui restent inchangés). Les alertes sont déduites
+de l'état des hosts, au plus une ouverte par host et par type :
+
+| Type | Gravité |
+|---|---|
+| Dernier patch en échec, machine pas revenue d'un redémarrage | critique |
+| Hors ligne, liste des MAJ non rafraîchie, disque presque plein, services en échec | attention |
+
+Une alerte se ferme d'elle-même quand le problème disparaît. Un opérateur peut la **marquer résolue** :
+elle ne se rouvre pas tant que c'est le même incident, mais un nouvel échec en ouvre une autre.
+
+### Webhook
+
 Charge utile JSON envoyée au webhook (champ `text` pour Slack/Mattermost/Teams, `content` pour Discord) :
 
 ```json
@@ -649,15 +678,22 @@ Charge utile JSON envoyée au webhook (champ `text` pour Slack/Mattermost/Teams,
 
 | Menu | Contenu |
 |---|---|
-| **Dashboard** | Hosts total / en ligne / hors ligne / en attente, **hosts en erreur**, **MAJ en attente** (dont sécurité), **MAJ effectuées** (30 j / total), redémarrages requis, graphe 14 jours, derniers jobs, hosts en erreur, top hosts à patcher. Rafraîchi toutes les 15 s. |
-| **Hosts** | Liste filtrable (recherche nom/hostname/IP, OS, groupe, état), sélection multiple + actions groupées, **Ajouter un host** (choix **Debian / Windows**, groupe, notes → commande d'installation). Fiche host : infos système, groupe, notes, politique effective et prochaine exécution, onglets **Mises à jour** (sélection et installation ciblée, catégories, badge *bannie*, boutons **Bannir** / **Autoriser**, bannissements du host), **Applications installées** (recherche, source), **Historique** des jobs, **Politique**. Actions : Scanner, Patcher maintenant (portée/redémarrage ajustables), Redémarrer, Réenrôler, Supprimer. |
+| **Dashboard** | Hosts en ligne, MAJ en attente (dont sécurité), redémarrages requis, patchs réussis sur 30 jours ; répartition des hosts par état et par système ; courbe des MAJ en attente sur 30 jours (un relevé par jour, à partir de l'installation de la 0.2.0) ; derniers patchs ; alertes ouvertes. Chaque chiffre mène à la liste filtrée. |
+| **Hosts** | Liste filtrable (nom/IP, état, besoin : MAJ, sécurité ou redémarrage, OS, groupe), sélection multiple et actions groupées. **Ajouter un host** : commande d'installation, puis suivi en direct (agent connecté, inventaire reçu, prêt). Fiche host : état, problèmes à traiter, onglets **Mises à jour** (installation ciblée, **Bannir** / **Autoriser**, disques, prochain patch), **Système** (noyau, démarrage, groupe, notes), **Réseau**, **Applications**, **Patchs**, **Politique**. Actions : Scanner, Redémarrer, Réparer, Réenrôler, Supprimer, Patcher. |
 | **Groupes** | CRUD, membres, politique de groupe, *Scanner tout* / *Patcher tout* |
 | **Planification** | Politique globale + tableau des politiques spécifiques avec prochaine exécution |
 | **Logiciels** | Inventaire transverse : un logiciel/paquet → versions présentes → hosts concernés |
-| **Jobs** | Historique filtrable ; détail avec paramètres, MAJ appliquées, **journal d'exécution**, annulation |
+| **Patchs** | Historique filtrable des patchs, scans, redémarrages et réparations. Détail : étapes, avancement et **journal en direct**, MAJ appliquées, annulation ou abandon |
+| **Alertes** | Ouvertes et résolues, avec gravité, durée et auteur de la résolution |
 | **Journaux** | Audit (filtrable) ; journal technique du serveur (admin) |
 | **Utilisateurs** | (admin) comptes locaux, rôles, activation, réinitialisation ; comptes LDAP/OIDC provisionnés automatiquement |
 | **Paramètres** | URL/empreinte du canal agents, état des fournisseurs d'authentification, agents téléchargeables, changement de mot de passe |
+
+Barre du haut : **recherche globale** (`Ctrl K`) dans les hosts, les paquets et les patchs, et bascule
+clair / sombre (choix gardé dans le navigateur, thème du système par défaut).
+
+Les polices (Inter, JetBrains Mono) et les icônes (Lucide) sont embarquées : l'interface ne contacte
+aucun site tiers. Licences : `crates/server/ui/LICENCES-TIERCES.txt`.
 
 ### 10.2 API REST
 
@@ -669,7 +705,9 @@ Préfixe `/api`, JSON, cookie de session ; header `X-CSRF-Token` pour POST/PUT/P
 | POST | `/auth/login` `{username,password}` | — |
 | POST | `/auth/logout` · GET `/auth/me` | viewer |
 | POST | `/me/password` `{current,new}` | viewer (local) |
-| GET | `/dashboard` | viewer |
+| GET | `/dashboard` · `/summary` (compteurs du menu) · `/search?q=` | viewer |
+| GET | `/alerts?resolved&limit` | viewer |
+| POST | `/alerts/{id}/resolve` | operator |
 | GET/POST | `/hosts` (`?search&os&group&state`) / `{name, os, group_id, notes}` | viewer / operator |
 | POST | `/hosts/bulk` `{host_ids[] \| group_id, action, scope?, reboot?}` | operator |
 | GET/PATCH/DELETE | `/hosts/{id}` | viewer / operator |
@@ -682,6 +720,7 @@ Préfixe `/api`, JSON, cookie de session ; header `X-CSRF-Token` pour POST/PUT/P
 | GET | `/policies` | viewer |
 | GET/PUT/DELETE | `/policies/{global\|group\|host}/{id}` | viewer / operator |
 | GET | `/jobs?host&status&kind&limit` · `/jobs/{id}` | viewer |
+| GET | `/jobs/{id}/live?rev&from` (suite du journal en direct, étapes, avancement) | viewer |
 | POST | `/jobs/{id}/cancel` (en attente : annulé ; en cours : abandonné → échec) | operator |
 | GET | `/software?q=` · `/software?name=&source=` | viewer |
 | GET | `/audit?q&limit` | operator |
@@ -793,7 +832,9 @@ Fichier `<data_dir>/homeostat.db` (mode WAL, clés étrangères actives). Migrat
 | `updates` | MAJ disponibles (remplacées à chaque inventaire), origine APT/winget, catégorie WU, `banned` = raison ou NULL, `held` = retenue par `apt-mark hold` |
 | `host_bans` | bannissements par host : motif, note, auteur, date |
 | `policies` | politiques (`scope` = global/group/host, `scope_id`), dont `blocked` (catégories bannies) et `autoremove` |
-| `jobs` | file + historique : type (`scan`, `upgrade`, `reboot`, `repair`), paramètres JSON, déclencheur, statut, horodatages, échéance `not_after`, sortie, erreur, MAJ appliquées, paquets supprimés |
+| `jobs` | file + historique : type (`scan`, `upgrade`, `reboot`, `repair`), paramètres JSON, déclencheur, statut, horodatages, échéance `not_after`, sortie, erreur, MAJ appliquées, paquets supprimés, étapes horodatées (`steps`) |
+| `alerts` | alertes ouvertes et résolues : host, type, gravité, message, job, dates, auteur de la résolution |
+| `fleet_daily` | un relevé par jour : hosts, MAJ en attente, dont sécurité (courbe du dashboard) |
 | `audit_log` | piste d'audit |
 | `settings` | clé/valeur (réservé) |
 
@@ -1000,6 +1041,8 @@ Sauvegarde à chaud cohérente : `sqlite3 homeostat.db ".backup /sauvegarde/home
   > réparer). Installer d'abord la 0.1.1 avec `apt install` / `dpkg -i`, puis patcher.
 * **Windows** : relancer la commande d'installation (ou `install-agent.ps1`) ; la configuration et le
   certificat sont conservés.
+* **0.2.0** : l'ordre serveur / agents n'a pas d'importance. Seul le journal en direct demande des
+  agents 0.2.0.
 
 ### Dépannage
 

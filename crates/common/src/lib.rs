@@ -334,6 +334,41 @@ pub struct JobResult {
     pub removed: Vec<String>,
 }
 
+/// Étape d'un patch en cours.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum JobStep {
+    /// Rafraîchissement de la liste des mises à jour.
+    Refresh,
+    Download,
+    Install,
+    Cleanup,
+}
+
+/// Avancement d'un job en cours : `POST /api/v1/jobs/{id}/progress` (agents ≥ 0.2.0).
+///
+/// `text` remplace la fin du journal à partir de l'octet `at` : l'agent n'envoie que ce
+/// qui a changé. Le résultat final ([`JobResult::output`]) fait toujours foi.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct JobProgress {
+    pub at: usize,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<JobStep>,
+    /// Mises à jour installées, sur `total`.
+    #[serde(default)]
+    pub done: usize,
+    #[serde(default)]
+    pub total: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ProgressAck {
+    /// Le serveur n'a pas le début du journal (redémarré) : tout renvoyer depuis 0.
+    #[serde(default)]
+    pub resync: bool,
+}
+
 // ---------------------------------------------------------------------------
 // Utilitaires
 // ---------------------------------------------------------------------------

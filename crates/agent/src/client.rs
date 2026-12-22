@@ -106,6 +106,18 @@ impl Api {
         Ok(true)
     }
 
+    /// Avancement d'un job en cours (journal en direct).
+    pub async fn job_progress(&self, id: i64, p: &JobProgress) -> Result<ProgressAck> {
+        let r = self
+            .http
+            .post(format!("{}/api/v1/jobs/{id}/progress", self.base))
+            .timeout(std::time::Duration::from_secs(20))
+            .json(p)
+            .send()
+            .await?;
+        Ok(Self::check(r).await?.json().await?)
+    }
+
     pub async fn job_result(&self, id: i64, res: &JobResult) -> Result<()> {
         let r = self
             .http

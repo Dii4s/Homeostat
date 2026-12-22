@@ -2,6 +2,7 @@
 
 use crate::client::{Api, AGENT_VERSION};
 use crate::config::{AgentConfig, Paths};
+use crate::live::{self, Sent};
 use crate::{collect, current_os, sysinfo};
 use anyhow::Result;
 use chrono::Utc;
@@ -185,6 +186,31 @@ impl Agent {
         tracing::error!(job = id, "résultat abandonné après 30 tentatives");
     }
 
+    /// Exécute une étape d'un job en envoyant son journal au serveur au fil de l'eau.
+    async fn followed<T>(&self, job: i64, f: impl std::future::Future<Output = T>) -> T {
+        live::follow(f, |p| async move {
+            match self.api().job_progress(job, &p).await {
+                Ok(a) if a.resync => Sent::Resync,
+                Ok(_) => Sent::Ok,
+                // 404 / 405 : serveur antérieur à 0.2.0 ; 409 : job clôturé (abandonné).
+                Err(e)
+                    if matches!(
+                        crate::client::http_status(&e),
+                        Some(404) | Some(405) | Some(409)
+                    ) =>
+                {
+                    tracing::debug!(job, "journal en direct arrêté : {e:#}");
+                    Sent::Stop
+                }
+                Err(e) => {
+                    tracing::debug!(job, "journal en direct : {e:#}");
+                    Sent::Retry
+                }
+            }
+        })
+        .await
+    }
+
     async fn execute(&self, job: Job) {
         match self.api().job_start(job.id).await {
             Ok(true) => {}
@@ -244,7 +270,9 @@ impl Agent {
             },
             JobKind::Repair { apply, allow_remove } => {
                 let _g = self.work.lock().await;
-                let (removed, error) = crate::repair(&self.paths, *apply, allow_remove, job.id, &mut log).await;
+                let (removed, error) = self
+                    .followed(job.id, crate::repair(&self.paths, *apply, allow_remove, job.id, &mut log))
+                    .await;
                 if let Some(e) = &error {
                     log.push_str(&format!("ERREUR : {e}\n"));
                 }
@@ -258,7 +286,11 @@ impl Agent {
             }
             JobKind::Upgrade { scope, reboot, exclusions, sources, only, blocked, autoremove } => {
                 let _g = self.work.lock().await;
-                self.upgrade(job.id, *scope, *reboot, exclusions, sources, only, blocked, *autoremove, &mut log).await
+                self.followed(
+                    job.id,
+                    self.upgrade(job.id, *scope, *reboot, exclusions, sources, only, blocked, *autoremove, &mut log),
+                )
+                .await
             }
             JobKind::Reboot => unreachable!(),
         };
@@ -297,7 +329,9 @@ impl Agent {
             "L'agent s'est arrêté pendant ce job (démarré le {}).\n",
             m.started_at
         );
-        let resumed = crate::resume_interrupted(&self.paths, m.id, &mut log).await;
+        let resumed = self
+            .followed(m.id, crate::resume_interrupted(&self.paths, m.id, &mut log))
+            .await;
         let broken = crate::packages_broken().await;
         let reboot_required = crate::reboot_required(&self.paths).await;
         let res = match resumed {
@@ -421,6 +455,8 @@ impl Agent {
             blocked.iter().map(|c| c.as_str()).collect::<Vec<_>>(),
             if only.is_empty() { String::new() } else { format!(" sélection={only:?}") }
         ));
+        live::sync(log);
+        live::step(JobStep::Refresh);
         // 1. Liste fraîche des MAJ. Sans elle (dépôts injoignables, apt cassé), on ne patche pas.
         let collected = match collect(&self.paths, true).await {
             Ok(c) => c,
@@ -477,6 +513,7 @@ impl Agent {
             ));
         }
         // 3. Application.
+        live::sync(log);
         let full =
             only.is_empty() && scope == UpdateScope::All && exclusions.is_empty() && skipped == 0;
         let o = crate::apply(&self.paths, &eligible, full, job, log).await;

@@ -1,7 +1,8 @@
 //! Windows : Windows Update (API WUA via PowerShell), winget et inventaire registre.
 
 use crate::config::Paths;
-use crate::sysinfo::run;
+use crate::live;
+use crate::sysinfo::{run, run_live};
 use crate::winget_parse::parse_upgrade_table;
 use crate::Collected;
 use anyhow::{bail, Context, Result};
@@ -56,7 +57,7 @@ async fn run_ps(
         f.write_all(&bytes)?;
     }
     let f = file.to_string_lossy().to_string();
-    let out = run(
+    let out = run_live(
         &powershell(),
         &[
             "-NoProfile",
@@ -541,6 +542,8 @@ pub async fn upgrade(
     let mut applied = vec![];
     let mut failed = vec![];
     let mut reboot = false;
+    live::expect(eligible.len(), vec![]);
+    live::step(JobStep::Download);
 
     let wu_ids: Vec<&str> = eligible
         .iter()
@@ -552,6 +555,7 @@ pub async fn upgrade(
             "== Windows Update : {} mise(s) à jour ==\n",
             wu_ids.len()
         ));
+        live::sync(log);
         match run_ps(
             paths,
             "wu_install",
@@ -586,6 +590,7 @@ pub async fn upgrade(
         .collect();
     if !wg.is_empty() {
         log.push_str(&format!("== winget : {} application(s) ==\n", wg.len()));
+        live::step(JobStep::Install);
         match winget_path() {
             None => {
                 log.push_str("winget introuvable\n");
@@ -597,7 +602,9 @@ pub async fn upgrade(
                         "$ winget upgrade --id {} --exact --silent\n",
                         u.id
                     ));
-                    let out = run(
+                    live::sync(log);
+                    live::done(applied.len() + failed.len());
+                    let out = run_live(
                         &w.to_string_lossy(),
                         &[
                             "upgrade",
@@ -644,6 +651,8 @@ pub async fn upgrade(
             }
         }
     }
+    live::sync(log);
+    live::done(applied.len() + failed.len());
     reboot |= reboot_pending_registry();
     Ok((applied, failed, reboot))
 }

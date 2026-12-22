@@ -29,6 +29,12 @@ pub fn spawn(st: Shared) {
             if let Err(e) = crate::health::check_late_reboots(&st).await {
                 tracing::error!("scheduler/reboot: {e:#}");
             }
+            if let Err(e) = crate::live::flush(&st).await {
+                tracing::error!("scheduler/live: {e:#}");
+            }
+            if let Err(e) = crate::alerts::check_fleet(&st).await {
+                tracing::error!("scheduler/alerts: {e:#}");
+            }
             if n.is_multiple_of(120) {
                 if let Err(e) = cleanup(&st).await {
                     tracing::error!("scheduler/cleanup: {e:#}");
@@ -209,6 +215,14 @@ async fn cleanup(st: &Shared) -> anyhow::Result<()> {
         .await?;
     let limit = db::fmt(now - Duration::days(st.cfg.log.history_days as i64));
     let j = sqlx::query("DELETE FROM jobs WHERE finished_at IS NOT NULL AND finished_at < ?")
+        .bind(&limit)
+        .execute(&st.db)
+        .await?;
+    sqlx::query("DELETE FROM alerts WHERE resolved_at < ? AND muted = 0")
+        .bind(&limit)
+        .execute(&st.db)
+        .await?;
+    sqlx::query("DELETE FROM fleet_daily WHERE day < ?")
         .bind(&limit)
         .execute(&st.db)
         .await?;

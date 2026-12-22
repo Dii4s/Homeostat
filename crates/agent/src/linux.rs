@@ -1,6 +1,7 @@
 //! Debian (13 « Trixie » et versions récentes) : dpkg / apt.
 
-use crate::sysinfo::{natural_cmp, run, Output};
+use crate::live;
+use crate::sysinfo::{natural_cmp, run, run_live, Output};
 use crate::{ApplyOutcome, Collected};
 use anyhow::{bail, Result};
 use homeostat_common::*;
@@ -294,7 +295,8 @@ const UNIT_POLL: Duration = Duration::from_secs(2);
 
 /// Attend la fin d'une unité. Les erreurs de connexion au bus ne comptent pas
 /// comme « terminée » ; une unité absente doit l'être plusieurs fois de suite.
-async fn wait_unit(unit: &str, timeout: Duration) -> Result<UnitEnd> {
+async fn wait_unit(c: &UnitCtx, timeout: Duration) -> Result<UnitEnd> {
+    let unit = c.unit.as_str();
     let start = std::time::Instant::now();
     let mut gone = 0;
     loop {
@@ -325,6 +327,10 @@ async fn wait_unit(unit: &str, timeout: Duration) -> Result<UnitEnd> {
                 "unité {unit} : délai de {}s dépassé (elle continue de tourner)",
                 timeout.as_secs()
             );
+        }
+        // Journal en direct : la sortie de l'unité jusqu'ici.
+        if let Ok(b) = std::fs::read(c.log()) {
+            live::tail(&String::from_utf8_lossy(&b));
         }
         tokio::time::sleep(UNIT_POLL).await;
     }
@@ -384,7 +390,7 @@ async fn run_in_unit(
             started.combined().trim()
         );
     }
-    let end = wait_unit(&c.unit, timeout).await?;
+    let end = wait_unit(c, timeout).await?;
     Ok(collect_unit(c, &end).await)
 }
 
@@ -398,7 +404,7 @@ async fn run_pkg(
 ) -> Result<Output> {
     match ctx {
         Some(c) if has_systemd() => run_in_unit(c, program, args, timeout).await,
-        _ => run(program, args, APT_ENV, timeout).await,
+        _ => run_live(program, args, APT_ENV, timeout).await,
     }
 }
 
@@ -474,7 +480,8 @@ pub async fn resume(job: i64, dir: &Path, log: &mut String) -> Option<ApplyOutco
                         c.unit
                     ));
                 }
-                match wait_unit(&c.unit, Duration::from_secs(3 * 3600)).await {
+                live::sync(log);
+                match wait_unit(&c, Duration::from_secs(3 * 3600)).await {
                     Ok(e) => e,
                     Err(e) => {
                         error.get_or_insert(format!("{e:#}"));
@@ -490,6 +497,7 @@ pub async fn resume(job: i64, dir: &Path, log: &mut String) -> Option<ApplyOutco
             };
             let out = collect_unit(&c, &end).await;
             log.push_str(&format!("\n$ (unité {})\n{}", c.unit, out.combined()));
+            live::sync(log);
             match end.code {
                 Some(0) => {}
                 // Nettoyage en échec : avertissement seulement, le patch a réussi.
@@ -1061,6 +1069,7 @@ async fn configure_pending(ctx: Option<&UnitCtx>, log: &mut String) -> Result<()
     log.push_str(&format!(
         "\n$ dpkg --configure -a (installation précédente inachevée)\n{audit}\n"
     ));
+    live::sync(log);
     let fix = run_pkg(
         ctx.map(|c| c.sub("configure")).as_ref(),
         "dpkg",
@@ -1069,6 +1078,7 @@ async fn configure_pending(ctx: Option<&UnitCtx>, log: &mut String) -> Result<()
     )
     .await?;
     log.push_str(&fix.combined());
+    live::sync(log);
     if !fix.ok() {
         bail!(
             "dpkg --configure -a a échoué (code {}) : {}",
@@ -1110,9 +1120,14 @@ pub async fn upgrade(
     }
     if error.is_none() {
         log.push_str(&format!("$ apt-get {}\n", args.join(" ")));
+        live::sync(log);
+        live::expect(names.len(), names.clone());
+        live::step(JobStep::Download);
         match run_pkg(ctx, "apt-get", &args, Duration::from_secs(3 * 3600)).await {
             Ok(out) => {
+                live::tail(&out.stdout);
                 log.push_str(&out.combined());
+                live::sync(log);
                 if !out.ok() {
                     error = Some(format!(
                         "apt-get a échoué (code {}) : {}",
@@ -1157,6 +1172,8 @@ pub async fn autoremove(ctx: Option<&UnitCtx>, log: &mut String) -> Result<Vec<S
     let mut args: Vec<&str> = APT_OPTS.to_vec();
     args.push("autoremove");
     log.push_str(&format!("\n$ apt-get {}\n", args.join(" ")));
+    live::sync(log);
+    live::step(JobStep::Cleanup);
     let out = run_pkg(
         ctx.map(|c| c.sub("autoremove")).as_ref(),
         "apt-get",
@@ -1365,6 +1382,7 @@ pub async fn repair(
         save_state(ctx, &before, &[], allow_remove);
     }
     log.push_str("\n$ dpkg --configure -a\n");
+    live::sync(log);
     match run_pkg(
         ctx.map(|c| c.sub("configure")).as_ref(),
         "dpkg",
@@ -1379,6 +1397,7 @@ pub async fn repair(
     let mut args: Vec<&str> = APT_OPTS.to_vec();
     args.extend(fix_args(&reinstall));
     log.push_str(&format!("\n$ apt-get {}\n", args.join(" ")));
+    live::sync(log);
     let out = match run_pkg(ctx, "apt-get", &args, Duration::from_secs(3 * 3600)).await {
         Ok(o) => o,
         Err(e) => return (vec![], Some(format!("apt-get -f install : {e:#}"))),

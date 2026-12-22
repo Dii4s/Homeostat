@@ -7,9 +7,11 @@
 #![allow(clippy::type_complexity)]
 
 mod agent_api;
+mod alerts;
 mod config;
 mod db;
 mod health;
+mod live;
 mod logging;
 mod notify;
 mod pki;
@@ -237,6 +239,7 @@ async fn run(cfg: Config) -> anyhow::Result<()> {
         db,
         pki,
         wakeups: Default::default(),
+        live: Default::default(),
         http,
         started_at: chrono::Utc::now(),
         guards: security::Guards::new(cfg.web.login_max_failures, cfg.web.lockout_minutes),

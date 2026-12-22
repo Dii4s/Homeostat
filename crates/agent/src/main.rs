@@ -2,6 +2,7 @@
 
 mod client;
 mod config;
+mod live;
 mod runner;
 mod sysinfo;
 mod tls;

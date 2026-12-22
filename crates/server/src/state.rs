@@ -15,6 +15,8 @@ pub struct AppState {
     pub db: Db,
     pub pki: Pki,
     pub wakeups: Wakeups,
+    /// Journal des jobs en cours, envoyé par les agents au fil de l'eau.
+    pub live: crate::live::LiveJobs,
     pub http: reqwest::Client,
     pub started_at: chrono::DateTime<chrono::Utc>,
     /// Anti-bruteforce (connexion, enrôlement).

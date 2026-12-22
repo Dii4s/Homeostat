@@ -33,6 +33,10 @@ pub fn router(st: Shared) -> Router {
         .route("/api/v1/poll", get(poll))
         .route("/api/v1/inventory", post(inventory))
         .route("/api/v1/jobs/{id}/start", post(job_start))
+        .route(
+            "/api/v1/jobs/{id}/progress",
+            post(job_progress).layer(axum::extract::DefaultBodyLimit::max(2 * 1024 * 1024)),
+        )
         .route("/api/v1/jobs/{id}/result", post(job_result))
         .merge(scripts::public_routes())
         .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024))
@@ -399,6 +403,7 @@ async fn inventory(
     crate::policy::refresh_banned(&st.db, &host.id, host.group_id).await?;
     crate::health::check_disks(&st, &host.id, &host.name, &inv.disks).await?;
     crate::health::check_reboot(&st, &host.id, &host.name, &inv).await?;
+    crate::alerts::check_host(&st, &host.id).await;
     tracing::info!(
         host = %host.name,
         packages = inv.packages.len(),
@@ -534,6 +539,28 @@ async fn job_start(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Journal en direct : seul l'hôte qui exécute le job peut l'alimenter.
+async fn job_progress(
+    State(st): State<Shared>,
+    host: AgentHost,
+    Path(id): Path<i64>,
+    Json(p): Json<JobProgress>,
+) -> ApiResult<Json<ProgressAck>> {
+    let running: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM jobs WHERE id = ? AND host_id = ? AND status = 'running')",
+    )
+    .bind(id)
+    .bind(&host.id)
+    .fetch_one(&st.db)
+    .await?;
+    if !running {
+        return Err(ApiError::conflict("job inconnu, annulé ou déjà clôturé"));
+    }
+    Ok(Json(ProgressAck {
+        resync: !st.live.apply(id, &p),
+    }))
+}
+
 async fn job_result(
     State(st): State<Shared>,
     host: AgentHost,
@@ -579,6 +606,8 @@ async fn job_result(
     if res.rebooting {
         crate::health::watch_reboot(&st.db, &host.id, id, Utc::now()).await?;
     }
+    crate::live::flush(&st).await?;
+    crate::alerts::check_host(&st, &host.id).await;
     if ok {
         tracing::info!(host = %host.name, job = id, applied = res.applied.len(), rebooting = res.rebooting, "job réussi");
     } else {
