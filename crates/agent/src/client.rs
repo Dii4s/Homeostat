@@ -1,16 +1,18 @@
 //! Client HTTP du canal agents (7171).
 
 use crate::config::{write_private, AgentConfig, Paths};
+use crate::servers::Servers;
 use crate::tls;
 use anyhow::{bail, Context, Result};
 use homeostat_common::*;
+use std::sync::Arc;
 use std::time::Duration;
 
 pub const AGENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub struct Api {
     http: reqwest::Client,
-    base: String,
+    servers: Arc<Servers>,
 }
 
 /// Réponse HTTP en erreur, avec son code (pour distinguer erreurs définitives et transitoires).
@@ -43,15 +45,25 @@ fn build(cfg: rustls::ClientConfig, timeout: Duration) -> Result<reqwest::Client
 }
 
 impl Api {
-    pub fn new(cfg: &AgentConfig, paths: &Paths) -> Result<Self> {
+    pub fn new(cfg: &AgentConfig, paths: &Paths, servers: Arc<Servers>) -> Result<Self> {
         let ca = std::fs::read_to_string(paths.ca())?;
         let cert = std::fs::read_to_string(paths.cert())?;
         let key = std::fs::read_to_string(paths.key())?;
         let tls = tls::mtls_config(&ca, &cert, &key, cfg.relaxed_hostname_check)?;
         Ok(Api {
             http: build(tls, Duration::from_secs(90))?,
-            base: cfg.server_url.trim_end_matches('/').to_string(),
+            servers,
         })
+    }
+
+    /// Ce serveur répond-il à cette adresse, avec notre CA ?
+    pub async fn reachable(&self, base: &str) -> bool {
+        self.http
+            .get(format!("{base}/api/v1/ca"))
+            .timeout(Duration::from_secs(20))
+            .send()
+            .await
+            .is_ok_and(|r| r.status().is_success())
     }
 
     async fn check(resp: reqwest::Response) -> Result<reqwest::Response> {
@@ -72,13 +84,12 @@ impl Api {
     }
 
     /// `jobs` : ceux que l'agent a reçus et pas encore terminés. Le serveur clôt les autres.
-    pub async fn poll(&self, wait: u64, jobs: &[i64]) -> Result<PollResponse> {
+    pub async fn poll(&self, base: &str, wait: u64, jobs: &[i64]) -> Result<PollResponse> {
         let jobs = jobs.iter().map(i64::to_string).collect::<Vec<_>>();
         let r = self
             .http
             .get(format!(
-                "{}/api/v1/poll?wait={wait}&jobs={}",
-                self.base,
+                "{base}/api/v1/poll?wait={wait}&jobs={}",
                 jobs.join(",")
             ))
             .header(HEADER_PROTOCOL, PROTOCOL_VERSION.to_string())
@@ -90,7 +101,7 @@ impl Api {
     pub async fn inventory(&self, inv: &Inventory) -> Result<()> {
         let r = self
             .http
-            .post(format!("{}/api/v1/inventory", self.base))
+            .post(format!("{}/api/v1/inventory", self.servers.current()))
             .json(inv)
             .send()
             .await?;
@@ -102,7 +113,7 @@ impl Api {
     pub async fn job_start(&self, id: i64) -> Result<bool> {
         let r = self
             .http
-            .post(format!("{}/api/v1/jobs/{id}/start", self.base))
+            .post(format!("{}/api/v1/jobs/{id}/start", self.servers.current()))
             .send()
             .await?;
         if r.status() == reqwest::StatusCode::CONFLICT {
@@ -116,7 +127,10 @@ impl Api {
     pub async fn job_progress(&self, id: i64, p: &JobProgress) -> Result<ProgressAck> {
         let r = self
             .http
-            .post(format!("{}/api/v1/jobs/{id}/progress", self.base))
+            .post(format!(
+                "{}/api/v1/jobs/{id}/progress",
+                self.servers.current()
+            ))
             .timeout(std::time::Duration::from_secs(20))
             .json(p)
             .send()
@@ -127,7 +141,10 @@ impl Api {
     pub async fn job_result(&self, id: i64, res: &JobResult) -> Result<()> {
         let r = self
             .http
-            .post(format!("{}/api/v1/jobs/{id}/result", self.base))
+            .post(format!(
+                "{}/api/v1/jobs/{id}/result",
+                self.servers.current()
+            ))
             .json(res)
             .send()
             .await?;
@@ -141,7 +158,7 @@ impl Api {
         let (key, csr_pem) = new_key_and_csr()?;
         let r = self
             .http
-            .post(format!("{}/api/v1/renew", self.base))
+            .post(format!("{}/api/v1/renew", self.servers.current()))
             .json(&RenewRequest { csr_pem })
             .send()
             .await?;

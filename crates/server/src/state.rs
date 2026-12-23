@@ -14,8 +14,11 @@ pub struct AppState {
     /// Référence à soi-même, pour les tâches lancées en arrière-plan.
     pub this: Weak<AppState>,
     pub cfg: Config,
+    pub cfg_path: std::path::PathBuf,
     pub db: Db,
     pub pki: Pki,
+    /// Chiffre les secrets gardés en base.
+    pub vault: crate::vault::Vault,
     pub wakeups: Wakeups,
     /// Journal des jobs en cours, envoyé par les agents au fil de l'eau.
     pub live: crate::live::LiveJobs,
@@ -27,6 +30,52 @@ pub struct AppState {
     pub guards: crate::security::Guards,
     /// Reverse proxies autorisés à fournir X-Forwarded-*.
     pub proxies: crate::security::TrustedProxies,
+    /// Connexions en attente du code de double authentification.
+    pub tickets: crate::web::mfa::Tickets,
+    /// Une sauvegarde à la fois.
+    pub backup_lock: tokio::sync::Mutex<()>,
+    /// Une préparation de restauration à la fois.
+    pub restore_lock: tokio::sync::Mutex<()>,
+    /// Redémarrage demandé par l'interface (restauration).
+    pub restart: Notify,
+}
+
+impl AppState {
+    pub fn new(
+        cfg: Config,
+        cfg_path: std::path::PathBuf,
+        db: Db,
+        pki: Pki,
+    ) -> anyhow::Result<Shared> {
+        let http = reqwest::Client::builder()
+            .use_rustls_tls()
+            .timeout(std::time::Duration::from_secs(20))
+            .user_agent(concat!("homeostat/", env!("CARGO_PKG_VERSION")))
+            .build()?;
+        let guards =
+            crate::security::Guards::new(cfg.web.login_max_failures, cfg.web.lockout_minutes);
+        let proxies = crate::security::TrustedProxies::parse(&cfg.web.trusted_proxies)?;
+        let vault = crate::vault::Vault::load_or_create(&cfg.pki_dir())?;
+        Ok(Arc::new_cyclic(|this| AppState {
+            this: this.clone(),
+            cfg,
+            cfg_path,
+            db,
+            pki,
+            vault,
+            wakeups: Default::default(),
+            live: Default::default(),
+            http,
+            started_at: chrono::Utc::now(),
+            guards,
+            proxies,
+            notices: Default::default(),
+            tickets: Default::default(),
+            backup_lock: Default::default(),
+            restore_lock: Default::default(),
+            restart: Notify::new(),
+        }))
+    }
 }
 
 /// Long-poll d'un host : réveil à la création d'un job, et numéro de l'attente en cours.

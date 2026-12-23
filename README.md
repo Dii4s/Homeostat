@@ -12,7 +12,9 @@ Gestion centralisée des mises à jour pour parcs **Debian 13** et **Windows**, 
 - Interface web (port **7272**) : tableau de bord, hosts, planification, alertes, recherche globale (`Ctrl K`), thème clair ou sombre
 - **Journal en direct** des patchs : étape, avancement, sortie d'apt ou de winget
 - Canal agents **mTLS** (port **7171**) avec CA interne et enrôlement par jeton à usage unique
-- Authentification **locale**, **LDAP / Active Directory**, **OIDC**
+- Authentification **locale**, **LDAP / Active Directory**, **OIDC**, avec **double authentification** par application
+- **Groupes d'utilisateurs** : lecture ou modification par rubrique, sur tout le parc ou certains groupes de hosts
+- **Sauvegarde chiffrée** quotidienne et restauration depuis l'interface
 - Déploiement **Docker** ou **paquet `.deb` natif** (le service se crée tout seul)
 - Journaux fichiers à rotation, audit complet, sortie de chaque patch
 - **Notifications** : e-mail, Discord, Telegram, ntfy, Gotify, webhook
@@ -101,7 +103,8 @@ L'installation crée l'utilisateur système, les répertoires et le service `hom
 1. Ouvrir `https://<serveur>:7272` (certificat auto-signé au départ : accepter l'exception, ou fournir le vôtre dans `server.toml`, section `[web]`).
 2. Se connecter en `admin` avec le mot de passe initial.
 3. Le changement de mot de passe est **imposé** à cette première connexion ; le fichier `initial-admin-password` est alors supprimé automatiquement.
-4. Optionnel : **Utilisateurs** pour créer d'autres comptes ; LDAP/AD et OIDC se configurent dans `server.toml` (voir [`docs/TECHNIQUE.md`](docs/TECHNIQUE.md)).
+4. **Paramètres → Sauvegarde** : choisir un mot de passe et activer la sauvegarde quotidienne.
+5. Optionnel : **Utilisateurs** pour créer d'autres comptes ; LDAP/AD et OIDC se configurent dans `server.toml` (voir [`docs/TECHNIQUE.md`](docs/TECHNIQUE.md)).
 
 ### 3. Ajouter les machines
 

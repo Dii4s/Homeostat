@@ -450,6 +450,9 @@ pub struct AgentSettings {
     /// Rechercher Docker et suivre ses conteneurs sur ce host.
     #[serde(default)]
     pub docker: bool,
+    /// URL du serveur, dans l'ordre d'essai (nom, puis adresses de secours). Vide : inchangé.
+    #[serde(default)]
+    pub servers: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

@@ -4,6 +4,7 @@ mod client;
 mod config;
 mod live;
 mod runner;
+mod servers;
 mod sysinfo;
 mod tls;
 mod winget_parse;

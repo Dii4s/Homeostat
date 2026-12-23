@@ -9,8 +9,14 @@ const S = { user: null, settings: null, groups: [], timer: null, counts: null, r
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
 const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const ROLE_RANK = { viewer: 0, operator: 1, admin: 2 };
-const can = (role) => S.user && ROLE_RANK[S.user.role] >= ROLE_RANK[role];
+// Droits du compte connecté. Le serveur revérifie tout : ici, on ne fait que montrer ce qui sert.
+const LEVEL = { none: 0, read: 1, write: 2 };
+const atLeast = (have, want) => (LEVEL[have] || 0) >= LEVEL[want];
+// Sur une partie du parc au moins, sur tout le parc, sur un host ou un groupe précis.
+const can = (area, want = 'write') => !!S.user && atLeast(S.user.access.anywhere[area], want);
+const canAll = (area, want = 'write') => !!S.user && atLeast(S.user.access.everywhere[area], want);
+const canOn = (x, area, want = 'write') => !!x.rights && atLeast(x.rights[area], want);
+const isAdmin = () => !!S.user && S.user.access.admin;
 
 function fmtDate(s) {
   if (!s) return '—';
@@ -46,7 +52,7 @@ async function api(method, path, body) {
     opts.body = JSON.stringify(body);
   }
   const r = await fetch('/api' + path, opts);
-  if (r.status === 401 && path !== '/auth/login') {
+  if (r.status === 401 && path !== '/auth/login' && path !== '/auth/mfa') {
     S.user = null;
     showLogin();
     throw new Error('Session expirée');
@@ -174,6 +180,7 @@ async function showLogin(error) {
   $('#modal-root').innerHTML = '';
   $('#app').classList.add('hidden');
   $('#login').classList.remove('hidden');
+  loginStep(null);
   try {
     const p = await fetch('/api/auth/providers').then((r) => r.json());
     $('#login-local').classList.toggle('hidden', !(p.local || p.ldap));
@@ -188,15 +195,34 @@ async function showLogin(error) {
   $('#login-error').classList.toggle('hidden', !msg);
 }
 
+// Seconde étape : le mot de passe est bon, reste le code de l'application.
+let loginTicket = null;
+function loginStep(ticket) {
+  loginTicket = ticket;
+  $('#login-pass').classList.toggle('hidden', !!ticket);
+  $('#login-code').classList.toggle('hidden', !ticket);
+  $$('#login-pass input').forEach((i) => (i.disabled = !!ticket));
+  const code = $('#login-code input');
+  code.disabled = !ticket;
+  code.value = '';
+  if (ticket) { $('#login-error').classList.add('hidden'); code.focus(); }
+}
+$('#login-back').addEventListener('click', () => { loginStep(null); $('#login-error').classList.add('hidden'); });
+
 $('#login-form').addEventListener('submit', async (e) => {
   e.preventDefault();
   const f = new FormData(e.target);
   try {
-    S.user = await api('POST', '/auth/login', { username: f.get('username'), password: f.get('password') });
+    const r = loginTicket ? await api('POST', '/auth/mfa', { ticket: loginTicket, code: f.get('code') })
+      : await api('POST', '/auth/login', { username: f.get('username'), password: f.get('password') });
+    if (r.mfa === true && r.ticket) { $('#login-form [name=password]').value = ''; return loginStep(r.ticket); }
+    S.user = r;
     e.target.reset();
     if (location.hash.startsWith('#/login')) location.hash = '#/dashboard';
     await enterApp();
   } catch (err) {
+    if (/délai dépassé/.test(err.message)) loginStep(null);
+    if (loginTicket) { $('#login-code input').value = ''; $('#login-code input').focus(); }
     $('#login-error').textContent = err.message;
     $('#login-error').classList.remove('hidden');
   }
@@ -238,13 +264,33 @@ function forcePasswordChange() {
   });
 }
 
+// Double authentification imposée : rien d'autre ne répond avant sa mise en place.
+function forceMfaSetup() {
+  return new Promise((resolve) => {
+    const root = $('#modal-root');
+    root.innerHTML = `<div class="modal-bg"><div class="modal"><div class="modal-head"><h2>Double authentification obligatoire</h2></div>
+      <div class="modal-body"><p style="margin-top:0">L'administrateur la demande pour votre compte. Il faut une application d'authentification sur votre téléphone.</p><div id="fm"></div></div>
+      <div class="modal-foot"><button class="btn" id="fm-out">Déconnexion</button></div></div></div>`;
+    $('#fm-out', root).onclick = async () => { try { await api('POST', '/auth/logout'); } catch { /* ignore */ } location.reload(); };
+    mfaSetup($('#fm', root), async () => { root.innerHTML = ''; S.user = await api('GET', '/auth/me'); resolve(); });
+  });
+}
+
 async function enterApp() {
   $('#login').classList.add('hidden');
   if (S.user.must_change_password) await forcePasswordChange();
+  // Relu : le changement de mot de passe peut laisser place à cette obligation.
+  if (S.user.must_setup_mfa) await forceMfaSetup();
   $('#app').classList.remove('hidden');
   const source = { local: 'compte local', ldap: 'LDAP', oidc: 'SSO' }[S.user.source] || esc(S.user.source);
-  $('#whoami').innerHTML = `${esc(S.user.display_name || S.user.username)}<small>${ROLES[S.user.role]}, ${source}</small>`;
-  $$('#nav a[data-min-role]').forEach((a) => a.classList.toggle('hidden', !can(a.dataset.minRole)));
+  $('#whoami').innerHTML = `${esc(S.user.display_name || S.user.username)}<small>${ROLES[S.user.role][0]}, ${source}</small>`;
+  $$('#nav a[data-area]').forEach((a) => a.classList.toggle('hidden', !a.dataset.area.split(' ').some((x) => can(x, 'read'))));
+  // Un titre sans aucune entrée visible disparaît aussi.
+  $$('#nav h6').forEach((t) => {
+    let e = t.nextElementSibling, shown = false;
+    for (; e && e.tagName === 'A'; e = e.nextElementSibling) shown ||= !e.classList.contains('hidden');
+    t.classList.toggle('hidden', !shown);
+  });
   try { S.settings = await api('GET', '/settings'); } catch { /* ignore */ }
   route();
   refreshCounts();
@@ -342,6 +388,7 @@ const ROUTES = [
   [/^#\/logs$/, pageLogs],
   [/^#\/users$/, pageUsers],
   [/^#\/settings$/, pageSettings],
+  [/^#\/account$/, pageAccount],
 ];
 
 async function route() {
@@ -376,6 +423,7 @@ const main = () => $('#main');
 // ---------------------------------------------------------------------------
 // Un problème : icône, titre, détail, date.
 const todo = (critical, title, text, when = '') => `<div class="todo">${ico(critical ? 'circle-x' : 'triangle-alert', critical ? 'crit' : 'warn')}<div>${title}<p>${text}</p></div>${when ? `<span>${when}</span>` : ''}</div>`;
+const canScan = () => can('patches') || can('containers');
 const hostLink = (id, name) => `<a class="lk" href="#/hosts/${esc(id)}">${esc(name)}</a>`;
 
 async function pageDashboard() {
@@ -392,8 +440,8 @@ async function pageDashboard() {
     main().innerHTML = `
       <div class="page-head"><div><h1>Vue du parc</h1><div class="sub muted">${d.hosts_total
         ? d.hosts_with_updates ? `${plural(d.hosts_with_updates, 'host')} sur ${d.hosts_total} ${d.hosts_with_updates > 1 ? 'ont' : 'a'} des mises à jour en attente` : 'Aucune mise à jour en attente'
-        : 'Ajoutez un premier host pour commencer'}</div></div>
-        <div class="actions">${can('operator') ? `${d.hosts_total ? `<button class="btn" id="scan-all">${ico('refresh-cw', 's')}Tout scanner</button>` : ''}<button class="btn primary" id="add-host">${ico('plus', 's')}Ajouter un host</button>` : ''}</div></div>
+        : can('hosts') ? 'Ajoutez un premier host pour commencer' : 'Aucun host visible avec vos droits'}</div></div>
+        <div class="actions">${d.hosts_total && canScan() ? `<button class="btn" id="scan-all">${ico('refresh-cw', 's')}Tout scanner</button>` : ''}${can('hosts') ? `<button class="btn primary" id="add-host">${ico('plus', 's')}Ajouter un host</button>` : ''}</div></div>
       <div class="panel strip">
         ${kpi('#/hosts', 'server', 'Hosts en ligne', d.hosts_online, `sur ${d.hosts_total}${offline}`)}
         ${kpi('#/hosts?filter=updates', 'package', 'Mises à jour en attente', d.updates_pending, `sur ${plural(d.hosts_with_updates, 'host')}${d.containers_pending ? `, et ${plural(d.containers_pending, 'conteneur')}` : ''}`)}
@@ -456,6 +504,7 @@ function osBars(systems) {
 
 // history : [[jour, en attente, dont sécurité], …], un relevé par jour.
 function lineChart(el, history) {
+  if (!canAll('patches', 'read')) { el.innerHTML = '<div class="empty">Cette courbe compte tout le parc : elle demande la lecture des patchs sur tous les hosts.</div>'; return; }
   if (history.length < 2) {
     el.innerHTML = `<div class="empty">${history.length ? `Premier relevé aujourd'hui : ${history[0][1]} en attente, dont ${history[0][2]} de sécurité. La courbe commence demain.` : 'La courbe commence avec le premier inventaire.'}</div>`;
     return;
@@ -514,15 +563,18 @@ async function loadGroups() {
   S.groups = await api('GET', '/groups');
   return S.groups;
 }
-const groupOptions = (sel, empty = 'Aucun groupe') =>
-  `<option value="">${empty}</option>` + S.groups.map((g) => `<option value="${g.id}" ${String(sel) === String(g.id) ? 'selected' : ''}>${esc(g.name)}</option>`).join('');
+const groupOptions = (sel, empty = 'Aucun groupe', groups = S.groups) =>
+  (empty ? `<option value="">${empty}</option>` : '') + groups.map((g) => `<option value="${g.id}" ${String(sel) === String(g.id) ? 'selected' : ''}>${esc(g.name)}</option>`).join('');
+
+// Groupes où ce compte peut ranger un host. Sans groupe : il faut les droits sur tout le parc.
+const groupChoices = (sel) => groupOptions(sel, canAll('hosts') ? 'Aucun groupe' : '', S.groups.filter((g) => canOn(g, 'hosts')));
 
 async function pageHosts() {
   await loadGroups();
   const params = new URLSearchParams(location.hash.split('?')[1] || '');
   main().innerHTML = `
     <div class="page-head"><div><h1>Hosts</h1><div class="sub muted" id="hosts-sub"></div></div>
-      <div class="actions">${can('operator') ? `<button class="btn primary" id="add-host">${ico('plus', 's')}Ajouter un host</button>` : ''}</div></div>
+      <div class="actions">${can('hosts') ? `<button class="btn primary" id="add-host">${ico('plus', 's')}Ajouter un host</button>` : ''}</div></div>
     <div class="toolbar">
       <input type="search" id="f-search" placeholder="Filtrer par nom ou adresse IP" aria-label="Filtrer">
       <select id="f-state" aria-label="État"><option value="">Tous les états</option><option value="online">En ligne</option><option value="offline">Hors ligne</option><option value="error">En erreur</option><option value="pending">À enrôler</option></select>
@@ -531,9 +583,9 @@ async function pageHosts() {
       <select id="f-group" aria-label="Groupe">${groupOptions('', 'Tous les groupes')}</select>
     </div>
     <div id="bulk" class="bulkbar hidden"><b id="bulk-n"></b>
-      <button class="btn small" data-bulk="scan">Scanner</button><button class="btn small primary" data-bulk="upgrade">Patcher</button>
-      <button class="btn small" data-bulk="containers">Mettre à jour les conteneurs</button>
-      <button class="btn small danger" data-bulk="reboot">Redémarrer</button></div>
+      <button class="btn small" data-bulk="scan">Scanner</button>${can('patches') ? '<button class="btn small primary" data-bulk="upgrade">Patcher</button>' : ''}
+      ${can('containers') ? '<button class="btn small" data-bulk="containers">Mettre à jour les conteneurs</button>' : ''}
+      ${can('patches') ? '<button class="btn small danger" data-bulk="reboot">Redémarrer</button>' : ''}</div>
     <div class="panel flush"><div class="table-wrap" id="hosts-table"></div></div>`;
   if (params.get('filter')) $('#f-need').value = params.get('filter');
   if (params.get('state')) $('#f-state').value = params.get('state');
@@ -549,7 +601,7 @@ async function pageHosts() {
     $('#hosts-sub').textContent = `${plural(hosts.length, 'host')}${filtered ? ' avec ces filtres' : ''}`;
     const top = $('#hosts-table').scrollTop;
     $('#hosts-table').innerHTML = hosts.length ? `<table><thead><tr>
-      ${can('operator') ? '<th class="check"><input type="checkbox" id="sel-all" aria-label="Tout sélectionner"></th>' : ''}
+      ${canScan() ? '<th class="check"><input type="checkbox" id="sel-all" aria-label="Tout sélectionner"></th>' : ''}
       <th>Host</th><th>Système</th><th>Groupe</th><th>État</th><th>Mises à jour</th><th>À surveiller</th><th>Dernier contact</th><th>Agent</th></tr></thead><tbody>
       ${hosts.map((h) => { const known = h.status === 'active' && h.last_inventory_at; const watch = [
         h.reboot_required && pill('warn', 'rotate-cw', 'Redémarrage requis'),
@@ -560,16 +612,16 @@ async function pageHosts() {
         h.container_faults && pill('err', 'container', 'Conteneurs', h.container_faults),
         !h.container_faults && h.last_containers_status === 'failed' && pill(h.broken_containers ? 'err' : 'warn', 'container', 'Conteneurs', h.last_containers_error || ''),
       ].filter(Boolean); return `<tr class="clickable" data-href="#/hosts/${h.id}">
-        ${can('operator') ? `<td class="check"><input type="checkbox" class="sel" value="${h.id}" aria-label="Sélectionner ${esc(h.name)}" ${sel.has(h.id) ? 'checked' : ''} ${h.status !== 'active' ? 'disabled' : ''}></td>` : ''}
+        ${canScan() ? `<td class="check"><input type="checkbox" class="sel" value="${h.id}" aria-label="Sélectionner ${esc(h.name)}" ${sel.has(h.id) ? 'checked' : ''} ${h.status !== 'active' || !(canOn(h, 'patches') || canOn(h, 'containers')) ? 'disabled' : ''}></td>` : ''}
         <td>${hostLink(h.id, h.name)}<div class="small muted">${esc(JSON.parse(h.ip_addresses || '[]').slice(0, 1).join('') || h.hostname || '')}</div></td>
         <td>${osName(h)}</td>
         <td class="muted">${esc(h.group_name || '')}</td>
         <td>${h.active_jobs ? '<span class="live">Au travail</span>' : statePill(h.state)}</td>
-        <td class="nowrap">${!known ? '' : h.pending_updates ? `${h.pending_updates}${h.security_updates ? ` ${pill('err', 'shield-alert', h.security_updates, 'dont sécurité')}` : ''}` : h.pending_containers ? '' : '<span class="muted">à jour</span>'}${known && h.pending_containers ? ` ${pill('', 'container', h.pending_containers, `${plural(h.pending_containers, 'conteneur')} à mettre à jour`)}` : ''}</td>
+        <td class="nowrap">${!known || !canOn(h, 'patches', 'read') ? '' : h.pending_updates ? `${h.pending_updates}${h.security_updates ? ` ${pill('err', 'shield-alert', h.security_updates, 'dont sécurité')}` : ''}` : h.pending_containers ? '' : '<span class="muted">à jour</span>'}${known && h.pending_containers ? ` ${pill('', 'container', h.pending_containers, `${plural(h.pending_containers, 'conteneur')} à mettre à jour`)}` : ''}</td>
         <td><span class="pills" style="margin:0">${watch.join('')}</span></td>
         <td class="muted nowrap">${h.status === 'pending' ? `jeton jusqu'au ${fmtDate(h.enroll_expires_at)}` : ago(h.last_seen)}</td>
         <td class="muted">${esc(h.agent_version || '')}</td></tr>`; }).join('')}</tbody></table>`
-      : `<div class="empty">${filtered ? 'Aucun host ne correspond à ces filtres' : 'Aucun host. Ajoutez-en un pour obtenir sa commande d\'installation.'}</div>`;
+      : `<div class="empty">${filtered ? 'Aucun host ne correspond à ces filtres' : can('hosts') ? 'Aucun host. Ajoutez-en un pour obtenir sa commande d\'installation.' : 'Aucun host visible avec vos droits.'}</div>`;
     $('#hosts-table').scrollTop = top;
     bindRows($('#hosts-table'));
     const upd = () => { $('#bulk').classList.toggle('hidden', !sel.size); $('#bulk-n').textContent = `${plural(sel.size, 'host')} sélectionné${sel.size > 1 ? 's' : ''}`; };
@@ -585,27 +637,33 @@ async function pageHosts() {
     const action = b.dataset.bulk;
     if (action !== 'scan' && !(await confirmBox('Action groupée', `${{ upgrade: 'Patcher', reboot: 'Redémarrer', containers: 'Mettre à jour les conteneurs de' }[action]} ${plural(sel.size, 'host')} ?`, action === 'reboot'))) return;
     const r = await run(() => api('POST', '/hosts/bulk', { host_ids: [...sel], action }));
-    toast(`${plural(r.created.length, 'opération')} en file${r.skipped.length ? `, ${plural(r.skipped.length, 'host')} ${action === 'containers' ? 'sans conteneur à mettre à jour, ' : ''}déjà au travail ou injoignable${r.skipped.length > 1 ? 's' : ''}` : ''}`, 'ok');
+    toast(`${plural(r.created.length, 'opération')} en file${r.skipped.length ? `, ${plural(r.skipped.length, 'host')} ${action === 'containers' ? 'sans conteneur à mettre à jour, ' : ''}déjà au travail, injoignable${r.skipped.length > 1 ? 's' : ''} ou hors de vos droits` : ''}`, 'ok');
     sel.clear(); render();
   }));
   if ($('#add-host')) $('#add-host').onclick = () => addHostModal(render);
   await render();
-  if (params.get('add') && can('operator')) addHostModal(render);
+  if (params.get('add') && can('hosts')) addHostModal(render);
   autoRefresh(render, 20000);
 }
 
 // Commande d'installation, puis suivi de l'enrôlement jusqu'au premier inventaire.
-function enrollView(name, os, e) {
-  const cmd = os === 'windows' ? e.commands.windows : e.commands.debian;
-  return `<div class="cmd-head"><span>Sur la machine, ${os === 'windows' ? 'dans PowerShell en administrateur' : 'en root ou avec sudo'}</span>${copyBtn(cmd)}</div>
-    <div class="cmd">${esc(cmd)}</div>
-    <ol class="prog" id="enroll-steps"></ol>
-    <details style="margin-top:18px"><summary class="small muted">Installation manuelle</summary>
+function enrollView(os, e) {
+  const seg = e.commands.length > 1 ? `<div class="field-title">Joindre le serveur par</div><div class="seg" id="via">${e.commands.map((c, i) => {
+    const host = c.server_url.replace('https://', '').replace(/:\d+$/, '');
+    return `<label><input type="radio" name="via" value="${i}" ${i ? '' : 'checked'}>${esc(host)}</label>`;
+  }).join('')}</div><p class="small muted">Prenez l'adresse IP si la machine ne résout pas le nom. L'agent connaît ensuite les deux et passe de l'une à l'autre.</p>` : '';
+  return `${seg}<div id="enroll-cmd"></div><ol class="prog" id="enroll-steps"></ol><div id="enroll-manual"></div>`;
+}
+function drawEnroll(root, os, e, i) {
+  const c = e.commands[i], cmd = os === 'windows' ? c.windows : c.debian;
+  $('#enroll-cmd', root).innerHTML = `<div class="cmd-head"><span>Sur la machine, ${os === 'windows' ? 'dans PowerShell en administrateur' : 'en root ou avec sudo'}</span>${copyBtn(cmd)}</div>
+    <div class="cmd">${esc(cmd)}</div>`;
+  $('#enroll-manual', root).innerHTML = `<details style="margin-top:18px"><summary class="small muted">Installation manuelle</summary>
       <dl class="dl small" style="margin-top:8px">
-        <dt>Serveur</dt><dd class="mono">${esc(e.commands.server_url)}</dd>
+        <dt>Serveur</dt><dd class="mono">${esc(c.server_url)}</dd>
         <dt>Jeton</dt><dd class="mono">${esc(e.token)}</dd>
-        <dt>Empreinte CA</dt><dd class="mono">${esc(e.commands.ca_fingerprint)}</dd>
-        <dt>Commande</dt><dd class="mono">homeostat-agent enroll --server ${esc(e.commands.server_url)} --token ${esc(e.token)} --ca-fingerprint ${esc(e.commands.ca_fingerprint)}</dd>
+        <dt>Empreinte CA</dt><dd class="mono">${esc(c.ca_fingerprint)}</dd>
+        <dt>Commande</dt><dd class="mono">homeostat-agent enroll --server ${esc(c.server_url)} --token ${esc(e.token)} --ca-fingerprint ${esc(c.ca_fingerprint)}</dd>
       </dl></details>`;
 }
 
@@ -640,10 +698,12 @@ function followEnroll(id, e, previous, onReady) {
 }
 
 function enrollModal(h, e, onDone) {
-  const m = modal(`Installer l'agent sur ${h.name}`, enrollView(h.name, h.os, e), {
+  const m = modal(`Installer l'agent sur ${h.name}`, enrollView(h.os, e), {
     foot: `<a class="btn" href="#/hosts/${esc(h.id)}" id="see-host">Voir le host</a><button class="btn" data-close>Fermer</button>`,
   });
   $('#see-host', m.root).onclick = m.close;
+  drawEnroll(m.root, h.os, e, 0);
+  $$('[name=via]', m.root).forEach((x) => (x.onchange = () => drawEnroll(m.root, h.os, e, +x.value)));
   followEnroll(h.id, e, h.enrolled_at, () => { $('#see-host')?.classList.add('primary'); if (onDone) onDone(); });
 }
 
@@ -654,9 +714,9 @@ function addHostModal(onDone) {
       <label>Nom affiché<input name="name" required maxlength="100" placeholder="srv-web-01"></label>
       <div class="field-title">Système d'exploitation</div>
       <div class="os-choice">${os('debian', 'Debian', '12, 13 et dérivées, par APT', true)}${os('windows', 'Windows', '10, 11, Server, par Windows Update et winget')}</div>
-      <label class="inline opt" id="add-docker"><input type="checkbox" name="docker"><span><b class="strong">Cette machine a Docker</b><br>
+      <label class="inline opt ${can('containers') ? '' : 'gone'}" id="add-docker"><input type="checkbox" name="docker"><span><b class="strong">Cette machine a Docker</b><br>
         <span class="small muted">L'agent cherche Docker et suit les mises à jour des conteneurs Docker Compose. S'il ne le trouve pas, il dit ce qui manque et comment y remédier.</span></span></label>
-      <label>Groupe<select name="group_id">${groupOptions('')}</select></label>
+      <label>Groupe<select name="group_id">${groupChoices('')}</select></label>
       <label>Notes<textarea name="notes" placeholder="Rôle, responsable, contraintes de redémarrage"></textarea></label>
     </form>`, { foot: '<button class="btn" data-close>Annuler</button><button class="btn primary" id="add-ok" type="submit" form="add-form">Créer et générer la commande</button>' });
   const f = $('#add-form', m.root);
@@ -718,9 +778,10 @@ function hostProblems(h) {
 const REBOOT = { never: 'jamais', if_required: 'si nécessaire', always: 'toujours' };
 const POLICY_FROM = { host: 'Politique propre à ce host', group: 'Politique du groupe', global: 'Politique globale' };
 function nextPatchPanel(h, p, source, next) {
+  if (!p) return '';
   const when = p.mode === 'manual' ? 'À la demande' : p.mode === 'instant' ? `Vérification ${every(p.scan_interval)}` : next ? new Date(next).toLocaleString('fr-FR', { weekday: 'long', day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit' }) : '—';
   const bans = blockedList(p.blocked).map((b) => BLOCK_LABEL[b] || b);
-  return `<section class="panel"><div class="panel-head" style="margin-bottom:10px"><h2>Mises à jour automatiques</h2>${can('operator') ? '<button class="btn small" data-go="policy">Régler</button>' : ''}</div><div class="strong" style="font-size:16px">${esc(when[0].toUpperCase() + when.slice(1))}</div>
+  return `<section class="panel"><div class="panel-head" style="margin-bottom:10px"><h2>Mises à jour automatiques</h2>${canOn(h, 'policies') ? '<button class="btn small" data-go="policy">Régler</button>' : ''}</div><div class="strong" style="font-size:16px">${esc(when[0].toUpperCase() + when.slice(1))}</div>
     <p class="muted" style="margin:4px 0 0">${POLICY_FROM[source]}${source === 'group' && h.group_name ? ` ${esc(h.group_name)}` : ''} : ${p.update_scope === 'security' ? 'sécurité uniquement' : 'toutes les mises à jour'}${p.mode === 'instant' ? ', installées dès qu\'elles sont trouvées' : ''}${h.docker && p.containers && p.mode !== 'manual' ? ', conteneurs compris' : ''}, redémarrage ${REBOOT[p.reboot]}${p.mode === 'scheduled' ? `, fenêtre de ${esc(p.window_minutes)} min` : ''}${h.os === 'debian' && p.autoremove ? ', nettoyage après patch' : ''}.</p>
     ${bans.length ? `<p class="small muted" style="margin:8px 0 0">Jamais installés : ${esc(bans.join(', ').toLowerCase())}</p>` : ''}
     ${p.exclusions ? `<p class="small muted" style="margin:8px 0 0">Exclusions : <span class="mono">${esc(p.exclusions)}</span></p>` : ''}</section>`;
@@ -735,29 +796,31 @@ async function pageHost(id) {
   const render = async () => {
     const { host: h, policy, policy_source, next_run } = await api('GET', `/hosts/${id}`);
     policyNow = policy;
-    if (h.os === 'windows' && tab === 'containers') tab = 'updates';
+    const seen = { updates: canOn(h, 'patches', 'read'), containers: h.os === 'debian' && canOn(h, 'containers', 'read'), system: true, network: true, packages: true,
+      jobs: canOn(h, 'patches', 'read') || canOn(h, 'containers', 'read'), policy: canOn(h, 'policies', 'read') };
+    if (!seen[tab]) tab = TABS.find((t) => seen[t]);
     policyHtml = nextPatchPanel(h, policy, policy_source, next_run);
     const ips = JSON.parse(h.ip_addresses || '[]');
-    const op = can('operator'), active = h.status === 'active';
+    const patch = canOn(h, 'patches'), manage = canOn(h, 'hosts'), active = h.status === 'active';
     const btn = (act, icon, label, cls = '', title = '') => `<button class="btn ${cls}" data-act="${act}"${title ? ` title="${title}"` : ''}>${ico(icon, 's')}${label}</button>`;
-    const tabBtn = (k, icon, label, n = '') => `<button data-tab="${k}">${ico(icon, 's')}${label}${n !== '' ? ` <span>${n}</span>` : ''}</button>`;
+    const tabBtn = (k, icon, label, n = '') => !seen[k] ? '' : `<button data-tab="${k}">${ico(icon, 's')}${label}${n !== '' ? ` <span>${n}</span>` : ''}</button>`;
     // L'onglet affiché reste en place pendant que ses données se rechargent.
     const kept = $('#tab') && $('#tab').dataset.tab === tab ? $('#tab').innerHTML : '';
     const scroll = $('.tabs')?.scrollLeft || 0;
     main().innerHTML = `
       <div class="page-head"><div><a class="back" href="#/hosts">${ico('arrow-left', 's')}Hosts</a>${h.active_jobs ? '<span class="live">Opération en cours</span>' : ''}<h1>${esc(h.name)}</h1>
         <div class="pills">${h.state === 'error' ? statePill('online') : statePill(h.state)}
-          ${active && h.last_inventory_at ? (h.pending_updates ? pill(h.security_updates ? 'err' : 'warn', h.security_updates ? 'shield-alert' : 'package', `${h.pending_updates} mise${h.pending_updates > 1 ? 's' : ''} à jour${h.security_updates ? `, dont ${h.security_updates} de sécurité` : ''}`) : pill('ok', 'circle-check', 'À jour')) : ''}
+          ${active && h.last_inventory_at && seen.updates ? (h.pending_updates ? pill(h.security_updates ? 'err' : 'warn', h.security_updates ? 'shield-alert' : 'package', `${h.pending_updates} mise${h.pending_updates > 1 ? 's' : ''} à jour${h.security_updates ? `, dont ${h.security_updates} de sécurité` : ''}`) : pill('ok', 'circle-check', 'À jour')) : ''}
           ${h.pending_containers ? pill('warn', 'container', `${plural(h.pending_containers, 'conteneur')} à mettre à jour`) : ''}
           ${h.reboot_required ? pill('warn', 'rotate-cw', 'Redémarrage requis') : ''}
           ${h.last_patch_status === 'failed' ? pill('err', 'circle-x', 'Dernier patch en échec') : ''}</div></div>
-        <div class="actions">${op && active ? `${btn('scan', 'refresh-cw', 'Scanner')}${btn('reboot', 'rotate-cw', 'Redémarrer')}${h.os === 'debian' ? btn('repair', 'wrench', 'Réparer', '', 'Aperçu puis réparation d\'un système de paquets cassé') : ''}` : ''}
-          ${op ? `<button class="btn" id="regen">${ico('key-round', 's')}${active ? 'Réenrôler' : 'Commande d\'installation'}</button><button class="btn danger" id="del">${ico('trash-2', 's')}Supprimer</button>` : ''}
-          ${op && active ? btn('upgrade', 'play', 'Patcher', 'primary') : ''}</div></div>
+        <div class="actions">${active && (patch || canOn(h, 'containers')) ? btn('scan', 'refresh-cw', 'Scanner') : ''}${patch && active ? `${btn('reboot', 'rotate-cw', 'Redémarrer')}${h.os === 'debian' ? btn('repair', 'wrench', 'Réparer', '', 'Aperçu puis réparation d\'un système de paquets cassé') : ''}` : ''}
+          ${manage ? `<button class="btn" id="regen">${ico('key-round', 's')}${active ? 'Réenrôler' : 'Commande d\'installation'}</button><button class="btn danger" id="del">${ico('trash-2', 's')}Supprimer</button>` : ''}
+          ${patch && active ? btn('upgrade', 'play', 'Patcher', 'primary') : ''}</div></div>
       <dl class="panel strip facts"><div><dt>Système</dt><dd>${h.os_name ? esc(h.os_name) : `${osFamily(h.os)}, inventaire non reçu`}</dd></div><div><dt>En marche depuis</dt><dd>${h.state === 'offline' ? 'hors ligne' : uptime(h.boot_time)}</dd></div>
         <div><dt>Adresse IP</dt><dd>${esc(ips.find((x) => !x.includes(':')) || ips[0] || '—')}</dd></div><div><dt>Groupe</dt><dd>${h.group_id ? `<a href="#/groups/${h.group_id}">${esc(h.group_name)}</a>` : 'aucun'}</dd></div><div><dt>Dernier contact</dt><dd>${ago(h.last_seen)}</dd></div></dl>
       ${hostProblems(h)}
-      <div class="tabs">${tabBtn('updates', 'package', 'Mises à jour', h.pending_updates)}${h.os === 'debian' ? tabBtn('containers', 'container', 'Conteneurs', h.docker && !h.docker_issue ? h.container_count : '') : ''}${tabBtn('system', 'cpu', 'Système')}${tabBtn('network', 'network', 'Réseau')}${tabBtn('packages', 'hard-drive', 'Applications', h.package_count)}${tabBtn('jobs', 'history', 'Patchs')}${tabBtn('policy', 'calendar-clock', 'Politique')}</div>
+      <div class="tabs">${tabBtn('updates', 'package', 'Mises à jour', h.pending_updates)}${tabBtn('containers', 'container', 'Conteneurs', h.docker && !h.docker_issue ? h.container_count : '')}${tabBtn('system', 'cpu', 'Système')}${tabBtn('network', 'network', 'Réseau')}${tabBtn('packages', 'hard-drive', 'Applications', h.package_count)}${tabBtn('jobs', 'history', 'Patchs')}${tabBtn('policy', 'calendar-clock', 'Politique')}</div>
       <div id="tab" data-tab="${tab}">${kept}</div>`;
     $('.tabs').scrollLeft = scroll;
     $$('.tabs button').forEach((b) => {
@@ -789,20 +852,20 @@ async function pageHost(id) {
           <dt>Dernier inventaire</dt><dd>${fmtDate(h.last_inventory_at)}</dd>
           <dt>Agent</dt><dd>${esc(h.agent_version || '—')}${h.cert_expires_at ? `, certificat valable jusqu'au ${new Date(h.cert_expires_at).toLocaleDateString('fr-FR')}` : ''}</dd></dl></section>
         <div class="stack">${diskPanel(h)}<section class="panel"><h2>Classement</h2>
-          <label>Groupe${can('operator') ? `<select id="grp">${groupOptions(h.group_id)}</select>` : `<span class="muted">${esc(h.group_name || 'aucun')}</span>`}</label>
-          <label style="margin:0">Notes<textarea id="notes" ${can('operator') ? '' : 'disabled'}>${esc(h.notes)}</textarea></label></section></div></div>`;
+          <label>Groupe${canOn(h, 'hosts') ? `<select id="grp">${groupChoices(h.group_id)}</select>` : `<span class="muted">${esc(h.group_name || 'aucun')}</span>`}</label>
+          <label style="margin:0">Notes<textarea id="notes" ${canOn(h, 'hosts') ? '' : 'disabled'}>${esc(h.notes)}</textarea></label></section></div></div>`;
       if ($('#grp')) $('#grp').onchange = (e) => run(() => api('PATCH', `/hosts/${id}`, { group_id: e.target.value ? +e.target.value : null }), 'Groupe mis à jour').then(render);
-      if (can('operator')) $('#notes').onchange = (e) => run(() => api('PATCH', `/hosts/${id}`, { notes: e.target.value }), 'Notes enregistrées').then(() => { h.notes = e.target.value; });
+      if (canOn(h, 'hosts')) $('#notes').onchange = (e) => run(() => api('PATCH', `/hosts/${id}`, { notes: e.target.value }), 'Notes enregistrées').then(() => { h.notes = e.target.value; });
     } else if (tab === 'containers') {
       await containersTab(el, h, policyNow, render, () => el.isConnected && tab === 'containers');
     } else if (tab === 'network') {
       const ips = JSON.parse(h.ip_addresses || '[]');
       el.innerHTML = `<section class="panel"><h2>Réseau</h2><dl class="dl"><dt>Nom d'hôte</dt><dd class="mono">${esc(h.hostname || '—')}</dd>
         <dt>Adresses IP</dt><dd class="mono">${ips.map(esc).join('<br>') || '—'}</dd><dt>Dernier contact</dt><dd>${ago(h.last_seen)}, le ${fmtDate(h.last_seen)}</dd>
-        <dt>Enrôlé le</dt><dd>${fmtDate(h.enrolled_at)}</dd></dl></section>`;
+        <dt>Enrôlé le</dt><dd>${fmtDate(h.enrolled_at)}</dd><dt>Joint le serveur par</dt><dd class="mono">${esc(h.via || '—')}</dd></dl></section>`;
     } else if (tab === 'updates') {
       const [ups, bans] = await Promise.all([api('GET', `/hosts/${id}/updates`), api('GET', `/hosts/${id}/bans`)]);
-      const op = can('operator');
+      const op = canOn(h, 'patches'), rule = canOn(h, 'policies');
       const banId = (u) => (u.source === 'windows_update' && u.kb ? u.kb.split(',')[0].trim() : u.id);
       const banOf = (u) => bans.find((b) => [u.id, u.name, ...(u.kb || '').split(',').map((k) => k.trim())].some((x) => x && x.toLowerCase() === b.pattern.toLowerCase()));
       const cats = (u) => (u.categories || []).map((c) => `<span class="pill small">${esc(c.label)}</span>`).join(' ');
@@ -811,22 +874,22 @@ async function pageHost(id) {
       el.innerHTML = `<div class="grid wide"><div class="stack">
         ${ups.length ? `<section class="panel flush">${op ? '<div class="panel-head" style="margin-bottom:10px"><span class="small muted">Cochez pour n\'installer qu\'une partie</span><button class="btn small" id="inst-sel" disabled>Installer la sélection</button></div>' : ''}
         <div class="table-wrap"><table><thead><tr>${op ? '<th class="check"><input type="checkbox" id="u-all" aria-label="Tout sélectionner"></th>' : ''}
-        <th>${apt ? 'Paquet' : 'Mise à jour'}</th><th>Installée</th><th>Disponible</th><th></th>${op ? '<th></th>' : ''}</tr></thead><tbody>
+        <th>${apt ? 'Paquet' : 'Mise à jour'}</th><th>Installée</th><th>Disponible</th><th></th>${rule ? '<th></th>' : ''}</tr></thead><tbody>
         ${ups.map((u) => { const own = banOf(u); return `<tr class="${u.banned ? 'banned' : ''}">${op ? `<td class="check">${u.banned ? '' : `<input type="checkbox" class="u-sel" value="${esc(u.id)}" aria-label="Sélectionner ${esc(u.name)}">`}</td>` : ''}
           <td><b>${esc(u.name)}</b> ${cats(u)}<div class="small muted">${u.held ? '<code>apt-mark unhold</code> sur la machine pour le libérer'
             : u.banned ? esc(u.banned) : [apt ? '' : SOURCE[u.source] || esc(u.source), esc(u.kb || ''), esc(u.origin || '')].filter(Boolean).join(', ')}</div></td>
           <td class="mono ver muted">${esc(u.current_version || '')}</td><td class="mono ver">${esc(u.new_version || '')}</td>
           <td>${u.held ? pill('', 'lock', 'Retenu sur la machine') : u.banned ? pill('', 'ban', 'Banni') : u.security ? pill('err', 'shield-alert', `Sécurité${u.severity && u.source !== 'apt' ? `, ${esc(u.severity)}` : ''}`) : ''}</td>
-          ${op ? `<td class="num">${u.held ? '' : own ? `<button class="btn small" data-unban="${own.id}">Autoriser</button>`
+          ${rule ? `<td class="num">${u.held ? '' : own ? `<button class="btn small" data-unban="${own.id}">Autoriser</button>`
             : u.banned ? '' : `<button class="btn small" data-ban="${esc(banId(u))}" data-name="${esc(u.name)}">Bannir</button>`}</td>` : ''}</tr>`; }).join('')}
         </tbody></table></div></section>` : `<div class="panel empty">${h.last_inventory_at ? 'Aucune mise à jour en attente' : 'Inventaire pas encore reçu'}</div>`}
         <section class="panel"><h2>Bannis sur ce host</h2>
           <p class="small muted" style="margin-top:-6px">Nom ou identifiant de paquet, ou numéro de KB ; <code>*</code> à la fin pour un préfixe. S'ajoute à ce que la politique interdit déjà.</p>
-          ${bans.length ? `<table><thead><tr><th>Motif</th><th>Note</th><th>Par</th>${op ? '<th></th>' : ''}</tr></thead><tbody>
+          ${bans.length ? `<table><thead><tr><th>Motif</th><th>Note</th><th>Par</th>${rule ? '<th></th>' : ''}</tr></thead><tbody>
             ${bans.map((b) => `<tr><td class="mono">${esc(b.pattern)}</td><td>${esc(b.note)}</td><td class="muted">${esc(b.created_by)}, ${fmtDate(b.created_at)}</td>
-              ${op ? `<td class="num"><button class="btn small" data-unban="${b.id}">Retirer</button></td>` : ''}</tr>`).join('')}</tbody></table>`
-            : op ? '' : '<p class="muted">Aucun.</p>'}
-          ${op ? `<form id="ban-form" class="ban-row"><label>Motif<input name="pattern" required maxlength="200" placeholder="${apt ? 'firefox*' : 'KB5034441'}"></label>
+              ${rule ? `<td class="num"><button class="btn small" data-unban="${b.id}">Retirer</button></td>` : ''}</tr>`).join('')}</tbody></table>`
+            : rule ? '' : '<p class="muted">Aucun.</p>'}
+          ${rule ? `<form id="ban-form" class="ban-row"><label>Motif<input name="pattern" required maxlength="200" placeholder="${apt ? 'firefox*' : 'KB5034441'}"></label>
             <label>Note<input name="note" maxlength="300" placeholder="Raison, facultatif"></label>
             <button class="btn" type="submit">Bannir</button></form>` : ''}
         </section></div><div class="stack">${diskPanel(h)}${policyHtml}</div></div>`;
@@ -876,6 +939,7 @@ async function pageHost(id) {
         save: (p) => api('PUT', `/policies/host/${id}`, p),
         reset: own ? () => api('DELETE', `/policies/host/${id}`) : null,
         os: h.os,
+        ro: !canOn(h, 'policies'),
         after: render,
       });
     }
@@ -910,7 +974,7 @@ compose],
 }
 
 async function containersTab(el, h, policy, render, shown) {
-  const op = can('operator');
+  const op = canOn(h, 'containers'), rule = canOn(h, 'policies');
   const toggle = async (on) => { await run(() => api('PATCH', `/hosts/${h.id}`, { docker: on }), on ? 'Recherche de Docker demandée' : 'Gestion Docker désactivée'); render(); };
   const scan = async () => { await run(() => api('POST', `/hosts/${h.id}/actions`, { action: 'scan' }), 'Recherche demandée'); render(); };
   const off = '<button class="btn" id="dk-off">Désactiver la gestion Docker</button>';
@@ -947,20 +1011,20 @@ async function containersTab(el, h, policy, render, shown) {
   const todoList = list.filter((c) => c.state === 'available' && !c.banned);
   const state = (c) => (c.fault ? pill('err', 'circle-x', 'À recréer') : c.banned ? pill('', 'ban', 'Banni') : c.rejected ? pill('err', 'circle-x', 'Refusée', 'La nouvelle version n\'a pas démarré, l\'ancienne a été remise. Elle n\'est plus installée automatiquement, mais vous pouvez la relancer.')
     : { up_to_date: pill('ok', 'circle-check', 'À jour'), available: pill('warn', 'download', 'Nouvelle version'), unknown: pill('', 'triangle-alert', 'Non vérifié') }[c.state] || pill('', '', 'Non géré'));
-  const auto = policy.mode !== 'manual' && policy.containers;
+  const auto = policy && policy.mode !== 'manual' && policy.containers;
   el.innerHTML = `<div class="grid wide"><div class="stack">
     ${list.length ? `<section class="panel flush">${op && todoList.length ? `<div class="panel-head" style="margin-bottom:10px"><span class="small muted">${plural(todoList.length, 'conteneur')} à mettre à jour. Chaque service est remplacé l'un après l'autre.</span><button class="btn small primary" id="c-go">Tout mettre à jour</button></div>` : ''}
-      <div class="table-wrap"><table><thead><tr>${op ? '<th class="check"><input type="checkbox" id="u-all" aria-label="Tout sélectionner"></th>' : ''}<th>Conteneur</th><th>Projet</th><th>État</th>${op ? '<th></th>' : ''}</tr></thead><tbody>
+      <div class="table-wrap"><table><thead><tr>${op ? '<th class="check"><input type="checkbox" id="u-all" aria-label="Tout sélectionner"></th>' : ''}<th>Conteneur</th><th>Projet</th><th>État</th>${rule ? '<th></th>' : ''}</tr></thead><tbody>
       ${list.map((c) => { const own = banOf(c); return `<tr class="${c.banned ? 'banned' : ''}">${op ? `<td class="check">${todoList.includes(c) ? `<input type="checkbox" class="u-sel" value="${esc(c.name)}" aria-label="Sélectionner ${esc(c.name)}">` : ''}</td>` : ''}
         <td style="overflow-wrap:anywhere"><b>${esc(c.name)}</b>${c.running ? '' : ` <span class="pill small">à l'arrêt</span>`}<div class="small muted"><span class="mono">${esc(c.image)}</span>${c.version ? `, version ${esc(c.version)}` : ''}</div>
           ${c.fault ? `<div class="small">${esc(c.fault)}</div>` : ''}${c.banned || c.note ? `<div class="small muted">${esc(c.banned || c.note)}</div>` : ''}</td>
         <td class="muted">${esc(c.project || '')}</td><td>${state(c)}</td>
-        ${op ? `<td class="num">${own ? `<button class="btn small" data-unban="${own.id}">Autoriser</button>` : c.banned || c.state === 'unmanaged' ? '' : `<button class="btn small" data-cban="${esc(c.name)}">Bannir</button>`}</td>` : ''}</tr>`; }).join('')}
+        ${rule ? `<td class="num">${own ? `<button class="btn small" data-unban="${own.id}">Autoriser</button>` : c.banned || c.state === 'unmanaged' ? '' : `<button class="btn small" data-cban="${esc(c.name)}">Bannir</button>`}</td>` : ''}</tr>`; }).join('')}
       </tbody></table></div></section>` : '<div class="panel empty">Docker répond, mais aucun conteneur n\'est présent</div>'}</div>
     <div class="stack"><section class="panel"><h2>Docker</h2>${checks}<p class="small muted">${rep.checked_at ? `Registres interrogés ${ago(rep.checked_at)}. « Scanner » les interroge tout de suite.` : 'Registres pas encore interrogés.'}</p>${op ? off : ''}</section>
-      <section class="panel"><div class="panel-head" style="margin-bottom:8px"><h2>Mise à jour des conteneurs</h2>${op ? '<button class="btn small" data-go="policy">Régler</button>' : ''}</div><p class="muted" style="margin:0">${auto
+      <section class="panel"><div class="panel-head" style="margin-bottom:8px"><h2>Mise à jour des conteneurs</h2>${rule ? '<button class="btn small" data-go="policy">Régler</button>' : ''}</div><p class="muted" style="margin:0">${auto
         ? policy.mode === 'instant' ? 'Automatique, dès qu\'une nouvelle version est trouvée. Les registres sont interrogés au plus une fois par heure : ils limitent les demandes.' : 'Automatique, au créneau planifié, avant le patch du système.'
-        : `À la demande.${policy.mode === 'manual' ? '' : ' Le système est mis à jour automatiquement, pas les conteneurs.'}`}</p></section></div></div>`;
+        : `À la demande.${!policy || policy.mode === 'manual' ? '' : ' Le système est mis à jour automatiquement, pas les conteneurs.'}`}</p></section></div></div>`;
   wire();
   $$('[data-cban]', el).forEach((b) => (b.onclick = async () => {
     if (!(await confirmBox('Bannir le conteneur', `Ne plus jamais mettre à jour <b>${esc(b.dataset.cban)}</b> sur ce host ? Réversible à tout moment.`, false))) return;
@@ -1012,7 +1076,7 @@ async function hostAction(h, act, after) {
 // ---------------------------------------------------------------------------
 // Éditeur de politique (global / groupe / host)
 // ---------------------------------------------------------------------------
-function policyEditor(el, p, { save, reset, os, after }) {
+function policyEditor(el, p, { save, reset, os, after, ro = false }) {
   p = p || { mode: 'manual', days: '1,2,3,4,5,6,7', time: '03:00', timezone: 'Europe/Paris', update_scope: 'all', reboot: 'never', exclusions: '', sources: '', scan_interval: 60, blocked: 'drivers' };
   const blocked = blockedList(p.blocked);
   const days = p.days.split(',').map(Number);
@@ -1020,7 +1084,6 @@ function policyEditor(el, p, { save, reset, os, after }) {
   const tzs = (S.settings && S.settings.timezones) || ['Europe/Paris', 'UTC'];
   const srcOpts = [['apt', 'APT (Debian)'], ['windows_update', 'Windows Update'], ['winget', 'winget']]
     .filter(([k]) => !os || (os === 'debian' ? k === 'apt' : k !== 'apt'));
-  const ro = !can('operator');
   el.innerHTML = `<form class="pol-form">
     <div class="field-title">Déclenchement des mises à jour</div>
     <div class="seg">${Object.entries(MODE).map(([k, v]) => `<label><input type="radio" name="mode" value="${k}" ${p.mode === k ? 'checked' : ''}>${v}</label>`).join('')}</div>
@@ -1103,10 +1166,10 @@ async function pageGroups() {
   const groups = await loadGroups();
   main().innerHTML = `
     <div class="page-head"><div><h1>Groupes</h1><div class="sub muted">Regroupez les hosts pour leur appliquer une politique commune</div></div>
-      <div class="actions">${can('operator') ? '<button class="btn primary" id="add-group">Nouveau groupe</button>' : ''}</div></div>
-    <div class="panel flush">${groups.length ? `<table><thead><tr><th>Nom</th><th>Description</th><th class="num">Hosts</th><th>Politique</th></tr></thead><tbody>
+      <div class="actions">${canAll('hosts') ? '<button class="btn primary" id="add-group">Nouveau groupe</button>' : ''}</div></div>
+    <div class="panel flush">${groups.length ? `<table><thead><tr><th>Nom</th><th>Description</th><th class="num">Hosts</th>${can('policies', 'read') ? '<th>Politique</th>' : ''}</tr></thead><tbody>
       ${groups.map((g) => `<tr class="clickable" data-href="#/groups/${g.id}"><td><b>${esc(g.name)}</b></td><td class="muted">${esc(g.description)}</td>
-        <td class="num">${g.host_count}</td><td>${g.policy_mode ? `<span class="pill accent">${MODE[g.policy_mode]}</span>` : '<span class="muted">héritée (globale)</span>'}</td></tr>`).join('')}
+        <td class="num">${g.host_count}</td>${!can('policies', 'read') ? '' : `<td>${!canOn(g, 'policies', 'read') ? '' : g.policy_mode ? `<span class="pill accent">${MODE[g.policy_mode]}</span>` : '<span class="muted">héritée (globale)</span>'}</td>`}</tr>`).join('')}
       </tbody></table>` : '<div class="empty">Aucun groupe. Exemples : « Production », « Postes Windows », « Serveurs critiques »…</div>'}</div>`;
   bindRows();
   if ($('#add-group')) $('#add-group').onclick = () => groupModal();
@@ -1133,22 +1196,23 @@ async function pageGroup(id) {
   const g = S.groups.find((x) => String(x.id) === id);
   if (!g) throw new Error('Groupe introuvable');
   const hosts = await api('GET', `/hosts?group=${id}`);
-  const own = await api('GET', `/policies/group/${id}`);
-  const global = await api('GET', '/policies/global/0');
+  const sees = canOn(g, 'policies', 'read');
+  const [own, global] = sees ? await Promise.all([api('GET', `/policies/group/${id}`), api('GET', '/policies/global/0')]) : [];
   main().innerHTML = `
     <div class="page-head"><div><a class="back" href="#/groups">${ico('arrow-left', 's')}Groupes</a><h1>${esc(g.name)}</h1><div class="sub muted">${esc(g.description)}</div></div>
-      <div class="actions">${can('operator') ? `<button class="btn" data-gact="scan">Scanner tout</button><button class="btn primary" data-gact="upgrade">Patcher tout</button>
-        <button class="btn" id="g-edit">Modifier</button><button class="btn danger" id="g-del">Supprimer</button>` : ''}</div></div>
+      <div class="actions">${canOn(g, 'patches') || canOn(g, 'containers') ? '<button class="btn" data-gact="scan">Scanner tout</button>' : ''}${canOn(g, 'patches') ? '<button class="btn primary" data-gact="upgrade">Patcher tout</button>' : ''}
+        ${canOn(g, 'hosts') ? '<button class="btn" id="g-edit">Modifier</button>' : ''}${canAll('hosts') ? '<button class="btn danger" id="g-del">Supprimer</button>' : ''}</div></div>
     <div class="grid two">
-      <div class="panel"><h2>Politique du groupe</h2>${own ? '' : '<div class="alert">Le groupe hérite actuellement de la politique <b>globale</b>. Enregistrer crée une politique de groupe.</div>'}
-        <div id="pol"></div></div>
+      ${sees ? `<div class="panel"><h2>Politique du groupe</h2>${own ? '' : '<div class="alert">Le groupe hérite actuellement de la politique <b>globale</b>. Enregistrer crée une politique de groupe.</div>'}
+        <div id="pol"></div></div>` : ''}
       <div class="panel flush"><h2>Membres (${hosts.length})</h2>${hosts.length ? `<table><tbody>${hosts.map((h) => `
         <tr class="clickable" data-href="#/hosts/${h.id}"><td>${hostLink(h.id, h.name)}</td><td class="muted">${osName(h)}</td><td>${statePill(h.state)}</td>
         <td class="num nowrap">${h.pending_updates ? `${h.pending_updates} MAJ` : ''}</td></tr>`).join('')}</tbody></table>`
         : '<div class="empty">Aucun membre. Affectez des hosts depuis leur fiche.</div>'}</div>
     </div>`;
   bindRows();
-  policyEditor($('#pol'), own || global, {
+  if (sees) policyEditor($('#pol'), own || global, {
+    ro: !canOn(g, 'policies'),
     save: (p) => api('PUT', `/policies/group/${id}`, p),
     reset: own ? () => api('DELETE', `/policies/group/${id}`) : null,
     after: route,
@@ -1176,7 +1240,7 @@ async function pagePolicies() {
   main().innerHTML = `
     <div class="page-head"><div><h1>Planification</h1><div class="sub muted">Ordre de priorité : <b>host</b> &gt; <b>groupe</b> &gt; <b>globale</b></div></div></div>
     <div class="grid two">
-      <div class="panel"><h2>Politique globale (par défaut)</h2><div id="pol"></div></div>
+      <div class="panel"><h2>Politique globale (par défaut)</h2>${can('policies') && !canAll('policies') ? '<div class="alert">Elle s\'applique à tout le parc : la modifier demande des droits sur tous les hosts.</div>' : ''}<div id="pol"></div></div>
       <div class="panel flush"><h2>Politiques spécifiques</h2>${overrides.length ? `<table><thead><tr><th>Cible</th><th>Règle</th><th>Prochaine exécution</th></tr></thead><tbody>
         ${overrides.map((o) => `<tr class="clickable" data-href="${o.policy.scope === 'group' ? '#/groups/' : '#/hosts/'}${esc(o.policy.scope_id)}">
           <td><span class="pill ${o.policy.scope === 'group' ? 'accent' : ''}">${o.policy.scope === 'group' ? 'Groupe' : 'Host'}</span> <b>${esc(o.label || '?')}</b></td>
@@ -1184,7 +1248,7 @@ async function pagePolicies() {
         </tbody></table>` : '<div class="empty">Aucune politique spécifique : tous les hosts suivent la politique globale.</div>'}</div>
     </div>`;
   bindRows();
-  policyEditor($('#pol'), global, { save: (p) => api('PUT', '/policies/global/0', p), after: route });
+  policyEditor($('#pol'), global, { save: (p) => api('PUT', '/policies/global/0', p), after: route, ro: !canAll('policies') });
 }
 
 // ---------------------------------------------------------------------------
@@ -1345,7 +1409,7 @@ async function pageJob(id) {
   const j = await api('GET', `/jobs/${id}`);
   const p = j.params || {};
   const active = ['queued', 'sent', 'running'].includes(j.status);
-  const op = can('operator');
+  const op = canOn(j, j.kind === 'containers' ? 'containers' : 'patches');
   const by = j.trigger === 'manual' ? `Lancé par ${esc(j.requested_by)}` : { instant: 'Déclenché à la détection d\'une mise à jour', schedule: 'Lancé par la planification', system: 'Lancé par Homeostat' }[j.trigger] || '';
   const facts = [];
   if (j.kind === 'upgrade') {
@@ -1448,7 +1512,7 @@ async function pageAlerts() {
     const text = (a) => `${esc(a.message)}${a.resolved_at ? ` <span class="muted">pendant ${duration(a.opened_at, a.resolved_at)}</span>` : ''}${a.job_id ? ` <a class="nowrap" href="#/jobs/${a.job_id}">voir le journal</a>` : ''}`;
     $('#al-list').innerHTML = d.alerts.length ? `<div class="panel flush"><div class="table-wrap"><table><thead><tr><th>Gravité</th><th>Host</th><th>Alerte</th><th>${resolved ? 'Résolue' : 'Depuis'}</th><th></th></tr></thead><tbody>
       ${d.alerts.map((a) => `<tr><td>${sev(a)}</td><td>${hostLink(a.host_id, a.host_name)}</td><td style="overflow-wrap:anywhere">${text(a)}</td><td class="muted nowrap" title="${fmtDate(a.resolved_at || a.opened_at)}">${ago(a.resolved_at || a.opened_at)}</td>
-        <td class="num nowrap">${a.resolved_at ? `<span class="muted">${a.resolved_by ? `par ${esc(a.resolved_by)}` : 'd\'elle-même'}</span>` : can('operator') ? `<button class="btn small" data-resolve="${a.id}">Marquer résolue</button>` : ''}</td></tr>`).join('')}</tbody></table></div></div>`
+        <td class="num nowrap">${a.resolved_at ? `<span class="muted">${a.resolved_by ? `par ${esc(a.resolved_by)}` : 'd\'elle-même'}</span>` : a.writable ? `<button class="btn small" data-resolve="${a.id}">Marquer résolue</button>` : ''}</td></tr>`).join('')}</tbody></table></div></div>`
       : `<div class="panel empty">${resolved ? 'Aucune alerte résolue pour le moment' : 'Aucune alerte ouverte. Une alerte s\'ouvre quand un host ne répond plus, qu\'un patch échoue, qu\'un disque se remplit, qu\'un service tombe ou que Docker manque, et se ferme quand le problème disparaît.'}</div>`;
     $$('[data-resolve]').forEach((b) => (b.onclick = async () => { b.disabled = true; try { await run(() => api('POST', `/alerts/${b.dataset.resolve}/resolve`), 'Alerte résolue'); } finally { load(); refreshCounts(); } }));
   };
@@ -1464,7 +1528,7 @@ async function pageLogs() {
   let tab = 'audit';
   main().innerHTML = `
     <div class="page-head"><div><h1>Journaux</h1><div class="sub muted">Audit des actions et journal technique du serveur</div></div></div>
-    <div class="tabs"><button data-t="audit" class="active">Audit</button>${can('admin') ? '<button data-t="server">Journal serveur</button>' : ''}</div><div id="l-body"></div>`;
+    <div class="tabs"><button data-t="audit" class="active">Audit</button>${isAdmin() ? '<button data-t="server">Journal serveur</button>' : ''}</div><div id="l-body"></div>`;
   const load = async () => {
     const el = $('#l-body');
     if (tab === 'audit') {
@@ -1489,62 +1553,219 @@ async function pageLogs() {
 // ---------------------------------------------------------------------------
 // Utilisateurs
 // ---------------------------------------------------------------------------
-const ROLES = { admin: 'Administrateur', operator: 'Opérateur', viewer: 'Lecture seule' };
+const ROLES = {
+  admin: ['Administrateur', 'Tous les droits, dont les comptes, les groupes d\'utilisateurs, les sauvegardes et le journal du serveur.'],
+  operator: ['Opérateur', 'Lecture et modification de tout le parc, lecture de l\'audit.'],
+  viewer: ['Lecture seule', 'Lecture de tout le parc.'],
+  custom: ['Selon ses groupes', 'Aucun droit de base : seulement ceux de ses groupes d\'utilisateurs.'],
+};
+// Rubriques : [clé, libellé, ce que donne la modification, limitée aux hosts choisis]
+const AREAS = [
+  ['hosts', 'Hosts, groupes, logiciels', 'ajouter, enrôler, classer, supprimer', true],
+  ['patches', 'Patchs', 'scanner, patcher, réparer, redémarrer', true],
+  ['containers', 'Conteneurs', 'activer Docker, mettre à jour', true],
+  ['policies', 'Planification et bannissements', 'décider quoi et quand patcher', true],
+  ['alerts', 'Alertes', 'marquer résolues', true],
+  ['audit', 'Audit', 'lecture seulement', false],
+  ['settings', 'Paramètres', 'contacts, supervision, adresses des agents', false],
+  ['users', 'Comptes', 'gérer les comptes qui n\'ont pas plus de droits', false],
+];
+const LEVELS = [['none', 'Aucun'], ['read', 'Lecture'], ['write', 'Lecture et modification']];
+const roleSelect = (id, role) => `<label>Rôle<select id="${id}">${Object.entries(ROLES).filter(([k]) => k !== 'admin' || isAdmin() || role === 'admin').map(([k, [l]]) => `<option value="${k}" ${k === role ? 'selected' : ''}>${l}</option>`).join('')}</select><span class="muted small" style="font-weight:400" data-role-help></span></label>`;
+const pickList = (name, items, on, none) => (items.length ? `<div class="picks">${items.map(([id, l]) => `<label class="inline"><input type="checkbox" name="${name}" value="${id}" ${on.includes(id) ? 'checked' : ''}>${esc(l)}</label>`).join('')}</div>` : `<p class="small muted">${none}</p>`);
+const picked = (root, name) => $$(`[name=${name}]:checked`, root).map((x) => +x.value);
+
+function groupRights(g) {
+  const word = { read: 'lecture', write: 'modification' };
+  return AREAS.filter(([k]) => g.rights[k]).map(([k, l]) => `${l} : ${word[g.rights[k]]}`).join(', ');
+}
+
 async function pageUsers() {
-  const users = await api('GET', '/users');
+  const [users, { groups, host_groups: hostGroups }] = await Promise.all([api('GET', '/users'), api('GET', '/user-groups')]);
+  const tab = sessionStorage.getItem('usersTab') === 'groups' ? 'groups' : 'users';
+  const name = Object.fromEntries(groups.map((g) => [g.id, g.name]));
+  const hostGroup = Object.fromEntries(hostGroups.map((g) => [g.id, g.name]));
+  const accounts = `<div class="panel flush"><div class="table-wrap"><table><thead><tr><th>Identifiant</th><th>Rôle</th><th>Groupes</th><th>Double authentification</th><th>Dernière connexion</th><th></th></tr></thead><tbody>
+    ${users.map((u) => `<tr class="${u.disabled ? 'banned' : ''}"><td><b>${esc(u.username)}</b> ${u.source === 'local' ? '' : `<span class="pill small">${esc(u.source.toUpperCase())}</span>`}${u.disabled ? ' <span class="pill err small">désactivé</span>' : ''}<div class="small muted">${esc(u.display_name)}</div></td>
+      <td>${ROLES[u.role][0]}</td><td class="muted">${u.groups.map((g) => esc(name[g] || '')).join(', ')}</td>
+      <td>${u.mfa ? pill('ok', 'circle-check', 'Active') : u.source === 'oidc' ? '<span class="muted">chez le fournisseur SSO</span>' : '<span class="muted">non</span>'}</td>
+      <td class="small">${fmtDate(u.last_login)}</td><td class="num">${u.manageable ? `<button class="btn small" data-edit="${u.id}">Modifier</button>` : ''}</td></tr>`).join('')}
+    </tbody></table></div></div>
+    <p class="small muted">Les comptes LDAP et SSO sont créés à leur première connexion ; leur rôle est recalculé depuis l'annuaire à chaque connexion, leurs groupes Homeostat sont gardés.</p>`;
+  const groupList = `<div class="panel flush">${groups.length ? `<div class="table-wrap"><table><thead><tr><th>Groupe</th><th>Droits</th><th>Hosts</th><th class="num">Membres</th><th></th></tr></thead><tbody>
+    ${groups.map((g) => `<tr><td><b>${esc(g.name)}</b><div class="small muted">${esc(g.description)}</div></td><td class="small">${esc(groupRights(g))}</td>
+      <td class="small">${g.all_hosts ? 'Tout le parc' : g.host_groups.map((x) => esc(hostGroup[x] || '')).join(', ') || '<span class="muted">aucun</span>'}</td><td class="num">${g.members.length}</td>
+      <td class="num">${isAdmin() ? `<button class="btn small" data-group="${g.id}">Modifier</button>` : ''}</td></tr>`).join('')}</tbody></table></div>`
+    : `<div class="empty">Aucun groupe d'utilisateurs. Un groupe donne à ses membres la lecture ou la modification de certaines rubriques, sur tout le parc ou sur les groupes de hosts de votre choix.</div>`}</div>
+    <p class="small muted">Les droits s'additionnent : rôle du compte et tous ses groupes. Pour n'accorder que ceux des groupes, choisissez le rôle « ${ROLES.custom[0]} ».</p>`;
   main().innerHTML = `
-    <div class="page-head"><div><h1>Utilisateurs</h1><div class="sub muted">Comptes locaux ; les comptes LDAP/OIDC sont créés à la première connexion (rôle issu des groupes)</div></div>
-      <div class="actions"><button class="btn primary" id="u-add">Nouveau compte local</button></div></div>
-    <div class="panel flush"><table><thead><tr><th>Identifiant</th><th>Nom</th><th>Source</th><th>Rôle</th><th>État</th><th>Dernière connexion</th><th></th></tr></thead><tbody>
-    ${users.map((u) => `<tr><td><b>${esc(u.username)}</b></td><td>${esc(u.display_name)}</td><td><span class="pill">${esc(u.source.toUpperCase())}</span></td>
-      <td>${ROLES[u.role]}</td><td>${u.disabled ? '<span class="pill err">désactivé</span>' : '<span class="pill ok">actif</span>'}</td>
-      <td class="small">${fmtDate(u.last_login)}</td><td class="num"><button class="btn small" data-edit="${u.id}">Modifier</button></td></tr>`).join('')}
-    </tbody></table></div>
-    <div class="panel"><h3>Rôles</h3><ul class="list-plain small">
-      <li><b>Lecture seule</b> : consultation du dashboard, des hosts, des inventaires et des patchs.</li>
-      <li><b>Opérateur</b> : en plus, ajoute et supprime des hosts, gère groupes et politiques, lance scans, patchs et redémarrages, clôt les alertes, lit l'audit.</li>
-      <li><b>Administrateur</b> : en plus, gère les utilisateurs et lit le journal technique du serveur.</li></ul></div>`;
-  $('#u-add').onclick = () => {
-    const m = modal('Nouveau compte local', `
-      <label>Identifiant<input id="n-user"></label><label>Nom affiché<input id="n-name"></label>
-      <label>Mot de passe (12 caractères min.)<input id="n-pw" type="password" autocomplete="new-password"></label>
-      <label>Rôle<select id="n-role">${Object.entries(ROLES).map(([k, v]) => `<option value="${k}" ${k === 'viewer' ? 'selected' : ''}>${v}</option>`).join('')}</select></label>`,
-    { foot: '<button class="btn" data-close>Annuler</button><button class="btn primary" id="n-ok">Créer</button>' });
-    $('#n-ok', m.root).onclick = async () => {
-      await run(() => api('POST', '/users', { username: $('#n-user', m.root).value, display_name: $('#n-name', m.root).value, password: $('#n-pw', m.root).value, role: $('#n-role', m.root).value }), 'Compte créé');
-      m.close(); route();
+    <div class="page-head"><div><h1>Utilisateurs</h1></div><div class="actions">${tab === 'groups' ? isAdmin() ? '<button class="btn primary" id="ug-add">Nouveau groupe</button>' : '' : can('users') ? '<button class="btn primary" id="u-add">Nouveau compte local</button>' : ''}</div></div>
+    <div class="tabs"><button data-t="users">Comptes <span>${users.length}</span></button><button data-t="groups">Groupes d'utilisateurs <span>${groups.length}</span></button></div>
+    ${tab === 'groups' ? groupList : accounts}`;
+  $$('.tabs button').forEach((b) => { b.classList.toggle('active', b.dataset.t === tab); b.onclick = () => { sessionStorage.setItem('usersTab', b.dataset.t); pageUsers(); }; });
+  if ($('#u-add')) $('#u-add').onclick = () => userModal(null, groups);
+  if ($('#ug-add')) $('#ug-add').onclick = () => userGroupModal(null, hostGroups, users);
+  $$('[data-edit]').forEach((b) => (b.onclick = () => userModal(users.find((x) => String(x.id) === b.dataset.edit), groups)));
+  $$('[data-group]').forEach((b) => (b.onclick = () => userGroupModal(groups.find((x) => String(x.id) === b.dataset.group), hostGroups, users)));
+}
+
+function userModal(u, groups) {
+  const self = u && u.id === S.user.id;
+  const m = modal(u ? `Modifier ${u.username}` : 'Nouveau compte local', `<form id="u-form">
+      ${u ? '' : '<label>Identifiant<input id="u-name" required maxlength="64" autocomplete="off"></label>'}
+      <label>Nom affiché<input id="u-disp" value="${esc(u ? u.display_name : '')}"></label>
+      ${roleSelect('u-role', u ? u.role : isAdmin() ? 'viewer' : 'custom')}
+      ${u && u.source !== 'local' ? '<p class="small muted">Compte annuaire : le rôle est recalculé à chaque connexion.</p>' : ''}
+      <div class="field-title">Groupes d'utilisateurs</div>${pickList('ug', groups.map((g) => [g.id, g.name]), u ? u.groups : [], 'Aucun groupe pour le moment.')}
+      ${!u || u.source === 'local' ? `<label>${u ? 'Nouveau mot de passe' : 'Mot de passe provisoire'}<input id="u-pw" type="password" autocomplete="new-password" minlength="12" ${u ? 'placeholder="inchangé si vide"' : 'required'}><span class="muted small" style="font-weight:400">12 caractères au moins${self ? '' : ', à changer à la première connexion'}</span></label>` : ''}
+      ${u && !self ? `<label class="inline"><input type="checkbox" id="u-dis" ${u.disabled ? 'checked' : ''}> Compte désactivé</label>` : ''}
+      ${u && u.mfa && !self ? '<p style="margin:14px 0 0"><button class="btn small" type="button" id="u-mfa">Retirer la double authentification</button> <span class="small muted">téléphone perdu, par exemple</span></p>' : ''}</form>`,
+  { foot: `${u && !self ? '<button class="btn danger" id="u-del">Supprimer</button>' : ''}<span style="flex:1"></span><button class="btn" data-close>Annuler</button><button class="btn primary" type="submit" form="u-form">${u ? 'Enregistrer' : 'Créer'}</button>` });
+  const role = $('#u-role', m.root);
+  role.disabled = self;
+  const help = () => { $('[data-role-help]', m.root).textContent = ROLES[role.value][1]; };
+  role.onchange = help; help();
+  $('#u-form', m.root).onsubmit = async (e) => {
+    e.preventDefault();
+    const pw = $('#u-pw', m.root)?.value;
+    const body = { display_name: $('#u-disp', m.root).value, role: role.value, groups: picked(m.root, 'ug') };
+    if (pw) body.password = pw;
+    if (!u) await run(() => api('POST', '/users', { ...body, username: $('#u-name', m.root).value }), 'Compte créé');
+    else {
+      if ($('#u-dis', m.root)) body.disabled = $('#u-dis', m.root).checked;
+      await run(() => api('PATCH', `/users/${u.id}`, body), 'Compte modifié');
+    }
+    m.close(); route();
+  };
+  if ($('#u-mfa', m.root)) $('#u-mfa', m.root).onclick = async () => {
+    m.close();
+    if (!(await confirmBox('Retirer la double authentification', `<b>${esc(u.username)}</b> se connectera avec son seul mot de passe, jusqu'à ce qu'il la réactive. Vérifiez d'abord que la demande vient bien de cette personne.`))) return;
+    await run(() => api('DELETE', `/users/${u.id}/mfa`), 'Double authentification retirée'); route();
+  };
+  if ($('#u-del', m.root)) $('#u-del', m.root).onclick = async () => {
+    m.close();
+    if (!(await confirmBox('Supprimer le compte', `Supprimer <b>${esc(u.username)}</b> ?`))) return;
+    await run(() => api('DELETE', `/users/${u.id}`), 'Compte supprimé'); route();
+  };
+}
+
+function userGroupModal(g, hostGroups, users) {
+  const rights = g ? g.rights : { hosts: 'read' };
+  const row = ([k, l, d]) => `<tr><td><b>${l}</b><div class="small muted">${d}</div></td>${LEVELS.map(([v, n]) => `<td class="lvl">${v === 'write' && k === 'audit' ? '' : `<input type="radio" name="r_${k}" value="${v}" aria-label="${l} : ${n}" ${(rights[k] || 'none') === v ? 'checked' : ''}>`}</td>`).join('')}</tr>`;
+  const head = (t) => `<tr><th>${t}</th>${LEVELS.map(([, l]) => `<th class="lvl">${l}</th>`).join('')}</tr>`;
+  const all = g ? g.all_hosts : false;
+  const m = modal(g ? `Modifier ${g.name}` : 'Nouveau groupe d\'utilisateurs', `<form id="ug-form">
+      <div class="form-row"><label>Nom<input name="name" required maxlength="100" value="${esc(g ? g.name : '')}" placeholder="Équipe web"></label><label>Description<input name="description" maxlength="300" value="${esc(g ? g.description : '')}"></label></div>
+      <div class="field-title">Hosts concernés</div>
+      <div class="seg"><label><input type="radio" name="scope" value="all" ${all ? 'checked' : ''}>Tout le parc</label><label><input type="radio" name="scope" value="some" ${all ? '' : 'checked'}>Certains groupes de hosts</label></div>
+      <div id="ug-hosts">${pickList('hg', hostGroups.map((x) => [x.id, x.name]), g ? g.host_groups : [], 'Aucun groupe de hosts : créez-en un dans « Groupes ».')}</div>
+      <div class="table-wrap"><table class="rights"><thead>${head('Droits sur ces hosts')}</thead><tbody>${AREAS.filter((a) => a[3]).map(row).join('')}</tbody>
+        <thead>${head('Droits sur le serveur')}</thead><tbody>${AREAS.filter((a) => !a[3]).map(row).join('')}</tbody></table></div>
+      <p class="small muted">Tout droit sur des hosts donne aussi leur lecture.</p>
+      <div class="field-title">Membres</div>${pickList('mb', users.map((u) => [u.id, u.username]), g ? g.members : [], '')}</form>`,
+  { wide: true, foot: `${g ? '<button class="btn danger" id="ug-del">Supprimer</button>' : ''}<span style="flex:1"></span><button class="btn" data-close>Annuler</button><button class="btn primary" type="submit" form="ug-form">Enregistrer</button>` });
+  const f = $('#ug-form', m.root);
+  const sync = () => $('#ug-hosts', f).classList.toggle('hidden', f.scope.value === 'all');
+  $$('[name=scope]', f).forEach((x) => (x.onchange = sync));
+  sync();
+  f.onsubmit = async (e) => {
+    e.preventDefault();
+    const body = { name: f.name.value, description: f.description.value, all_hosts: f.scope.value === 'all', host_groups: picked(f, 'hg'), members: picked(f, 'mb'),
+      rights: Object.fromEntries(AREAS.map(([k]) => [k, f[`r_${k}`].value || 'none'])) };
+    await run(() => api(g ? 'PUT' : 'POST', g ? `/user-groups/${g.id}` : '/user-groups', body), 'Groupe enregistré');
+    m.close(); route();
+  };
+  if ($('#ug-del', m.root)) $('#ug-del', m.root).onclick = async () => {
+    m.close();
+    if (!(await confirmBox('Supprimer le groupe', `Supprimer <b>${esc(g.name)}</b> ? Ses ${plural(g.members.length, 'membre')} perdent aussitôt les droits qu'il donne.`))) return;
+    await run(() => api('DELETE', `/user-groups/${g.id}`), 'Groupe supprimé'); route();
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Mon compte
+// ---------------------------------------------------------------------------
+function showCodes(el, codes, done) {
+  el.innerHTML = `<div class="alert ok">Double authentification active.</div>
+    <p>Gardez ces codes de secours hors de votre téléphone. Chacun remplace le code de l'application une seule fois. <b>Ils ne seront plus affichés.</b></p>
+    <div class="cmd-head"><span class="small muted">${codes.length} codes</span>${copyBtn(codes.join('\n'))}</div><pre class="cmd codes">${codes.map(esc).join('\n')}</pre>
+    <div class="actions"><button class="btn primary" id="codes-ok">Je les ai enregistrés</button></div>`;
+  $('#codes-ok', el).onclick = done;
+}
+
+// Mot de passe, QR code, premier code, codes de secours.
+function mfaSetup(el, done) {
+  const err = (m) => { const b = $('.alert.error', el); b.textContent = m; b.classList.toggle('hidden', !m); };
+  el.innerHTML = `<form><label>Votre mot de passe<input type="password" name="password" autocomplete="current-password" required></label>
+    <div class="alert error hidden"></div><button class="btn primary">Continuer</button></form>`;
+  $('form', el).onsubmit = async (e) => {
+    e.preventDefault();
+    let r;
+    try { r = await api('POST', '/me/mfa/setup', { password: e.target.password.value }); } catch (x) { return err(x.message); }
+    el.innerHTML = `<div class="qr-row"><div class="qr">${r.qr}</div><div><p style="margin-top:0">Scannez ce code avec Google Authenticator, Microsoft Authenticator, Aegis, 2FAS, Bitwarden ou une application équivalente.</p>
+        <p class="small muted">Sans appareil photo, saisissez cette clé :<br><span class="mono" style="overflow-wrap:anywhere">${esc(r.key.match(/.{1,4}/g).join(' '))}</span></p></div></div>
+      <form><label>Code affiché par l'application<input name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="7" required></label>
+      <div class="alert error hidden"></div><button class="btn primary">Activer</button></form>`;
+    $('form input', el).focus();
+    $('form', el).onsubmit = async (e2) => {
+      e2.preventDefault();
+      try { showCodes(el, (await api('POST', '/me/mfa/enable', { code: e2.target.code.value })).recovery_codes, done); } catch (x) { err(x.message); }
     };
   };
-  $$('[data-edit]').forEach((b) => (b.onclick = () => {
-    const u = users.find((x) => String(x.id) === b.dataset.edit);
-    const m = modal(`Modifier ${u.username}`, `
-      <label>Nom affiché<input id="e-name" value="${esc(u.display_name)}"></label>
-      <label>Rôle<select id="e-role">${Object.entries(ROLES).map(([k, v]) => `<option value="${k}" ${k === u.role ? 'selected' : ''}>${v}</option>`).join('')}</select></label>
-      ${u.source !== 'local' ? '<p class="small muted">Compte annuaire : le rôle est recalculé depuis les groupes à chaque connexion.</p>' : ''}
-      <label class="inline"><input type="checkbox" id="e-dis" ${u.disabled ? 'checked' : ''}> Compte désactivé</label>
-      ${u.source === 'local' ? '<label style="margin-top:12px">Nouveau mot de passe (laisser vide pour ne pas changer)<input id="e-pw" type="password" autocomplete="new-password"></label>' : ''}`,
-    { foot: `<button class="btn danger" id="e-del">Supprimer</button><span style="flex:1"></span><button class="btn" data-close>Annuler</button><button class="btn primary" id="e-ok">Enregistrer</button>` });
-    $('#e-ok', m.root).onclick = async () => {
-      const body = { display_name: $('#e-name', m.root).value, role: $('#e-role', m.root).value, disabled: $('#e-dis', m.root).checked };
-      const pw = $('#e-pw', m.root);
-      if (pw && pw.value) body.password = pw.value;
-      await run(() => api('PATCH', `/users/${u.id}`, body), 'Compte modifié');
-      m.close(); route();
-    };
-    $('#e-del', m.root).onclick = async () => {
+}
+
+async function mfaPanel(el) {
+  const s = await api('GET', '/me/mfa');
+  if (!el.isConnected) return;
+  const again = () => mfaPanel(el);
+  const head = '<h2>Double authentification</h2>';
+  if (S.user.source === 'oidc') { el.innerHTML = `${head}<p class="muted">Compte SSO : elle se règle chez votre fournisseur d'identité.</p>`; return; }
+  if (!s.since) {
+    el.innerHTML = `${head}<p>En plus du mot de passe, un code à 6 chiffres donné par une application de votre téléphone. Un mot de passe volé ne suffit plus pour entrer.</p><div id="mfa-box"><button class="btn primary" id="mfa-on">Activer</button></div>`;
+    $('#mfa-on', el).onclick = () => mfaSetup($('#mfa-box', el), again);
+    return;
+  }
+  const few = s.recovery_codes < 3;
+  el.innerHTML = `${head}<p>${pill('ok', 'circle-check', 'Active')} depuis le ${fmtDate(s.since)}</p>
+    <p class="${few ? 'alert warn' : 'muted'}">${s.recovery_codes ? `${plural(s.recovery_codes, 'code')} de secours restant${s.recovery_codes > 1 ? 's' : ''}` : 'Plus aucun code de secours'}${few ? ' : créez-en de nouveaux.' : ''}</p>
+    <div class="actions" style="justify-content:flex-start"><button class="btn" id="mfa-codes">Nouveaux codes de secours</button>${s.required ? '' : '<button class="btn danger" id="mfa-off">Désactiver</button>'}</div>
+    ${s.required ? '<p class="small muted">Imposée par l\'administrateur pour votre compte.</p>' : ''}`;
+  const ask = (title, text, withPw, act) => {
+    const m = modal(title, `<form id="mfa-ask"><p style="margin-top:0">${text}</p>${withPw ? '<label>Votre mot de passe<input type="password" name="password" autocomplete="current-password" required></label>' : ''}
+      <label>Code de l'application, ou code de secours<input name="code" autocomplete="one-time-code" maxlength="24" required></label></form>`,
+    { foot: '<button class="btn" data-close>Annuler</button><button class="btn primary" type="submit" form="mfa-ask">Confirmer</button>' });
+    $('#mfa-ask', m.root).onsubmit = async (e) => {
+      e.preventDefault();
+      const r = await run(() => act({ password: withPw ? e.target.password.value : '', code: e.target.code.value }));
       m.close();
-      if (!(await confirmBox('Supprimer le compte', `Supprimer <b>${esc(u.username)}</b> ?`))) return;
-      await run(() => api('DELETE', `/users/${u.id}`), 'Compte supprimé');
-      route();
+      return r && r.recovery_codes ? showCodes(el, r.recovery_codes, again) : again();
     };
-  }));
+  };
+  $('#mfa-codes', el).onclick = () => ask('Nouveaux codes de secours', 'Les anciens cessent de fonctionner.', false, (b) => api('POST', '/me/mfa/codes', b));
+  if ($('#mfa-off', el)) $('#mfa-off', el).onclick = () => ask('Désactiver la double authentification', 'Votre mot de passe suffira de nouveau pour entrer.', true, (b) => api('POST', '/me/mfa/disable', b));
+}
+
+async function pageAccount() {
+  main().innerHTML = `<div class="page-head"><div><h1>Mon compte</h1><div class="sub muted">${esc(S.user.username)}, ${ROLES[S.user.role][0].toLowerCase()}</div></div></div>
+    <div class="grid half"><div class="panel" id="mfa"></div>
+      <div class="panel"><h2>Mot de passe</h2>${S.user.source === 'local' ? `
+        <form id="pw-form"><label>Mot de passe actuel<input type="password" name="current" autocomplete="current-password" required></label>
+        <label>Nouveau mot de passe<input type="password" name="new" autocomplete="new-password" minlength="12" required></label>
+        <button class="btn primary">Changer</button></form>` : '<p class="muted">Compte annuaire : mot de passe géré par LDAP ou le fournisseur SSO.</p>'}</div></div>`;
+  const f = $('#pw-form');
+  if (f) f.onsubmit = async (e) => {
+    e.preventDefault();
+    await run(() => api('POST', '/me/password', { current: f.current.value, new: f.new.value }), 'Mot de passe modifié');
+    f.reset();
+  };
+  await mfaPanel($('#mfa'));
 }
 
 // ---------------------------------------------------------------------------
 // Contacts
 // ---------------------------------------------------------------------------
 const TOPICS = [['patch_failed', 'Patch en échec', 'système ou conteneurs'], ['patch_success', 'Patch réussi', 'système ou conteneurs'], ['presence', 'Host hors ligne', 'et retour en ligne'],
-  ['disk', 'Disque presque plein', ''], ['reboot', 'Redémarrage', 'confirmé ou machine pas revenue'], ['docker', 'Docker introuvable', 'sur un host où il est attendu']];
+  ['disk', 'Disque presque plein', ''], ['reboot', 'Redémarrage', 'confirmé ou machine pas revenue'], ['docker', 'Docker introuvable', 'sur un host où il est attendu'], ['backup', 'Sauvegarde en échec', 'configuration de ce serveur']];
 // Champ : [clé, libellé, type, exemple, aide]
 const SECRET = 'password';
 const CONTACT = {
@@ -1560,7 +1781,7 @@ const SMTP_PORT = { starttls: 587, tls: 465, none: 25 };
 
 function contactModal(c, done) {
   const t = c ? c.target : { kind: 'email', port: 587, security: 'starttls' };
-  const events = c ? c.events : ['patch_failed', 'presence', 'disk', 'docker'];
+  const events = c ? c.events : ['patch_failed', 'presence', 'disk', 'docker', 'backup'];
   const m = modal(c ? `Modifier ${c.name}` : 'Ajouter un contact', `<form id="ct-form">
       <div class="form-row"><label>Moyen<select name="kind" ${c ? 'disabled' : ''}>${Object.entries(CONTACT).map(([k, v]) => `<option value="${k}" ${k === t.kind ? 'selected' : ''}>${v.name}</option>`).join('')}</select></label>
         <label>Nom<input name="name" required maxlength="100" value="${esc(c ? c.name : '')}" placeholder="Équipe système"></label></div>
@@ -1611,15 +1832,15 @@ async function contactsPanel(el) {
   if (!el.isConnected) return;
   const label = Object.fromEntries(TOPICS.map(([k, l]) => [k, l]));
   const where = (t) => (t.kind === 'email' ? t.to : t.kind === 'telegram' ? `conversation ${t.chat_id}` : t.kind === 'ntfy' ? `${t.url}, sujet ${t.topic}` : t.kind === 'gotify' ? t.url : '');
-  el.innerHTML = `<div class="panel-head"><h2>Contacts</h2><button class="btn small" id="ct-add">${ico('plus', 's')}Ajouter</button></div>
+  el.innerHTML = `<div class="panel-head"><h2>Contacts</h2>${can('settings') ? `<button class="btn small" id="ct-add">${ico('plus', 's')}Ajouter</button>` : ''}</div>
     ${list.length ? `<div class="table-wrap"><table><thead><tr><th>Contact</th><th>Prévenu pour</th><th>Dernier envoi</th><th></th></tr></thead><tbody>${list.map((c) => `<tr class="${c.enabled ? '' : 'banned'}">
       <td><b>${esc(c.name)}</b><div class="small muted" style="overflow-wrap:anywhere">${CONTACT[c.target.kind].name}${where(c.target) ? `, ${esc(where(c.target))}` : ''}</div></td>
       <td class="small muted">${c.events.length === TOPICS.length ? 'Tous les événements' : c.events.map((e) => esc(label[e] || e)).join(', ')}</td>
       <td class="small">${!c.enabled ? pill('', 'ban', 'Désactivé') : c.last_error ? `${pill('err', 'circle-x', 'Échec')} <span class="muted">${ago(c.error_at)}</span><div class="muted" style="overflow-wrap:anywhere">${esc(c.last_error)}</div>` : c.last_sent ? `<span class="muted">${ago(c.last_sent)}</span>` : '<span class="muted">aucun</span>'}</td>
-      <td class="num"><button class="btn small" data-ct="${c.id}">Modifier</button></td></tr>`).join('')}</tbody></table></div>`
+      <td class="num">${can('settings') ? `<button class="btn small" data-ct="${c.id}">Modifier</button>` : ''}</td></tr>`).join('')}</tbody></table></div>`
       : '<div class="empty">Aucun contact. Ajoutez-en un par e-mail, Discord, Telegram, ntfy, Gotify ou webhook.</div>'}`;
   const again = () => contactsPanel(el);
-  $('#ct-add', el).onclick = () => contactModal(null, again);
+  if ($('#ct-add', el)) $('#ct-add', el).onclick = () => contactModal(null, again);
   $$('[data-ct]', el).forEach((b) => (b.onclick = () => contactModal(list.find((c) => String(c.id) === b.dataset.ct), again)));
 }
 
@@ -1627,12 +1848,11 @@ async function contactsPanel(el) {
 // Supervision (Zabbix)
 // ---------------------------------------------------------------------------
 function monitoringPanel(el, on, url) {
-  const admin = can('admin');
   el.innerHTML = `<h2>Zabbix</h2><p class="muted" style="margin-top:-4px">Importez le modèle de votre version, liez « Homeostat natif » ou « Homeostat conteneur » au host du serveur, puis remplissez ses deux macros.</p>
     <div class="actions" style="margin-bottom:12px"><a class="btn" href="/api/monitoring/templates/zabbix-7.0.yaml">${ico('download', 's')}Modèle 7.0 LTS</a><a class="btn" href="/api/monitoring/templates/zabbix-8.0.yaml">${ico('download', 's')}Modèle 8.0</a></div>
     <dl class="dl"><dt class="mono small">{$HOMEOSTAT.URL}</dt><dd class="mono small">${esc(url.replace(/\/api\/monitoring$/, ''))}</dd>
       <dt class="mono small">{$HOMEOSTAT.TOKEN}</dt><dd>${on ? pill('ok', 'circle-check', 'Jeton créé') : pill('', '', 'Pas de jeton')}</dd></dl>
-    ${admin ? `<div class="actions" style="margin-top:8px"><button class="btn small" id="mon-new">${on ? 'Remplacer le jeton' : 'Créer le jeton'}</button>${on ? '<button class="btn small danger" id="mon-del">Révoquer</button>' : ''}</div>` : ''}`;
+    ${can('settings') && canAll('hosts', 'read') ? `<div class="actions" style="margin-top:8px"><button class="btn small" id="mon-new">${on ? 'Remplacer le jeton' : 'Créer le jeton'}</button>${on ? '<button class="btn small danger" id="mon-del">Révoquer</button>' : ''}</div>` : ''}`;
   if ($('#mon-new')) $('#mon-new').onclick = async () => {
     if (on && !(await confirmBox('Remplacer le jeton', 'L\'ancien jeton cesse de fonctionner tout de suite : Zabbix ne lira plus rien tant que la macro n\'est pas changée.', false))) return;
     const r = await run(() => api('POST', '/monitoring/token'));
@@ -1647,46 +1867,170 @@ function monitoringPanel(el, on, url) {
 }
 
 // ---------------------------------------------------------------------------
+// Sauvegarde et restauration
+// ---------------------------------------------------------------------------
+async function backupPanel(el) {
+  const b = await api('GET', '/backups');
+  if (!el.isConnected) return;
+  const c = b.config, st = b.state;
+  const tzs = (S.settings && S.settings.timezones) || ['Europe/Paris', 'UTC'];
+  const status = st.last_error ? `<div class="alert error"><b>Dernière sauvegarde en échec</b>, ${ago(st.last_attempt)} : ${esc(st.last_error)}</div>`
+    : st.last_ok ? `<p style="margin-top:0">${pill('ok', 'circle-check', 'Dernière sauvegarde')} ${ago(st.last_ok)}</p>`
+      : '<div class="alert warn">Aucune sauvegarde pour le moment. Sans elle, un disque perdu oblige à réenrôler toutes les machines.</div>';
+  el.innerHTML = `<h2>Sauvegarde de la configuration</h2>${status}
+    <p class="muted">Base, comptes, politiques, historique et autorité de certification des agents, dans un fichier chiffré.</p>
+    <form id="bk-form">
+      <label class="inline"><input type="checkbox" name="enabled" ${c.enabled ? 'checked' : ''}> Sauvegarder chaque jour</label>
+      <div class="form-row" id="bk-when"><label>Heure<input type="time" name="time" value="${esc(c.time)}" required></label>
+        <label>Fuseau horaire<input name="timezone" list="bk-tz" value="${esc(st.slot ? c.timezone : Intl.DateTimeFormat().resolvedOptions().timeZone || c.timezone)}" required></label></div>
+      <datalist id="bk-tz">${tzs.map((t) => `<option value="${esc(t)}">`).join('')}</datalist>
+      <div class="form-row"><label style="flex:3">Dossier sur le serveur<input name="dir" value="${esc(c.dir || '')}" placeholder="${esc(b.default_dir)}" spellcheck="false"></label>
+        <label>Fichiers gardés<input type="number" name="keep" min="1" max="365" value="${c.keep}" required></label></div>
+      ${b.dir_error ? `<div class="alert error">${esc(b.dir_error)}</div>` : b.same_disk ? '<p class="small muted">Ce dossier est sur le même disque que le serveur : si ce disque meurt, les sauvegardes aussi. Préférez un partage réseau monté sur le serveur, ou téléchargez-en une de temps en temps.</p>' : ''}
+      <div id="bk-pw">${b.has_password ? '<p class="small"><button class="link" type="button" id="bk-chg">Changer le mot de passe des sauvegardes</button></p>' : ''}</div>
+      <div class="actions" style="justify-content:flex-start"><button class="btn primary">Enregistrer</button><button class="btn" type="button" id="bk-run" ${b.has_password ? '' : 'disabled'}>Sauvegarder maintenant</button><button class="btn" type="button" id="bk-imp">Importer une sauvegarde</button></div>
+    </form>
+    ${b.files.length ? `<div class="table-wrap bk-files"><table><thead><tr><th>Sauvegarde</th><th>Version</th><th class="num">Taille</th><th></th></tr></thead><tbody>${b.files.map((x) => `<tr><td>${fmtDate(x.created_at)}<div class="small muted">${esc(x.host)}</div></td><td class="muted">${esc(x.version)}</td><td class="num nowrap">${fmtSize(x.size)}</td>
+      <td class="num nowrap"><a class="btn small" href="/api/backups/files/${encodeURIComponent(x.name)}" title="Télécharger" aria-label="Télécharger">${ico('download', 's')}</a> <button class="btn small" data-rst="${esc(x.name)}">Restaurer</button> <button class="btn small danger" data-bdel="${esc(x.name)}" title="Supprimer" aria-label="Supprimer">${ico('trash-2', 's')}</button></td></tr>`).join('')}</tbody></table></div>` : ''}`;
+  const f = $('#bk-form', el), again = () => backupPanel(el);
+  const askPw = () => {
+    $('#bk-pw', el).innerHTML = `<div class="form-row"><label>Mot de passe des sauvegardes<input type="password" name="password" autocomplete="new-password" minlength="12" required></label>
+        <label>Confirmation<input type="password" name="password2" autocomplete="new-password" minlength="12" required></label></div>
+      ${S.user.source === 'oidc' ? '' : '<label>Mot de passe de votre compte<input type="password" name="account" autocomplete="current-password" required></label>'}
+      <div class="alert warn">Notez-le ailleurs que sur ce serveur : sans lui, personne ne pourra ouvrir les sauvegardes.${b.has_password ? ' Les fichiers déjà faits gardent l\'ancien.' : ''}</div>`;
+  };
+  if (!b.has_password) askPw(); else $('#bk-chg', el).onclick = askPw;
+  const sync = () => $('#bk-when', el).classList.toggle('hidden', !f.enabled.checked);
+  f.enabled.onchange = sync; sync();
+  f.onsubmit = async (e) => {
+    e.preventDefault();
+    if (f.password && f.password.value !== f.password2.value) return toast('Les deux mots de passe ne correspondent pas', 'err');
+    await run(() => api('PUT', '/backups/config', { enabled: f.enabled.checked, time: f.time.value, timezone: f.timezone.value, dir: f.dir.value.trim() || null, keep: +f.keep.value,
+      password: f.password ? f.password.value : null, account_password: f.account ? f.account.value : '' }), 'Sauvegarde réglée');
+    again();
+  };
+  $('#bk-run', el).onclick = async (e) => {
+    e.target.disabled = true; e.target.textContent = 'Sauvegarde en cours…';
+    try { await run(() => api('POST', '/backups/run'), 'Sauvegarde terminée'); } catch { /* affiché */ }
+    again();
+  };
+  $('#bk-imp', el).onclick = () => restoreModal(null);
+  $$('[data-rst]', el).forEach((x) => (x.onclick = () => restoreModal(b.files.find((y) => y.name === x.dataset.rst))));
+  $$('[data-bdel]', el).forEach((x) => (x.onclick = async () => {
+    const y = b.files.find((z) => z.name === x.dataset.bdel);
+    if (!(await confirmBox('Supprimer la sauvegarde', `Supprimer celle du <b>${fmtDate(y.created_at)}</b> ? Elle ne pourra pas être récupérée.`))) return;
+    await run(() => api('DELETE', `/backups/files/${encodeURIComponent(y.name)}`), 'Sauvegarde supprimée'); again();
+  }));
+}
+
+// Fichier et mot de passe, puis contenu et avertissement, puis redémarrage.
+function restoreModal(file) {
+  const m = modal(file ? `Restaurer la sauvegarde du ${fmtDate(file.created_at)}` : 'Importer une sauvegarde', `<form id="rs-form">
+      ${file ? '' : '<label>Fichier .hbk<input type="file" name="file" accept=".hbk" required></label>'}
+      <label>Mot de passe des sauvegardes<input type="password" name="password" autocomplete="off" required><span class="muted small" style="font-weight:400">Celui en vigueur quand elle a été faite</span></label>
+      <div class="alert error hidden" id="rs-err"></div><p class="small muted" style="margin-bottom:0">Rien n'est modifié à cette étape : le fichier est vérifié, puis son contenu vous est montré.</p></form>`,
+  { foot: '<button class="btn" data-close>Annuler</button><button class="btn primary" id="rs-go" type="submit" form="rs-form">Vérifier</button>' });
+  const f = $('#rs-form', m.root), go = $('#rs-go', m.root);
+  f.onsubmit = async (e) => {
+    e.preventDefault();
+    const fail = (t) => { $('#rs-err', f).textContent = t; $('#rs-err', f).classList.remove('hidden'); go.disabled = false; go.textContent = 'Vérifier'; };
+    go.disabled = true; go.textContent = 'Vérification…';
+    try {
+      if (!file) {
+        const r = await fetch('/api/backups/import', { method: 'POST', credentials: 'same-origin', headers: { 'X-CSRF-Token': S.user.csrf }, body: f.file.files[0] });
+        if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || `HTTP ${r.status}`);
+      }
+      restoreConfirm(await api('POST', '/backups/open', { name: file ? file.name : null, password: f.password.value }));
+    } catch (x) { fail(x.message); }
+  };
+}
+
+function restoreConfirm(s) {
+  const m = modal('Remplacer la configuration actuelle ?', `<dl class="dl"><dt>Sauvegarde du</dt><dd>${fmtDate(s.created_at)} (${ago(s.created_at)})</dd><dt>Serveur</dt><dd>${esc(s.host)}, version ${esc(s.version)}</dd>
+      <dt>Contenu</dt><dd>${plural(s.hosts, 'host')}</dd><dt>Comptes</dt><dd>${s.users.map(esc).join(', ')}</dd></dl>
+    <div class="alert error" style="margin-top:14px"><b>Tout ce qui a changé depuis sera perdu</b> : hosts, groupes, politiques, comptes, historique. Les mots de passe et la double authentification redeviennent ceux de la sauvegarde.</div>
+    ${s.lost_hosts.length ? `<div class="alert warn"><b>${plural(s.lost_hosts.length, 'host')} à réenrôler ensuite</b>, inconnu${s.lost_hosts.length > 1 ? 's' : ''} de cette sauvegarde : ${s.lost_hosts.map(esc).join(', ')}</div>` : ''}
+    <p class="small muted">Le serveur redémarre et tout le monde est déconnecté. La configuration remplacée est gardée sur le serveur, dans un dossier <code>before-restore-…</code>.${s.config_differs ? ' <code>server.toml</code> n\'est pas remplacé : celui de la sauvegarde, différent, est posé à côté des données sous le nom <code>server.toml.restored</code>.' : ''}</p>
+    <label class="inline"><input type="checkbox" id="rc-ok"> J'ai compris, remplacer la configuration actuelle</label>`,
+  { foot: '<button class="btn" id="rc-no">Annuler</button><button class="btn danger solid" id="rc-go" disabled>Restaurer et redémarrer</button>' });
+  // Fermée sans confirmer : la copie déchiffrée est effacée du serveur.
+  const cancel = () => { m.close(); api('DELETE', '/backups/restore').catch(() => {}); };
+  $('#rc-no', m.root).onclick = cancel;
+  $('[data-close]', m.root).onclick = cancel;
+  $('#rc-ok', m.root).onchange = (e) => { $('#rc-go', m.root).disabled = !e.target.checked; };
+  $('#rc-go', m.root).onclick = async () => {
+    await run(() => api('POST', '/backups/restore', { id: s.id }));
+    clearInterval(S.timer); clearInterval(S.counts);
+    $('#modal-root').innerHTML = `<div class="modal-bg"><div class="modal"><div class="modal-head"><h2>Restauration en cours</h2></div><div class="modal-body"><p id="rw" style="margin:0">Le serveur redémarre, cette page se rechargera toute seule.</p></div></div></div>`;
+    const t0 = Date.now();
+    const wait = async () => {
+      try { if ((await fetch('/healthz', { cache: 'no-store' })).ok) return location.reload(); } catch { /* pas encore revenu */ }
+      if (Date.now() - t0 > 45000) $('#rw').textContent = 'Le serveur ne répond pas encore. Rechargez la page : si le navigateur signale un nouveau certificat, c\'est celui de la sauvegarde. Sinon, regardez le journal du service.';
+      setTimeout(wait, 1500);
+    };
+    setTimeout(wait, 4000);
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Paramètres
 // ---------------------------------------------------------------------------
+function agentsPanel(el, s) {
+  const a = s.agents, rw = can('settings');
+  el.innerHTML = `<h2>Canal agents</h2><dl class="dl">
+      <dt>Adresse principale</dt><dd class="mono">${esc(a.main)}</dd>
+      ${rw ? '' : `<dt>Secours</dt><dd class="mono">${a.fallbacks.map(esc).join('<br>') || 'aucune'}</dd>`}
+      <dt>Empreinte CA</dt><dd class="mono small">${esc(s.ca_fingerprint)}</dd>
+      <dt>SHA-256 cert. 7171</dt><dd class="mono small">${esc(s.server_cert_sha256)}</dd></dl>
+    ${rw ? `<form id="ad-form"><label>Adresses de secours<textarea name="list" rows="2" class="mono" spellcheck="false" placeholder="10.0.0.5">${esc(a.fallbacks.join('\n'))}</textarea><span class="muted small" style="font-weight:400">Une par ligne, IP ou nom, port facultatif. Utilisées quand l'adresse principale ne répond pas. Vide : seulement l'adresse principale.${a.automatic && a.detected ? ' Actuellement, l\'IP détectée de ce serveur.' : ''}</span></label>
+      <div class="actions" style="justify-content:flex-start"><button class="btn">Enregistrer</button>${a.automatic || !a.detected ? '' : `<button class="btn" type="button" id="ad-auto">Reprendre l'IP détectée (${esc(a.detected)})</button>`}</div></form>` : ''}
+    <p class="small muted">Nom ou IP, l'agent n'accepte que ce serveur : il vérifie sa CA interne, pas le certificat de l'interface web. L'adresse principale se change dans <code>server.toml</code> (<code>public_host</code>).</p>`;
+  const save = async (fallbacks) => { await run(() => api('PUT', '/settings/addresses', { fallbacks }), 'Adresses enregistrées, transmises aux agents à leur prochain contact'); route(); };
+  if ($('#ad-form')) $('#ad-form').onsubmit = (e) => { e.preventDefault(); save(e.target.list.value.split(/[\n,]+/).map((x) => x.trim()).filter(Boolean)); };
+  if ($('#ad-auto')) $('#ad-auto').onclick = () => save(null);
+}
+
 async function pageSettings() {
   const s = (S.settings = await api('GET', '/settings'));
+  if (!s.auth) throw new Error('Droits insuffisants');
   const a = s.auth;
+  const MFA = [['none', 'Facultative, chacun choisit'], ['write', 'Obligatoire pour les comptes qui peuvent modifier'], ['all', 'Obligatoire pour tous']];
   main().innerHTML = `
     <div class="page-head"><div><h1>Paramètres</h1><div class="sub muted">Homeostat ${esc(s.version)}, démarré ${ago(s.started_at)}</div></div></div>
     <div class="grid half"><div class="stack">
-      ${can('admin') ? '<div class="panel" id="contacts"></div>' : ''}
-      <div class="panel"><h2>Canal agents (mTLS)</h2><dl class="dl">
-        <dt>URL agents</dt><dd class="mono">${esc(s.agent_url)}</dd>
-        <dt>Empreinte CA</dt><dd class="mono small">${esc(s.ca_fingerprint)}</dd>
-        <dt>SHA-256 cert. 7171</dt><dd class="mono small">${esc(s.server_cert_sha256)}</dd></dl>
-        <p class="small muted">Modifiable dans <code>server.toml</code> (<code>[server] public_host</code>, <code>extra_sans</code>, <code>public_agent_port</code>).</p></div>
+      ${isAdmin() ? '<div class="panel" id="backup"></div>' : ''}
+      <div class="panel" id="contacts"></div>
       <div class="panel"><h2>Agents disponibles au téléchargement</h2>${s.downloads.length ? `<table><tbody>${s.downloads.map((d) => `
         <tr><td class="mono"><a href="/downloads/${encodeURIComponent(d.name)}">${esc(d.name)}</a></td><td class="num small muted">${fmtSize(d.size)}</td></tr>`).join('')}</tbody></table>`
         : `<div class="alert warn">Aucun binaire agent dans ${esc(s.paths?.downloads_dir || 'downloads_dir')}. Les scripts d'installation en ont besoin (voir docs/TECHNIQUE.md).</div>`}</div>
     </div><div class="stack">
-      <div class="panel" id="monitoring"></div>
-      <div class="panel"><h2>Authentification</h2><dl class="dl">
+      <div class="panel" id="agents"></div>
+      <div class="panel"><h2>Authentification</h2>
+        <label>Double authentification${isAdmin() ? `<select id="mfa-req">${MFA.map(([k, l]) => `<option value="${k}" ${k === s.mfa_required ? 'selected' : ''}>${l}</option>`).join('')}</select>` : `<span class="muted" style="font-weight:400">${MFA.find(([k]) => k === s.mfa_required)[1]}</span>`}</label>
+        <dl class="dl">
         <dt>Comptes locaux</dt><dd>${a.local ? '<span class="pill ok">activés</span>' : '<span class="pill">désactivés</span>'}</dd>
         <dt>LDAP / AD</dt><dd>${a.ldap.enabled ? `<span class="pill ok">activé</span> <span class="mono small">${esc(a.ldap.url)}</span>` : '<span class="pill">désactivé</span>'}</dd>
         <dt>OIDC</dt><dd>${a.oidc.enabled ? `<span class="pill ok">activé</span> <span class="mono small">${esc(a.oidc.issuer)}</span>` : '<span class="pill">désactivé</span>'}</dd>
         <dt>Webhook de server.toml</dt><dd>${s.notify.webhook ? `<span class="pill ok">activé</span> <span class="small muted">${s.notify.on_failure ? 'échecs' : ''}${s.notify.on_success ? ' + succès' : ''}</span>` : '<span class="pill">désactivé</span>'}</dd></dl>
-        <p class="small muted">Configuration dans <code>server.toml</code> sections <code>[auth.ldap]</code>, <code>[auth.oidc]</code>, <code>[notify]</code>.</p></div>
-      <div class="panel"><h2>Mon mot de passe</h2>${S.user.source === 'local' ? `
-        <form id="pw-form"><label>Mot de passe actuel<input type="password" name="current" autocomplete="current-password" required></label>
-        <label>Nouveau mot de passe<input type="password" name="new" autocomplete="new-password" minlength="12" required></label>
-        <button class="btn primary">Changer</button></form>` : '<p class="muted">Compte annuaire : mot de passe géré par LDAP / le fournisseur SSO.</p>'}</div>
+        <p class="small muted">Annuaire, SSO et webhook se règlent dans <code>server.toml</code>, sections <code>[auth.ldap]</code>, <code>[auth.oidc]</code>, <code>[notify]</code>.</p></div>
+      <div class="panel" id="monitoring"></div>
     </div></div>
     ${s.paths ? `<div class="panel"><h2>Chemins</h2><dl class="dl"><dt>Données</dt><dd class="mono">${esc(s.paths.data_dir)}</dd>
       <dt>Journaux</dt><dd class="mono">${esc(s.paths.log_dir)}</dd><dt>Téléchargements</dt><dd class="mono">${esc(s.paths.downloads_dir)}</dd></dl></div>` : ''}`;
+  agentsPanel($('#agents'), s);
   monitoringPanel($('#monitoring'), s.monitoring.enabled, s.monitoring.url);
-  if (can('admin')) contactsPanel($('#contacts')).catch((e) => toast(e.message, 'err'));
-  const f = $('#pw-form');
-  if (f) f.onsubmit = async (e) => {
-    e.preventDefault();
-    await run(() => api('POST', '/me/password', { current: f.current.value, new: f.new.value }), 'Mot de passe modifié');
-    f.reset();
+  const req = $('#mfa-req');
+  if (req) req.onchange = async () => {
+    const self = !S.user.mfa && S.user.source !== 'oidc';
+    if (req.value !== 'none' && !(await confirmBox('Imposer la double authentification', `Les comptes concernés ne pourront plus rien faire avant de l'avoir activée.${self ? ' <b>Le vôtre aussi</b> : préparez votre téléphone.' : ''}`, false))) { req.value = s.mfa_required; return; }
+    await run(() => api('PUT', '/settings/mfa', { required: req.value }), 'Réglage enregistré');
+    S.user = await api('GET', '/auth/me');
+    if (S.user.must_setup_mfa) await forceMfaSetup();
+    route();
   };
+  const show = (fn, sel) => fn($(sel)).catch((e) => toast(e.message, 'err'));
+  show(contactsPanel, '#contacts');
+  if (isAdmin()) show(backupPanel, '#backup');
 }
 
 // ---------------------------------------------------------------------------

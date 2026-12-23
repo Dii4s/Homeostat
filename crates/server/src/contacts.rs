@@ -1,9 +1,10 @@
 //! Contacts prévenus des événements : e-mail, Discord, Telegram, ntfy, Gotify, webhook.
 //! Réglés dans la console (Paramètres). Les secrets sont gardés en base et jamais rendus.
 
+use crate::access::{Area, Right};
 use crate::db;
 use crate::state::{ApiError, ApiResult, AppState, Shared};
-use crate::web::auth::{CurrentUser, Role};
+use crate::web::auth::CurrentUser;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::Json;
@@ -16,13 +17,14 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 /// Catégories d'événements qu'un contact peut recevoir.
-pub const TOPICS: [&str; 6] = [
+pub const TOPICS: [&str; 7] = [
     "patch_failed",
     "patch_success",
     "presence",
     "disk",
     "reboot",
     "docker",
+    "backup",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -571,7 +573,7 @@ async fn load_target(st: &AppState, id: i64) -> ApiResult<Target> {
 }
 
 pub async fn list(State(st): State<Shared>, u: CurrentUser) -> ApiResult<Json<Value>> {
-    u.require(Role::Admin)?;
+    u.need(Area::Settings, Right::Read)?;
     type Row = (
         i64,
         String,
@@ -607,7 +609,7 @@ async fn save(
     id: Option<i64>,
     mut c: ContactInput,
 ) -> ApiResult<i64> {
-    u.require(Role::Admin)?;
+    u.need(Area::Settings, Right::Write)?;
     let name = c.name.trim();
     if name.is_empty() || name.chars().count() > 100 {
         return Err(ApiError::bad("nom requis (100 caractères max.)"));
@@ -681,7 +683,7 @@ pub async fn delete(
     u: CurrentUser,
     Path(id): Path<i64>,
 ) -> ApiResult<StatusCode> {
-    u.require(Role::Admin)?;
+    u.need(Area::Settings, Right::Write)?;
     let name: Option<String> =
         sqlx::query_scalar("DELETE FROM contacts WHERE id = ? RETURNING name")
             .bind(id)
@@ -698,7 +700,7 @@ pub async fn test(
     u: CurrentUser,
     Json(mut c): Json<ContactInput>,
 ) -> ApiResult<StatusCode> {
-    u.require(Role::Admin)?;
+    u.need(Area::Settings, Right::Write)?;
     if let Some(id) = c.id {
         c.target.keep_secret(&load_target(&st, id).await?);
     }

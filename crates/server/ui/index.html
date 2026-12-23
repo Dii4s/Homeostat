@@ -16,19 +16,19 @@
       <nav id="nav">
         <a href="#/dashboard" data-route="dashboard" data-ico="layout-dashboard">Dashboard</a>
         <h6>Parc</h6>
-        <a href="#/hosts" data-route="hosts" data-ico="server">Hosts<span class="count" data-count="hosts"></span></a>
-        <a href="#/groups" data-route="groups" data-ico="folder-tree">Groupes<span class="count" data-count="groups"></span></a>
-        <a href="#/software" data-route="software" data-ico="package">Logiciels</a>
+        <a href="#/hosts" data-route="hosts" data-area="hosts" data-ico="server">Hosts<span class="count" data-count="hosts"></span></a>
+        <a href="#/groups" data-route="groups" data-area="hosts" data-ico="folder-tree">Groupes<span class="count" data-count="groups"></span></a>
+        <a href="#/software" data-route="software" data-area="hosts" data-ico="package">Logiciels</a>
         <h6>Opérations</h6>
-        <a href="#/jobs" data-route="jobs" data-ico="history">Patchs<span class="count" data-count="running"></span></a>
-        <a href="#/policies" data-route="policies" data-ico="calendar-clock">Planification</a>
-        <a href="#/alerts" data-route="alerts" data-ico="bell">Alertes<span class="count" data-count="alerts"></span></a>
+        <a href="#/jobs" data-route="jobs" data-area="patches containers" data-ico="history">Patchs<span class="count" data-count="running"></span></a>
+        <a href="#/policies" data-route="policies" data-area="policies" data-ico="calendar-clock">Planification</a>
+        <a href="#/alerts" data-route="alerts" data-area="alerts" data-ico="bell">Alertes<span class="count" data-count="alerts"></span></a>
         <h6>Système</h6>
-        <a href="#/logs" data-route="logs" data-ico="scroll-text" data-min-role="operator">Journaux</a>
-        <a href="#/users" data-route="users" data-ico="users" data-min-role="admin">Utilisateurs</a>
-        <a href="#/settings" data-route="settings" data-ico="settings">Paramètres</a>
+        <a href="#/logs" data-route="logs" data-ico="scroll-text" data-area="audit">Journaux</a>
+        <a href="#/users" data-route="users" data-ico="users" data-area="users">Utilisateurs</a>
+        <a href="#/settings" data-route="settings" data-area="settings" data-ico="settings">Paramètres</a>
       </nav>
-      <div class="who"><div id="whoami"></div><button id="logout" class="icon-btn" title="Déconnexion" aria-label="Déconnexion" data-ico="log-out"></button></div>
+      <div class="who"><a id="whoami" href="#/account" title="Mon compte : mot de passe et double authentification"></a><button id="logout" class="icon-btn" title="Déconnexion" aria-label="Déconnexion" data-ico="log-out"></button></div>
     </aside>
     <div class="content">
       <header class="topbar">
@@ -47,9 +47,16 @@
       <div class="brand big"><img src="favicon.svg" alt="" width="34" height="34"><span>Homeostat</span></div>
       <div id="login-error" class="alert error hidden"></div>
       <div id="login-local">
-        <label>Identifiant<input name="username" autocomplete="username" required></label>
-        <label>Mot de passe<input name="password" type="password" autocomplete="current-password" required></label>
-        <button class="btn primary block" type="submit">Se connecter</button>
+        <div id="login-pass">
+          <label>Identifiant<input name="username" autocomplete="username" required></label>
+          <label>Mot de passe<input name="password" type="password" autocomplete="current-password" required></label>
+          <button class="btn primary block" type="submit">Se connecter</button>
+        </div>
+        <div id="login-code" class="hidden">
+          <label>Code de votre application<input name="code" inputmode="text" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" maxlength="24" required disabled></label>
+          <button class="btn primary block" type="submit">Valider</button>
+          <p class="muted small">Sans votre téléphone, entrez un code de secours. <button class="link" type="button" id="login-back">Changer de compte</button></p>
+        </div>
         <p id="login-ldap-hint" class="muted small hidden">Comptes locaux et annuaire LDAP / Active Directory acceptés.</p>
       </div>
       <div id="login-oidc" class="hidden">

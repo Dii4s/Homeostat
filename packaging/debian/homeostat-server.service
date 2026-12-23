@@ -40,7 +40,10 @@ SystemCallArchitectures=native
 SystemCallFilter=@system-service
 SystemCallFilter=~@privileged @resources
 UMask=0027
+# Emplacements possibles des sauvegardes (- : ignoré s'il n'existe pas). Le dossier choisi
+# doit appartenir à l'utilisateur homeostat. Ailleurs : systemctl edit homeostat-server.
 ReadWritePaths=/var/lib/homeostat /var/log/homeostat
+ReadWritePaths=-/mnt -/media -/srv -/backup -/var/backups
 
 [Install]
 WantedBy=multi-user.target

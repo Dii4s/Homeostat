@@ -5,7 +5,7 @@ members = ["crates/common", "crates/server", "crates/agent"]
 [workspace.package]
 version = "0.3.3"
 edition = "2021"
-rust-version = "1.87"
+rust-version = "1.94"
 license = "Proprietary"
 authors = ["Homeostat"]
 repository = "https://github.com/Dii4s/Homeostat"
@@ -38,3 +38,9 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = true
+
+# Argon2 sans optimisation prend plus d'une seconde par mot de passe : tests trop lents.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3

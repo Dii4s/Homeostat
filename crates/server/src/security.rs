@@ -101,6 +101,8 @@ pub struct Guards {
     pub login_ip: Limiter,
     /// Échecs par compte, toutes IP confondues (attaque distribuée, seuil ×10).
     pub login_user: Limiter,
+    /// Codes de double authentification refusés, par compte : le mot de passe est déjà connu.
+    pub mfa: Limiter,
     /// Jetons d'enrôlement invalides par IP.
     pub enroll_ip: Limiter,
 }
@@ -114,6 +116,7 @@ impl Guards {
             login_user_ip: Limiter::new(m, window, lock),
             login_ip: Limiter::new(m * 4, window, lock),
             login_user: Limiter::new(m * 10, window, lock),
+            mfa: Limiter::new(m, window, lock),
             enroll_ip: Limiter::new(10, window, lock),
         }
     }
@@ -122,6 +125,7 @@ impl Guards {
         self.login_user_ip.purge();
         self.login_ip.purge();
         self.login_user.purge();
+        self.mfa.purge();
         self.enroll_ip.purge();
     }
 }

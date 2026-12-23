@@ -1,5 +1,8 @@
 //! Authentification de l'interface : comptes locaux, LDAP/Active Directory, OIDC.
 
+use super::mfa;
+use crate::access::{self, Access};
+use crate::agent_api::hash_token;
 use crate::config::{LdapAuth, OidcAuth};
 use crate::db;
 use crate::state::{ApiError, ApiResult, AppState, Shared};
@@ -45,9 +48,11 @@ static DUMMY_HASH: std::sync::LazyLock<String> =
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Role {
-    Viewer = 0,
-    Operator = 1,
-    Admin = 2,
+    /// Aucun droit de base : seulement ceux des groupes d'utilisateurs.
+    Custom,
+    Viewer,
+    Operator,
+    Admin,
 }
 
 impl Role {
@@ -56,6 +61,7 @@ impl Role {
             "admin" => Some(Role::Admin),
             "operator" => Some(Role::Operator),
             "viewer" => Some(Role::Viewer),
+            "custom" => Some(Role::Custom),
             _ => None,
         }
     }
@@ -64,6 +70,7 @@ impl Role {
             Role::Admin => "admin",
             Role::Operator => "operator",
             Role::Viewer => "viewer",
+            Role::Custom => "custom",
         }
     }
 }
@@ -79,29 +86,16 @@ pub struct CurrentUser {
     /// Mot de passe initial ou réinitialisé : tant qu'il n'est pas changé, seules
     /// `/auth/me`, `/auth/logout` et `/me/password` répondent.
     pub must_change_password: bool,
-}
-
-impl CurrentUser {
-    pub fn role(&self) -> Role {
-        Role::parse(&self.role).unwrap_or(Role::Viewer)
-    }
-    pub fn require(&self, r: Role) -> ApiResult<()> {
-        if self.role() >= r {
-            Ok(())
-        } else {
-            Err(ApiError::forbidden())
-        }
-    }
+    pub mfa: bool,
+    /// Double authentification imposée et pas encore activée : seule sa mise en place répond.
+    pub must_setup_mfa: bool,
+    pub access: Access,
 }
 
 pub fn random_token(bytes: usize) -> String {
     let mut b = vec![0u8; bytes];
     rand::thread_rng().fill_bytes(&mut b);
     B64URL.encode(b)
-}
-
-fn sha256_hex(s: &str) -> String {
-    hex::encode(Sha256::digest(s.as_bytes()))
 }
 
 /// Comparaison en temps constant (jetons CSRF / state).
@@ -142,7 +136,7 @@ impl FromRequestParts<Shared> for CurrentUser {
             .get(session_cookie_name(st))
             .map(|c| c.value().to_string())
             .ok_or_else(ApiError::unauthorized)?;
-        let token_hash = sha256_hex(&token);
+        let token_hash = hash_token(&token);
         type Row = (
             i64,
             String,
@@ -154,9 +148,10 @@ impl FromRequestParts<Shared> for CurrentUser {
             Option<String>,
             i64,
             i64,
+            bool,
         );
         let row: Option<Row> = sqlx::query_as(
-            "SELECT u.id, u.username, u.display_name, u.source, u.role, s.csrf, s.expires_at, s.last_used, u.disabled, u.must_change_password
+            "SELECT u.id, u.username, u.display_name, u.source, u.role, s.csrf, s.expires_at, s.last_used, u.disabled, u.must_change_password, u.totp_secret IS NOT NULL
              FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?",
         )
         .bind(&token_hash)
@@ -173,6 +168,7 @@ impl FromRequestParts<Shared> for CurrentUser {
             last_used,
             disabled,
             must_change,
+            mfa,
         )) = row
         else {
             return Err(ApiError::unauthorized());
@@ -224,6 +220,14 @@ impl FromRequestParts<Shared> for CurrentUser {
                 "changement de mot de passe obligatoire avant toute autre action".into(),
             ));
         }
+        let access = access::load(&st.db, id, parse_role(&role)).await?;
+        let must_setup_mfa = !mfa && mfa::required(&st.db).await?.applies(&source, &access);
+        if must_setup_mfa && !mfa_setup_allowed(parts.uri.path()) {
+            return Err(ApiError(
+                StatusCode::FORBIDDEN,
+                "double authentification à activer avant toute autre action".into(),
+            ));
+        }
         Ok(CurrentUser {
             id,
             username,
@@ -232,8 +236,24 @@ impl FromRequestParts<Shared> for CurrentUser {
             role,
             csrf,
             must_change_password,
+            mfa,
+            must_setup_mfa,
+            access,
         })
     }
+}
+
+/// Un rôle inconnu ne donne aucun droit.
+fn parse_role(role: &str) -> Role {
+    Role::parse(role).unwrap_or(Role::Custom)
+}
+
+/// Routes accessibles tant que la double authentification imposée n'est pas activée.
+pub fn mfa_setup_allowed(path: &str) -> bool {
+    password_change_allowed(path)
+        || ["/me/mfa", "/me/mfa/setup", "/me/mfa/enable"]
+            .iter()
+            .any(|p| path.ends_with(p))
 }
 
 /// Routes accessibles tant que le mot de passe initial n'a pas été changé.
@@ -243,12 +263,12 @@ pub fn password_change_allowed(path: &str) -> bool {
         .any(|p| path.ends_with(p))
 }
 
-async fn create_session(st: &AppState, user_id: i64) -> ApiResult<(String, String)> {
+pub async fn create_session(st: &AppState, user_id: i64) -> ApiResult<(String, String)> {
     let token = random_token(32);
     let csrf = random_token(24);
     let now = Utc::now();
     sqlx::query("INSERT INTO sessions (token_hash, user_id, csrf, created_at, expires_at, last_used) VALUES (?,?,?,?,?,?)")
-        .bind(sha256_hex(&token))
+        .bind(hash_token(&token))
         .bind(user_id)
         .bind(&csrf)
         .bind(db::fmt(now))
@@ -264,7 +284,7 @@ async fn create_session(st: &AppState, user_id: i64) -> ApiResult<(String, Strin
     Ok((token, csrf))
 }
 
-fn session_cookie(st: &AppState, token: String) -> Cookie<'static> {
+pub fn session_cookie(st: &AppState, token: String) -> Cookie<'static> {
     Cookie::build((session_cookie_name(st), token))
         .http_only(true)
         .same_site(SameSite::Lax)
@@ -308,7 +328,7 @@ pub async fn login(
     headers: HeaderMap,
     axum::Extension(addr): axum::Extension<ClientAddr>,
     Json(req): Json<LoginReq>,
-) -> ApiResult<(CookieJar, Json<CurrentUser>)> {
+) -> ApiResult<Response> {
     let username = req.username.trim().to_string();
     if username.is_empty() || req.password.is_empty() {
         return Err(ApiError::bad("identifiant et mot de passe requis"));
@@ -330,13 +350,7 @@ pub async fn login(
     .max();
     if let Some(secs) = wait {
         tracing::warn!(user = %username, %ip, "connexion refusée : trop de tentatives");
-        return Err(ApiError(
-            StatusCode::TOO_MANY_REQUESTS,
-            format!(
-                "trop de tentatives échouées, réessayez dans {} min",
-                secs.div_ceil(60)
-            ),
-        ));
+        return Err(mfa::locked(secs));
     }
     let existing: Option<(i64, Option<String>, String, i64)> =
         sqlx::query_as("SELECT id, password_hash, source, disabled FROM users WHERE username = ?")
@@ -399,6 +413,19 @@ pub async fn login(
             "identifiants invalides".into(),
         ));
     };
+    let with_mfa: bool =
+        sqlx::query_scalar("SELECT totp_secret IS NOT NULL FROM users WHERE id = ?")
+            .bind(uid)
+            .fetch_one(&st.db)
+            .await?;
+    if with_mfa {
+        if let Some(secs) = g.mfa.blocked(&uid.to_string()) {
+            return Err(mfa::locked(secs));
+        }
+        // Les compteurs d'échecs ne repartent de zéro qu'après le code.
+        let ticket = st.tickets.issue(uid, &username, method);
+        return Ok(Json(serde_json::json!({ "mfa": true, "ticket": ticket })).into_response());
+    }
     g.login_user_ip.reset(&user_ip_key);
     let (token, csrf) = create_session(&st, uid).await?;
     db::audit(
@@ -410,15 +437,25 @@ pub async fn login(
     )
     .await;
     let user = load_user(&st, uid, csrf).await?;
-    Ok((jar.add(session_cookie(&st, token)), Json(user)))
+    Ok((jar.add(session_cookie(&st, token)), Json(user)).into_response())
 }
 
-async fn load_user(st: &AppState, id: i64, csrf: String) -> ApiResult<CurrentUser> {
-    let (username, display_name, source, role, must_change): (String, String, String, String, i64) =
-        sqlx::query_as("SELECT username, display_name, source, role, must_change_password FROM users WHERE id = ?")
-            .bind(id)
-            .fetch_one(&st.db)
-            .await?;
+pub async fn load_user(st: &AppState, id: i64, csrf: String) -> ApiResult<CurrentUser> {
+    let (username, display_name, source, role, must_change, mfa): (
+        String,
+        String,
+        String,
+        String,
+        i64,
+        bool,
+    ) = sqlx::query_as(
+        "SELECT username, display_name, source, role, must_change_password, totp_secret IS NOT NULL FROM users WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_one(&st.db)
+    .await?;
+    let access = access::load(&st.db, id, parse_role(&role)).await?;
+    let must_setup_mfa = !mfa && mfa::required(&st.db).await?.applies(&source, &access);
     Ok(CurrentUser {
         id,
         username,
@@ -427,7 +464,26 @@ async fn load_user(st: &AppState, id: i64, csrf: String) -> ApiResult<CurrentUse
         role,
         csrf,
         must_change_password: must_change != 0,
+        mfa,
+        must_setup_mfa,
+        access,
     })
+}
+
+/// Mot de passe du compte connecté, vérifié en base ou auprès de l'annuaire.
+pub async fn password_ok(st: &AppState, u: &CurrentUser, password: &str) -> ApiResult<bool> {
+    if password.chars().count() > 256 {
+        return Ok(false);
+    }
+    if u.source == "ldap" {
+        let r = ldap_authenticate(&st.cfg.auth.ldap, &u.username, password).await?;
+        return Ok(r.is_some());
+    }
+    let hash: Option<String> = sqlx::query_scalar("SELECT password_hash FROM users WHERE id = ?")
+        .bind(u.id)
+        .fetch_one(&st.db)
+        .await?;
+    Ok(hash.is_some_and(|h| verify_password(password, &h)))
 }
 
 pub async fn logout(
@@ -438,7 +494,7 @@ pub async fn logout(
     let name = session_cookie_name(&st);
     if let Some(c) = jar.get(name) {
         sqlx::query("DELETE FROM sessions WHERE token_hash = ?")
-            .bind(sha256_hex(c.value()))
+            .bind(hash_token(c.value()))
             .execute(&st.db)
             .await?;
     }
@@ -909,6 +965,16 @@ mod tests {
         assert!(password_change_allowed("/auth/logout"));
         assert!(!password_change_allowed("/hosts"));
         assert!(!password_change_allowed("/users/1"));
+        assert!(!password_change_allowed("/me/mfa/setup"));
+    }
+
+    #[test]
+    fn forced_mfa_routes() {
+        assert!(mfa_setup_allowed("/api/me/mfa/setup"));
+        assert!(mfa_setup_allowed("/auth/logout"));
+        assert!(!mfa_setup_allowed("/hosts"));
+        assert!(!mfa_setup_allowed("/me/mfa/disable"));
+        assert!(!mfa_setup_allowed("/users/1/mfa"));
     }
 
     #[test]

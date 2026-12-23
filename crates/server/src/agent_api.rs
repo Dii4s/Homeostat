@@ -97,8 +97,16 @@ impl FromRequestParts<Shared> for AgentHost {
                 .await?;
             tracing::info!(host = %name, "certificat renouvelé en service, ancien certificat révoqué");
         }
-        sqlx::query("UPDATE hosts SET last_seen = ? WHERE id = ?")
+        // Adresse demandée par l'agent : nom ou IP de secours.
+        let via = parts
+            .uri
+            .authority()
+            .map(|a| a.as_str())
+            .or_else(|| parts.headers.get(header::HOST)?.to_str().ok())
+            .filter(|v| v.len() <= 300);
+        sqlx::query("UPDATE hosts SET last_seen = ?, via = COALESCE(?, via) WHERE id = ?")
             .bind(db::now())
+            .bind(via)
             .bind(&id)
             .execute(&st.db)
             .await?;
@@ -405,6 +413,7 @@ async fn settings(st: &Shared, host: &AgentHost) -> sqlx::Result<AgentSettings> 
         scan_interval_minutes: p.scan_interval.clamp(5, 10080) as u32,
         renew_cert: needs_renewal(st, host),
         docker,
+        servers: crate::addresses::urls(st).await?,
     })
 }
 

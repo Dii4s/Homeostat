@@ -96,9 +96,16 @@ pub struct InstallCommands {
     pub ca_fingerprint: String,
 }
 
-/// Commandes « copier-coller » affichées lors de l'ajout d'un hôte.
-pub fn install_commands(st: &AppState, token: &str) -> InstallCommands {
-    let url = st.cfg.agent_url();
+/// Commandes « copier-coller » affichées lors de l'ajout d'un hôte, une par adresse du serveur.
+pub async fn install_commands(st: &AppState, token: &str) -> sqlx::Result<Vec<InstallCommands>> {
+    Ok(crate::addresses::urls(st)
+        .await?
+        .into_iter()
+        .map(|url| commands_for(st, url, token))
+        .collect())
+}
+
+fn commands_for(st: &AppState, url: String, token: &str) -> InstallCommands {
     let ca = &st.pki.ca_fingerprint;
     let pin = &st.pki.server_spki_pin;
     let thumb = &st.pki.server_cert_sha256;

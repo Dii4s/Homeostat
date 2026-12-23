@@ -3,10 +3,13 @@
 pub mod api;
 pub mod auth;
 pub mod console;
+pub mod mfa;
+#[cfg(test)]
+mod tests;
 pub mod users;
 
 use crate::state::Shared;
-use crate::{contacts, monitoring, scripts};
+use crate::{addresses, backup, contacts, monitoring, scripts};
 use axum::http::{header, HeaderValue, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
@@ -22,9 +25,15 @@ pub fn router(st: Shared) -> Router {
     let api = Router::new()
         .route("/auth/providers", get(auth::providers))
         .route("/auth/login", post(auth::login))
+        .route("/auth/mfa", post(mfa::login))
         .route("/auth/logout", post(auth::logout))
         .route("/auth/me", get(auth::me))
         .route("/me/password", post(users::change_password))
+        .route("/me/mfa", get(mfa::status))
+        .route("/me/mfa/setup", post(mfa::setup))
+        .route("/me/mfa/enable", post(mfa::enable))
+        .route("/me/mfa/disable", post(mfa::disable))
+        .route("/me/mfa/codes", post(mfa::renew_codes))
         .route("/dashboard", get(api::dashboard))
         .route("/hosts", get(api::list_hosts).post(api::create_host))
         .route("/hosts/bulk", post(api::bulk_action))
@@ -85,12 +94,40 @@ pub fn router(st: Shared) -> Router {
             "/users/{id}",
             axum::routing::patch(users::update).delete(users::delete),
         )
+        .route("/users/{id}/mfa", axum::routing::delete(mfa::reset))
+        .route(
+            "/user-groups",
+            get(users::list_groups).post(users::create_group),
+        )
+        .route(
+            "/user-groups/{id}",
+            put(users::update_group).delete(users::delete_group),
+        )
+        .route("/settings/mfa", put(mfa::set_required))
+        .route("/settings/addresses", put(addresses::save))
+        .route("/backups", get(backup::web::list))
+        .route("/backups/config", put(backup::web::configure))
+        .route("/backups/run", post(backup::web::run_now))
+        .route(
+            "/backups/files/{name}",
+            get(backup::web::download).delete(backup::web::delete),
+        )
+        .route("/backups/open", post(backup::web::open))
+        .route(
+            "/backups/restore",
+            post(backup::web::restore).delete(backup::web::cancel),
+        )
         // Réponses API jamais mises en cache (données sensibles, jeton CSRF).
         .layer(SetResponseHeaderLayer::overriding(
             header::CACHE_CONTROL,
             HeaderValue::from_static("no-store"),
         ))
-        .layer(axum::extract::DefaultBodyLimit::max(1024 * 1024));
+        .layer(axum::extract::DefaultBodyLimit::max(1024 * 1024))
+        // Lu au fil de l'eau vers un fichier, avec sa propre limite.
+        .route(
+            "/backups/import",
+            post(backup::web::import).layer(axum::extract::DefaultBodyLimit::disable()),
+        );
 
     let hsts = if st.cfg.web.tls != crate::config::WebTls::Off || st.cfg.secure_cookies() {
         Some(HeaderValue::from_static("max-age=31536000"))

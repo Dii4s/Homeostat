@@ -1,8 +1,9 @@
 //! Boucles de l'agent : long-poll des jobs, scans périodiques, exécution.
 
-use crate::client::{Api, AGENT_VERSION};
+use crate::client::{http_status, Api, AGENT_VERSION};
 use crate::config::{write_private, AgentConfig, Paths};
 use crate::live::{self, Sent};
+use crate::servers::Servers;
 use crate::{collect, current_os, sysinfo, DockerCache};
 use anyhow::Result;
 use chrono::Utc;
@@ -18,6 +19,7 @@ pub struct Agent {
     pub paths: Paths,
     /// Client mTLS ; remplacé à chaud après un renouvellement de certificat.
     api: std::sync::RwLock<Arc<Api>>,
+    servers: Arc<Servers>,
     /// Sérialise scans et jobs (verrou apt / WUA).
     work: Mutex<()>,
     scan_interval: AtomicU32,
@@ -34,8 +36,12 @@ pub struct Agent {
 
 impl Agent {
     pub fn new(cfg: AgentConfig, paths: Paths) -> Result<Arc<Self>> {
-        let api = Arc::new(Api::new(&cfg, &paths)?);
         let known = load_settings(&paths);
+        let servers = Arc::new(Servers::new(
+            &cfg.server_url,
+            known.as_ref().map_or(&[], |s| &s.servers),
+        ));
+        let api = Arc::new(Api::new(&cfg, &paths, servers.clone())?);
         let interval = known
             .as_ref()
             .map_or(cfg.scan_interval_minutes, |s| s.scan_interval_minutes)
@@ -44,6 +50,7 @@ impl Agent {
             cfg,
             paths,
             api: std::sync::RwLock::new(api),
+            servers,
             work: Mutex::new(()),
             scan_interval: AtomicU32::new(interval),
             interval_changed: Default::default(),
@@ -72,7 +79,7 @@ impl Agent {
         }
         tracing::info!("renouvellement du certificat client demandé par le serveur");
         match self.api().renew_certificate(&self.paths).await {
-            Ok(()) => match Api::new(&self.cfg, &self.paths) {
+            Ok(()) => match Api::new(&self.cfg, &self.paths, self.servers.clone()) {
                 Ok(api) => {
                     *self.api.write().unwrap() = Arc::new(api);
                     tracing::info!("certificat client renouvelé");
@@ -86,7 +93,7 @@ impl Agent {
     }
 
     pub async fn run(self: Arc<Self>) -> Result<()> {
-        tracing::info!(version = AGENT_VERSION, server = %self.cfg.server_url, "agent démarré");
+        tracing::info!(version = AGENT_VERSION, server = %self.servers.current(), "agent démarré");
         let (tx, mut rx) = mpsc::channel::<Job>(64);
 
         // Exécuteur de jobs (séquentiel). Un job interrompu par l'arrêt précédent est
@@ -135,11 +142,30 @@ impl Agent {
 
         // Long-poll.
         let mut backoff = 5u64;
+        // Premier contact, ou retour après une coupure : réponse immédiate, pour avoir
+        // tout de suite les réglages (adresses de secours comprises).
+        let mut wait = 0;
         loop {
             let known: Vec<i64> = self.jobs.lock().unwrap().iter().copied().collect();
-            match self.api().poll(50, &known).await {
+            if let Some(first) = self.servers.first_to_check() {
+                let me = self.clone();
+                tokio::spawn(async move {
+                    if me.api().reachable(&first).await {
+                        tracing::info!("serveur de nouveau joint par {first}");
+                        me.servers.back_to(&first);
+                    }
+                });
+            }
+            let base = self.servers.current();
+            let polled = self.api().poll(&base, wait, &known).await;
+            if polled.is_err() {
+                wait = 0;
+            }
+            match polled {
                 Ok(resp) => {
                     backoff = 5;
+                    wait = 50;
+                    self.servers.ok();
                     if resp.settings.renew_cert {
                         self.renew_certificate().await;
                     }
@@ -149,6 +175,13 @@ impl Agent {
                         self.jobs.lock().unwrap().insert(job.id);
                         let _ = tx.send(job).await;
                     }
+                }
+                // Pas de réponse à cette adresse : la suivante tout de suite.
+                Err(e) if http_status(&e).is_none() && !self.servers.failed(&base) => {
+                    tracing::warn!(
+                        "{base} injoignable ({e:#}), essai par {}",
+                        self.servers.current()
+                    );
                 }
                 Err(e) => {
                     tracing::warn!("serveur injoignable ({e:#}), nouvel essai dans {backoff}s");
@@ -170,12 +203,17 @@ impl Agent {
             tracing::info!("scan toutes les {mins} min");
             self.interval_changed.notify_one();
         }
-        if interval_changed || docker_changed {
+        let servers_changed = self.servers.update(&s.servers);
+        if servers_changed {
+            tracing::info!("adresses du serveur : {}", s.servers.join(", "));
+        }
+        if interval_changed || docker_changed || servers_changed {
             // Retenus pour le premier scan après un redémarrage de l'agent.
             let known = AgentSettings {
                 scan_interval_minutes: mins,
                 renew_cert: false,
                 docker: s.docker,
+                servers: s.servers.clone(),
             };
             let r = serde_json::to_vec(&known)
                 .map_err(anyhow::Error::from)

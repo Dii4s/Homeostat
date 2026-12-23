@@ -1,11 +1,12 @@
 //! Supervision : `GET /api/monitoring` (JSON) lu par Zabbix ou un autre outil, avec un
 //! jeton dédié en lecture seule, et modèles Zabbix à télécharger.
 
+use crate::access::{Area, Right};
 use crate::agent_api::hash_token;
 use crate::db;
 use crate::state::{ApiError, ApiResult, AppState, Shared};
 use crate::web::api::load_hosts;
-use crate::web::auth::{random_token, CurrentUser, Role};
+use crate::web::auth::{random_token, CurrentUser};
 use axum::extract::{Path, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::IntoResponse;
@@ -27,26 +28,17 @@ const TEMPLATES: [(&str, &str); 2] = [
     ),
 ];
 
-async fn setting(st: &AppState, key: &str) -> sqlx::Result<Option<String>> {
-    sqlx::query_scalar("SELECT value FROM settings WHERE key = ?")
-        .bind(key)
-        .fetch_optional(&st.db)
-        .await
-}
-
 pub async fn enabled(st: &AppState) -> sqlx::Result<bool> {
-    Ok(setting(st, TOKEN_KEY).await?.is_some())
+    Ok(db::setting(&st.db, TOKEN_KEY).await?.is_some())
 }
 
 /// Crée ou remplace le jeton : affiché une seule fois, gardé haché.
 pub async fn create_token(State(st): State<Shared>, u: CurrentUser) -> ApiResult<Json<Value>> {
-    u.require(Role::Admin)?;
+    // Le jeton montre tout le parc.
+    u.need(Area::Settings, Right::Write)?;
+    u.need_everywhere(Area::Hosts, Right::Read)?;
     let token = random_token(32);
-    sqlx::query("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
-        .bind(TOKEN_KEY)
-        .bind(hash_token(&token))
-        .execute(&st.db)
-        .await?;
+    db::set_setting(&st.db, TOKEN_KEY, &hash_token(&token)).await?;
     db::audit(
         &st.db,
         &u.username,
@@ -61,7 +53,7 @@ pub async fn create_token(State(st): State<Shared>, u: CurrentUser) -> ApiResult
 }
 
 pub async fn delete_token(State(st): State<Shared>, u: CurrentUser) -> ApiResult<StatusCode> {
-    u.require(Role::Admin)?;
+    u.need(Area::Settings, Right::Write)?;
     sqlx::query("DELETE FROM settings WHERE key = ?")
         .bind(TOKEN_KEY)
         .execute(&st.db)
@@ -77,7 +69,8 @@ pub async fn delete_token(State(st): State<Shared>, u: CurrentUser) -> ApiResult
     Ok(StatusCode::NO_CONTENT)
 }
 
-pub async fn template(_u: CurrentUser, Path(file): Path<String>) -> ApiResult<impl IntoResponse> {
+pub async fn template(u: CurrentUser, Path(file): Path<String>) -> ApiResult<impl IntoResponse> {
+    u.need(Area::Settings, Right::Read)?;
     let (name, content) = TEMPLATES
         .into_iter()
         .find(|(n, _)| *n == file)
@@ -104,7 +97,7 @@ pub async fn status(State(st): State<Shared>, headers: HeaderMap) -> ApiResult<J
         .and_then(|v| v.strip_prefix("Bearer "))
         .unwrap_or("");
     // Comparaison des empreintes : le temps de réponse n'apprend rien sur le jeton.
-    if setting(&st, TOKEN_KEY).await?.as_deref() != Some(hash_token(sent).as_str()) {
+    if db::setting(&st.db, TOKEN_KEY).await?.as_deref() != Some(hash_token(sent).as_str()) {
         return Err(ApiError::unauthorized());
     }
     let hosts = load_hosts(&st).await?;
@@ -150,8 +143,15 @@ pub async fn status(State(st): State<Shared>, headers: HeaderMap) -> ApiResult<J
             })
         })
         .collect();
+    let backup = crate::backup::settings(&st.db).await?;
+    let backup_state = crate::backup::state(&st.db).await?;
     Ok(Json(json!({
         "version": env!("CARGO_PKG_VERSION"),
+        "backup": {
+            "enabled": backup.enabled as i64,
+            "failed": backup_state.last_error.is_some() as i64,
+            "last_ok": backup_state.last_ok,
+        },
         "uptime": (Utc::now() - st.started_at).num_seconds(),
         "hosts": {
             "total": hosts.len(),

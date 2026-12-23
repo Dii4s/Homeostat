@@ -31,7 +31,7 @@ pub struct Pki {
     pub server_spki_pin: String,
 }
 
-fn write_private(path: &Path, content: &str) -> Result<()> {
+pub fn write_private(path: &Path, content: &str) -> Result<()> {
     std::fs::write(path, content)?;
     #[cfg(unix)]
     {

@@ -121,9 +121,13 @@ homeostat/
 │   │   ├── migrations/           # schéma SQLite (sqlx migrate, embarqué)
 │   │   ├── ui/                   # SPA : index.html, app.js, theme.js, style.css, icons.svg, fonts/
 │   │   └── src/
-│   │       ├── main.rs           # CLI (run, info, reset-password, sample-config, healthcheck)
+│   │       ├── main.rs           # CLI (run, info, backup, restore, reset-password, reset-mfa, sample-config, healthcheck)
 │   │       ├── config.rs         # config TOML + surcharges d'environnement
 │   │       ├── pki.rs            # CA, certificats 7171 / 7272, signature CSR
+│   │       ├── access.rs         # rubriques, droits par groupe d'utilisateurs
+│   │       ├── addresses.rs      # adresses de secours données aux agents
+│   │       ├── vault.rs          # chiffrement des secrets gardés en base
+│   │       ├── backup/           # sauvegarde chiffrée (.hbk), rotation, restauration
 │   │       ├── tlsserve.rs       # accept loop HTTP(S), injection du cert client
 │   │       ├── agent_api.rs      # API 7171 (enrôlement, long-poll, inventaire, résultats)
 │   │       ├── scripts.rs        # install.sh / install.ps1 / downloads / commandes d'installation
@@ -136,13 +140,14 @@ homeostat/
 │   │       ├── contacts.rs       # contacts : e-mail, Discord, Telegram, ntfy, Gotify, webhook
 │   │       ├── monitoring.rs     # /api/monitoring et modèles Zabbix
 │   │       ├── logging.rs        # tracing stdout + fichiers à rotation
-│   │       └── web/              # API REST UI : auth.rs (local/LDAP/OIDC), api.rs, console.rs, users.rs
+│   │       └── web/              # API REST UI : auth.rs (local/LDAP/OIDC), mfa.rs, api.rs, console.rs, users.rs
 │   └── agent/
 │       └── src/
 │           ├── main.rs           # CLI (run, enroll, inventory, status, service …)
 │           ├── runner.rs         # long-poll, scans périodiques, exécution séquentielle des jobs
 │           ├── live.rs           # étape, avancement et journal envoyés pendant un patch
 │           ├── client.rs         # client HTTP mTLS + enrôlement
+│           ├── servers.rs        # adresses du serveur : principale, secours, retour
 │           ├── tls.rs            # vérificateur à CA épinglée
 │           ├── linux.rs          # dpkg/apt
 │           ├── docker.rs         # conteneurs Docker Compose
@@ -188,6 +193,7 @@ les postes d'administration. Aucun port entrant sur les agents.
 | `server.crt` / `server.key` | Certificat du port 7171 signé par la CA, EKU `serverAuth`, SAN = `public_host` + `extra_sans` + hostname + `localhost`/`127.0.0.1`. **Réémis automatiquement** si la liste des SAN change, **en conservant la clé** (l'épinglage des scripts reste valide). |
 | `web.crt` / `web.key` | Certificat auto-signé de l'UI 7272 (mode `tls = "self-signed"`) |
 | `server.sans` | Liste des SAN du certificat 7171 courant |
+| `secrets.key` (0600) | Clé des secrets chiffrés en base (double authentification, mot de passe des sauvegardes). Perdue, ils sont illisibles : `reset-mfa`, puis nouveau mot de passe de sauvegarde |
 
 L'**empreinte de la CA** (`sha256:<hex>`) est affichée dans *Paramètres* et dans chaque commande
 d'installation : `homeostat-server info` l'affiche aussi en CLI.
@@ -250,6 +256,23 @@ Protections de l'enrôlement (route non authentifiée) :
   la chaîne et l'EKU `serverAuth` restant vérifiés (un certificat d'agent, `clientAuth`, ne
   peut pas usurper le serveur). Mettre `false` pour exiger la correspondance stricte du nom.
 
+### 5.3 bis Adresses du serveur : nom, puis IP
+
+L'agent connaît une **adresse principale** (`public_host`) et des **adresses de secours**. Par défaut, le
+secours est l'IP détectée du serveur ; dans un conteneur, elle ne peut pas l'être et la liste est vide. Elle se
+règle dans **Paramètres → Canal agents** ; vide, seule l'adresse principale sert.
+
+* Adresse injoignable (DNS, réseau, TLS) : l'agent essaie la suivante **tout de suite**. Une réponse d'erreur
+  HTTP du serveur ne change pas d'adresse.
+* Toutes les 10 min, il réessaie l'adresse principale en arrière-plan et y revient dès qu'elle répond.
+* Le serveur envoie la liste à chaque contact ; l'agent la garde sur le disque. L'adresse de son enrôlement
+  reste toujours en dernier recours. La fiche du host, onglet *Système*, montre celle qui sert.
+* À l'ajout d'un host, la commande d'installation est proposée par le nom ou par l'IP.
+
+**L'IP est aussi sûre que le nom** : sur 7171, l'agent ne se fie ni au DNS ni à une autorité publique, il
+n'accepte qu'un certificat signé par la CA interne qu'il a épinglée. Le certificat de l'interface web (7272),
+auto-signé ou public, n'entre pas en jeu. Demande un agent ≥ 0.4.0 ; un plus ancien garde son adresse unique.
+
 ### 5.4 Interface web
 
 * Mots de passe locaux : **argon2id** (sel aléatoire). Politique : **≥ 12 caractères**, ne contient
@@ -287,13 +310,36 @@ Protections de l'enrôlement (route non authentifiée) :
   vérification de certificat, UI en HTTP sans proxy de confiance, cookies non `Secure`,
   `initial-admin-password` encore présent, certificats agents > 825 jours.
 
-### 5.5 RBAC
+### 5.5 Droits
+
+Les droits d'un compte sont la **somme** de ceux de son rôle et de ses groupes d'utilisateurs.
 
 | Rôle | Droits |
 |---|---|
-| `viewer` | Lecture : dashboard, hosts, inventaires, MAJ, jobs, politiques, logiciels |
-| `operator` | + ajout/suppression/modification de hosts et groupes, politiques, scans/patchs/redémarrages, annulation de jobs, audit |
-| `admin` | + utilisateurs, journal technique du serveur, chemins |
+| `admin` | Tout. Lui seul gère les groupes d'utilisateurs, les sauvegardes, l'obligation de double authentification, et lit le journal technique du serveur |
+| `operator` | Lecture et modification de hosts, patchs, conteneurs, planification et alertes sur tout le parc ; lecture de l'audit |
+| `viewer` | Lecture de ces cinq rubriques sur tout le parc |
+| `custom` | Aucun : seulement ceux de ses groupes |
+
+Un **groupe d'utilisateurs** (Utilisateurs → Groupes d'utilisateurs) donne, par rubrique, *aucun*, *lecture* ou
+*lecture et modification*. Les cinq premières valent sur tout le parc ou sur certains **groupes de hosts** :
+
+| Rubrique | La modification permet de |
+|---|---|
+| Hosts, groupes, logiciels | ajouter, enrôler, classer, annoter, supprimer |
+| Patchs | scanner, patcher, réparer, redémarrer, annuler |
+| Conteneurs | activer Docker sur un host, mettre à jour les conteneurs |
+| Planification et bannissements | modifier les politiques, bannir ou autoriser une mise à jour |
+| Alertes | marquer résolues |
+| Audit | (lecture seulement) |
+| Paramètres | contacts, adresses des agents, jeton Zabbix (celui-ci demande aussi la lecture de tout le parc) |
+| Comptes | gérer les comptes ; jamais en donnant ni en touchant des droits que l'on n'a pas soi-même |
+
+* Tout droit sur des hosts donne leur lecture. Un host hors du périmètre n'apparaît nulle part (listes, recherche,
+  compteurs, alertes, logiciels) et répond 404 ou 403.
+* Ce qui touche tout le parc (politique globale, création d'un groupe de hosts, host sans groupe) demande le droit
+  sur **tout le parc**.
+* Chaque requête relit les droits en base : un changement agit tout de suite, sans reconnexion.
 
 ---
 
@@ -306,7 +352,7 @@ Toutes les charges utiles sont en JSON ; les types sont définis dans `crates/co
 |---|---|---|---|
 | GET | `/api/v1/ca` | aucune | PEM de la CA |
 | POST | `/api/v1/enroll` | jeton | `EnrollRequest{token, hostname, os, csr_pem, agent_version}` → `EnrollResponse{host_id, cert_pem, ca_pem}` ; **409** `{error, code:"already_enrolled", host_id}` si le jeton a déjà servi |
-| GET | `/api/v1/poll?wait=50&jobs=3,7` | mTLS | `PollResponse{jobs:[Job{id, kind, not_after?}], settings:{scan_interval_minutes, docker}}` — bloque jusqu'à 55 s s'il n'y a rien. `jobs` (agent ≥ 0.3.2) : jobs reçus et pas terminés, voir § 9 |
+| GET | `/api/v1/poll?wait=50&jobs=3,7` | mTLS | `PollResponse{jobs:[Job{id, kind, not_after?}], settings:{scan_interval_minutes, docker, servers[]}}` — bloque jusqu'à 55 s s'il n'y a rien. `jobs` (agent ≥ 0.3.2) : jobs reçus et pas terminés, voir § 9 |
 | POST | `/api/v1/inventory` | mTLS | `Inventory{hostname, os, os_info, ip_addresses, packages[], updates[], reboot_required, agent_version, collected_at, warnings[], disks[]}` → 204 |
 | POST | `/api/v1/jobs/{id}/start` | mTLS | 204, ou **409** si le job a été annulé entre-temps |
 | POST | `/api/v1/jobs/{id}/progress` | mTLS | `JobProgress{at, text, step?, done, total}` → `ProgressAck{resync}` ; **409** si le job n'est plus en cours |
@@ -345,6 +391,7 @@ Champs ajoutés en 0.1.2 (tous optionnels, un agent ou serveur plus ancien les i
 En 0.1.3 : `Inventory.boot_time` et `Inventory.failed_units`.
 En 0.3.0 : `Inventory.docker` (`DockerReport` : cause du problème, points vérifiés, conteneurs) et le
 job `containers`, jamais envoyé à un agent plus ancien.
+En 0.4.0 : `settings.servers` (adresses du serveur, voir 5.3 bis).
 
 **Journal en direct** (0.2.0) : pendant un patch, une réparation ou la reprise d'un patch, l'agent
 envoie chaque seconde ce qui a changé. `text` remplace la fin du journal à partir de l'octet `at` ;
@@ -723,7 +770,7 @@ elle ne se rouvre pas tant que c'est le même incident, mais un nouvel échec en
 
 ### Contacts
 
-**Paramètres → Contacts** (admin) : autant de contacts que voulu, chacun avec ses événements et un bouton
+**Paramètres → Contacts** : autant de contacts que voulu, chacun avec ses événements et un bouton
 d'essai.
 
 | Moyen | Réglages |
@@ -759,7 +806,7 @@ Le webhook de `server.toml` (`[notify]`) reste disponible, à côté des contact
 
 ### Supervision Zabbix
 
-**Paramètres → Zabbix** (admin) : télécharger le modèle de sa version (7.0 LTS ou 8.0), créer le jeton (affiché
+**Paramètres → Zabbix** : télécharger le modèle de sa version (7.0 LTS ou 8.0), créer le jeton (affiché
 une seule fois). Chaque fichier contient deux modèles ; lier **un seul** des deux au host qui porte le serveur :
 
 | Modèle | En plus de l'état du parc | Demande |
@@ -771,7 +818,7 @@ Macros à remplir : `{$HOMEOSTAT.URL}` (`https://serveur:7272`, joignable depuis
 `{$HOMEOSTAT.TOKEN}` ; `{$HOMEOSTAT.CONTAINER}` si le conteneur ne s'appelle pas `homeostat`. L'état du parc
 vient de `GET /api/monitoring` (`Authorization: Bearer <jeton>`, lecture seule, compteurs et état des hosts) ;
 chaque host Homeostat est découvert et suivi (en ligne, MAJ, sécurité, conteneurs, redémarrage, disque,
-dernier patch, Docker). Après un démarrage du serveur, chaque host garde son état d'avant l'arrêt pendant
+dernier patch, Docker). Avec la sauvegarde automatique, la réponse contient `backup` (`enabled`, `failed`, `last_ok`). Après un démarrage du serveur, chaque host garde son état d'avant l'arrêt pendant
 `offline_after_secs`, le temps que les agents rappellent. Remplacer ou révoquer le jeton coupe l'accès tout de suite.
 
 Modifier un modèle : éditer `packaging/zabbix/generate.py`, puis le lancer (`python3-yaml`) ; il écrit les deux
@@ -793,8 +840,11 @@ fichiers, embarqués dans le serveur.
 | **Patchs** | Historique filtrable des patchs, scans, redémarrages et réparations. Détail : étapes, avancement et **journal en direct**, MAJ appliquées, annulation ou abandon |
 | **Alertes** | Ouvertes et résolues, avec gravité, durée et auteur de la résolution |
 | **Journaux** | Audit (filtrable) ; journal technique du serveur (admin) |
-| **Utilisateurs** | (admin) comptes locaux, rôles, activation, réinitialisation ; comptes LDAP/OIDC provisionnés automatiquement |
-| **Paramètres** | Contacts, Zabbix, URL/empreinte du canal agents, état des fournisseurs d'authentification, agents téléchargeables, changement de mot de passe |
+| **Utilisateurs** | Comptes : rôle, groupes, activation, réinitialisation, retrait de la double authentification ; comptes LDAP/OIDC provisionnés automatiquement. Groupes d'utilisateurs et leurs droits (5.5) |
+| **Paramètres** | Sauvegarde et restauration (admin), contacts, canal agents (adresses, empreinte), double authentification imposée, Zabbix, état des fournisseurs d'authentification, agents téléchargeables |
+| **Mon compte** (nom en bas du menu) | Double authentification, codes de secours, mot de passe |
+
+Le menu et les boutons suivent les droits du compte (5.5) ; l'API les vérifie de son côté.
 
 Barre du haut : **recherche globale** (`Ctrl K`) dans les hosts, les paquets et les patchs, et bascule
 clair / sombre (choix gardé dans le navigateur, thème du système par défaut).
@@ -806,38 +856,43 @@ aucun site tiers. Licences : `crates/server/ui/LICENCES-TIERCES.txt`.
 
 Préfixe `/api`, JSON, cookie de session ; header `X-CSRF-Token` pour POST/PUT/PATCH/DELETE.
 
-| Méthode | Chemin | Rôle min. |
+Droits : rubrique et niveau (5.5), « L » lecture, « M » modification, sur le host ou le groupe visé.
+
+| Méthode | Chemin | Droit |
 |---|---|---|
 | GET | `/auth/providers` | — |
-| POST | `/auth/login` `{username,password}` | — |
-| POST | `/auth/logout` · GET `/auth/me` | viewer |
-| POST | `/me/password` `{current,new}` | viewer (local) |
-| GET | `/dashboard` · `/summary` (compteurs du menu) · `/search?q=` | viewer |
-| GET | `/alerts?resolved&limit` | viewer |
-| POST | `/alerts/{id}/resolve` | operator |
-| GET/POST | `/hosts` (`?search&os&group&state`) / `{name, os, group_id, notes}` | viewer / operator |
-| POST | `/hosts/bulk` `{host_ids[] \| group_id, action, scope?, reboot?}` | operator |
-| GET/PATCH/DELETE | `/hosts/{id}` | viewer / operator |
-| POST | `/hosts/{id}/token` (nouveau jeton + commandes) | operator |
-| GET | `/hosts/{id}/packages?search&source` · `/hosts/{id}/updates` · `/hosts/{id}/containers` | viewer |
-| POST | `/hosts/{id}/actions` `{action: scan\|upgrade\|containers\|reboot\|repair, scope?, reboot?, only?[], apply?, from_job?}` | operator |
-| GET/POST | `/hosts/{id}/bans` / `{pattern, note?}` | viewer / operator |
-| DELETE | `/hosts/{id}/bans/{ban_id}` | operator |
-| GET/POST | `/groups` · PUT/DELETE `/groups/{id}` | viewer / operator |
-| GET | `/policies` | viewer |
-| GET/PUT/DELETE | `/policies/{global\|group\|host}/{id}` | viewer / operator |
-| GET | `/jobs?host&status&kind&limit` · `/jobs/{id}` | viewer |
-| GET | `/jobs/{id}/live?rev&from` (suite du journal en direct, étapes, avancement) | viewer |
-| POST | `/jobs/{id}/cancel` (en attente : annulé ; en cours : abandonné → échec) | operator |
-| GET | `/software?q=` · `/software?name=&source=` | viewer |
-| GET | `/audit?q&limit` | operator |
+| POST | `/auth/login` `{username,password}` → le compte, ou `{mfa:true, ticket}` | — |
+| POST | `/auth/mfa` `{ticket, code}` (code de l'application ou de secours) | — |
+| POST | `/auth/logout` · GET `/auth/me` (droits compris) | connecté |
+| POST | `/me/password` `{current,new}` | connecté (local) |
+| GET | `/me/mfa` · POST `/me/mfa/setup` `{password}` · `/enable` `{code}` · `/disable` `{password,code}` · `/codes` `{code}` | connecté (local, LDAP) |
+| GET | `/dashboard` · `/summary` (compteurs du menu) · `/search?q=` | connecté, filtré selon ses droits |
+| GET | `/alerts?resolved&limit` · POST `/alerts/{id}/resolve` | alertes L · M |
+| GET/POST | `/hosts` (`?search&os&group&state`) / `{name, os, group_id, notes}` | hosts L · M |
+| POST | `/hosts/bulk` `{host_ids[] \| group_id, action, scope?, reboot?}` (hosts hors droits ignorés) | patchs ou conteneurs M |
+| GET/PATCH/DELETE | `/hosts/{id}` | hosts L · M |
+| POST | `/hosts/{id}/token` (nouveau jeton + commandes) | hosts M |
+| GET | `/hosts/{id}/packages?search&source` · `/hosts/{id}/updates` · `/hosts/{id}/containers` | hosts · patchs · conteneurs L |
+| POST | `/hosts/{id}/actions` `{action: scan\|upgrade\|containers\|reboot\|repair, scope?, reboot?, only?[], apply?, from_job?}` | patchs ou conteneurs M |
+| GET/POST/DELETE | `/hosts/{id}/bans` / `{pattern, note?}` / `/hosts/{id}/bans/{ban_id}` | planification M (lecture : patchs, conteneurs ou planification L) |
+| GET/POST | `/groups` · PUT/DELETE `/groups/{id}` | hosts L · M (création et suppression : tout le parc) |
+| GET | `/policies` · GET/PUT/DELETE `/policies/{global\|group\|host}/{id}` | planification L · M |
+| GET | `/jobs?host&status&kind&limit` · `/jobs/{id}` · `/jobs/{id}/live?rev&from` | patchs ou conteneurs L |
+| POST | `/jobs/{id}/cancel` (en attente : annulé ; en cours : abandonné → échec) | patchs ou conteneurs M |
+| GET | `/software?q=` · `/software?name=&source=` | hosts L |
+| GET | `/audit?q&limit` | audit L |
 | GET | `/logs?limit` | admin |
-| GET | `/settings` | viewer |
-| GET/POST | `/contacts` · PUT/DELETE `/contacts/{id}` · POST `/contacts/test` | admin |
+| GET | `/settings` (sans le droit : version et fuseaux seulement) | paramètres L |
+| PUT | `/settings/addresses` `{fallbacks: null \| [..]}` | paramètres M |
+| PUT | `/settings/mfa` `{required: none\|write\|all}` | admin |
+| GET/POST | `/contacts` · PUT/DELETE `/contacts/{id}` · POST `/contacts/test` | paramètres L · M |
 | GET | `/monitoring` (état du parc) | jeton Zabbix |
-| POST/DELETE | `/monitoring/token` | admin |
-| GET | `/monitoring/templates/{zabbix-7.0.yaml\|zabbix-8.0.yaml}` | viewer |
-| GET/POST | `/users` · PATCH/DELETE `/users/{id}` | admin |
+| POST/DELETE | `/monitoring/token` | paramètres M et hosts L sur tout le parc |
+| GET | `/monitoring/templates/{zabbix-7.0.yaml\|zabbix-8.0.yaml}` | connecté |
+| GET/POST | `/users` · PATCH/DELETE `/users/{id}` · DELETE `/users/{id}/mfa` | comptes L · M |
+| GET | `/user-groups` · POST/PUT/DELETE `/user-groups/{id}` | comptes L · admin |
+| GET | `/backups` · PUT `/backups/config` · POST `/backups/run` · GET/DELETE `/backups/files/{nom}` | admin |
+| POST | `/backups/import` (fichier) → `/backups/open` `{name?, password}` → `/backups/restore` `{id}` · DELETE `/backups/restore` | admin |
 
 Hors `/api` : `/auth/oidc/login`, `/auth/oidc/callback`, `/healthz`, `/install.sh`, `/install.ps1`, `/downloads/*`.
 
@@ -864,6 +919,23 @@ Les trois méthodes peuvent être actives simultanément.
   Le fichier `initial-admin-password` est supprimé au changement.
 * Réinitialisation : `homeostat-server reset-password [utilisateur] [--password …]`.
 
+### 11.1 bis Double authentification (TOTP)
+
+Comptes locaux et LDAP ; un compte OIDC la règle chez son fournisseur d'identité. Chacun l'active dans
+**Mon compte** : mot de passe, QR code (toute application TOTP, RFC 6238 : SHA-1, 6 chiffres, 30 s), premier code,
+puis **10 codes de secours** affichés une seule fois.
+
+* Secret de 160 bits, chiffré en base (ChaCha20-Poly1305, clé hors de la base) ; codes de secours de 80 bits, à
+  usage unique, seule leur empreinte est gardée.
+* Un code accepté ne l'est **jamais une seconde fois**. Décalage d'horloge toléré : 30 s.
+* Après le mot de passe, la seconde étape a **5 minutes et 5 essais** ; ses échecs comptent aussi dans
+  l'anti-bruteforce du compte.
+* La désactiver demande le mot de passe **et** un code.
+* **Obligation** (Paramètres, admin) : facultative, comptes qui peuvent modifier, ou tous. Un compte concerné ne
+  peut rien faire d'autre que l'activer.
+* Téléphone perdu : code de secours ; sinon *Utilisateurs → Modifier → Retirer la double authentification* ;
+  sinon, sur le serveur, `homeostat-server reset-mfa <utilisateur>`.
+
 ### 11.2 LDAP / Active Directory
 
 Ordre à la connexion : si l'identifiant correspond à un compte **local**, seul le mot de passe local
@@ -876,7 +948,7 @@ est testé ; sinon, LDAP :
    (comparaison sur le DN complet **ou** le CN), sinon `default_role` (`none` = refus).
 
 Le compte est créé/mis à jour en base (`source = ldap`) ; le rôle est **recalculé à chaque
-connexion**. LDAPS (`ldaps://`) ou StartTLS (`starttls = true`) recommandés.
+connexion**, les groupes d'utilisateurs Homeostat sont gardés. LDAPS (`ldaps://`) ou StartTLS (`starttls = true`) recommandés.
 
 ```toml
 [auth.ldap]
@@ -934,11 +1006,13 @@ Fichier `<data_dir>/homeostat.db` (mode WAL, clés étrangères actives). Migrat
 
 | Table | Contenu |
 |---|---|
-| `users` | comptes (local/ldap/oidc), hash argon2, rôle, désactivation, changement de mot de passe obligatoire |
+| `users` | comptes (local/ldap/oidc), hash argon2, rôle, désactivation, changement de mot de passe obligatoire, secret de double authentification (chiffré) et dernier code accepté |
+| `recovery_codes` | empreintes des codes de secours restants |
+| `user_groups`, `user_group_members`, `user_group_hosts` | groupes d'utilisateurs : droits par rubrique, membres, groupes de hosts concernés |
 | `sessions` | hash du jeton, CSRF, expiration |
 | `oidc_states` | state/nonce/verifier transitoires (15 min) |
 | `groups` | groupes de hosts |
-| `hosts` | id (UUID = CN du certificat), nom, OS déclaré, groupe, statut, jeton d'enrôlement (hash), empreinte du certificat, infos système, dernier contact, dernier créneau planifié, erreur de rafraîchissement des MAJ (et depuis quand), espace disque (`disks`, JSON), alertes déjà envoyées (`disk_low_notified`, `offline_notified`) |
+| `hosts` | id (UUID = CN du certificat), nom, OS déclaré, groupe, statut, jeton d'enrôlement (hash), empreinte du certificat, infos système, dernier contact, dernier créneau planifié, erreur de rafraîchissement des MAJ (et depuis quand), espace disque (`disks`, JSON), alertes déjà envoyées (`disk_low_notified`, `offline_notified`), adresse par laquelle l'agent joint le serveur (`via`) |
 | `packages` | inventaire installé (remplacé à chaque inventaire), `user_name` = compte pour une application Windows par utilisateur |
 | `updates` | MAJ disponibles (remplacées à chaque inventaire), origine APT/winget, catégorie WU, `banned` = raison ou NULL, `held` = retenue par `apt-mark hold` |
 | `containers` | conteneurs relevés : image, projet et service Compose, état, `banned`, `rejected` = version refusée |
@@ -949,7 +1023,7 @@ Fichier `<data_dir>/homeostat.db` (mode WAL, clés étrangères actives). Migrat
 | `alerts` | alertes ouvertes et résolues : host, type, gravité, message, job, dates, auteur de la résolution |
 | `fleet_daily` | un relevé par jour : hosts, MAJ en attente, dont sécurité (courbe du dashboard) |
 | `audit_log` | piste d'audit |
-| `settings` | clé/valeur (réservé) |
+| `settings` | clé/valeur : jeton Zabbix (empreinte), obligation de double authentification, adresses de secours, réglage et état des sauvegardes (mot de passe : seulement la clé dérivée, chiffrée) |
 
 ---
 
@@ -981,7 +1055,7 @@ Clés importantes :
 | `server.data_dir` | `/var/lib/homeostat` | DB + PKI |
 | `server.downloads_dir` | `/usr/share/homeostat/agents` | Agents distribués |
 | `web.tls` | `self-signed` | `files` (+ `cert_file`/`key_file`) ou `off` |
-| `agents.enroll_token_hours` | 72 | |
+| `agents.enroll_token_hours` | 24 | |
 | `agents.offline_after_secs` | 180 | |
 | `agents.job_timeout_minutes` | 240 | |
 | `agents.retry_after_failure_minutes` | 60 | mode automatique |
@@ -1001,6 +1075,9 @@ Commandes CLI du serveur :
 homeostat-server [--config FICHIER] run              # défaut
 homeostat-server info                                # URL agents, empreinte CA, épinglages
 homeostat-server reset-password [admin] [--password X]
+homeostat-server reset-mfa [admin]                   # téléphone perdu
+homeostat-server backup [-o DOSSIER]                 # sauvegarde chiffrée, à chaud
+homeostat-server restore FICHIER.hbk                 # appliquée au prochain démarrage
 homeostat-server sample-config > server.toml
 homeostat-server healthcheck                         # utilisé par Docker
 ```
@@ -1139,9 +1216,40 @@ d'autres workflows : la construction se fait dans le même workflow. Corriger un
 
 ### Sauvegarde
 
-Sauvegarder `data_dir` (`/var/lib/homeostat` ou le volume `/data`) :
-`homeostat.db*` **et surtout `pki/`** — perdre la CA impose de réenrôler tous les agents.
-Sauvegarde à chaud cohérente : `sqlite3 homeostat.db ".backup /sauvegarde/homeostat.db"` + copie de `pki/`.
+**Paramètres → Sauvegarde de la configuration** (admin) : mot de passe, heure, dossier, nombre de fichiers gardés
+(14 par défaut). Un fichier `homeostat-<serveur>-<date>.hbk` contient la base, toute la PKI et `server.toml` : assez
+pour reconstruire le serveur **sans réenrôler un seul agent**.
+
+* **Chiffré et authentifié** : clé argon2id (64 Mio, 3 passes), ChaCha20-Poly1305. Un fichier tronqué ou modifié est
+  refusé. **Mot de passe perdu = sauvegardes inutilisables** : le noter ailleurs que sur le serveur. Le changer ne
+  touche pas les fichiers déjà faits.
+* **Dossier** : `<data_dir>/backups` par défaut, modifiable. Sur le même disque que le serveur, l'interface le
+  signale : préférer un partage monté (NFS, SMB), ou télécharger un fichier de temps en temps.
+  * Paquet Debian : le service ne peut écrire que dans `/mnt`, `/media`, `/srv`, `/backup` et `/var/backups` en plus de
+    ses données, et le dossier doit appartenir à `homeostat`. Pour un autre emplacement, `systemctl edit
+    homeostat-server` et `ReadWritePaths=`.
+  * Docker : monter le dossier dans le conteneur (exemple dans `docker-compose.yml`), propriétaire `7272:7272`.
+* Serveur arrêté à l'heure prévue : la sauvegarde se fait à son retour. Un échec prévient les contacts (*Sauvegarde
+  en échec*) et se voit dans `/api/monitoring`.
+* La rotation ne supprime que les fichiers de **ce** serveur : plusieurs peuvent partager un dossier.
+
+### Restauration
+
+Dans l'interface, *Restaurer* un fichier de la liste ou *Importer une sauvegarde* : le fichier est vérifié, puis son
+contenu est montré (date, version, hosts, comptes, hosts à réenrôler) et la confirmation demandée. La configuration
+actuelle est alors **remplacée** et le serveur redémarre seul.
+
+* L'état remplacé est gardé dans `<data_dir>/before-restore-<date>/` ; le supprimer une fois tout vérifié.
+* `server.toml` n'est jamais remplacé. Celui de la sauvegarde, s'il diffère, est posé en `<data_dir>/server.toml.restored`
+  (il peut contenir des mots de passe : le supprimer après usage).
+* Sessions fermées, jobs en cours de la sauvegarde annulés. Une sauvegarde d'une version **plus récente** est refusée.
+* Sur une machine neuve : installer la même version ou une plus récente, reprendre la même adresse (`public_host`), puis
+  importer. En ligne de commande :
+
+```bash
+sudo homeostat-server restore /mnt/nas/homeostat-srv-20270101-010000.hbk
+sudo systemctl restart homeostat-server
+```
 
 ### Mise à jour du serveur
 
@@ -1191,6 +1299,10 @@ bloquée, et garde le fichier en place.
 | Conteneur « Non vérifié » | Registre injoignable, limite de demandes atteinte ou image privée : `sudo docker login <registre>` sur la machine |
 | Zabbix : `401` sur `homeostat.status` | Jeton remplacé ou révoqué : remettre le nouveau dans `{$HOMEOSTAT.TOKEN}` |
 | Mot de passe admin perdu | `homeostat-server reset-password admin` |
+| Code de double authentification toujours refusé | Heure du serveur ou du téléphone décalée de plus de 30 s (`timedatectl`). Téléphone perdu : code de secours, ou `homeostat-server reset-mfa admin` |
+| Sauvegarde : `Read-only file system` | Dossier hors de ceux ouverts au service, ou volume Docker pas monté : voir *Sauvegarde* |
+| Sauvegarde : `Permission denied` | `chown homeostat:homeostat <dossier>` (Docker : `7272:7272`) |
+| Host joint par l'IP au lieu du nom | Le nom ne se résout pas depuis cette machine ; l'agent y revient seul quand il répond |
 
 Diagnostic agent hors serveur : `homeostat-agent inventory --refresh` (JSON complet),
 `homeostat-agent status`, `HOMEOSTAT_LOG=debug homeostat-agent run`.
@@ -1202,8 +1314,7 @@ Diagnostic agent hors serveur : `homeostat-agent inventory --refresh` (JSON comp
 Limites actuelles :
 
 * Le blocage anti-bruteforce est **en mémoire** : remis à zéro au redémarrage du serveur.
-* Pas encore d'**authentification à deux facteurs** pour les comptes locaux (utiliser OIDC avec MFA
-  côté fournisseur d'identité pour les comptes à privilèges).
+* Double authentification par application seulement (pas de clé de sécurité FIDO2/WebAuthn).
 * La CA interne n'a pas de rotation automatique (validité 20 ans) ; la révocation reste par
   suppression du host (pas de CRL/OCSP, inutile avec la liste blanche d'empreintes).
 * Agents **amd64** uniquement dans les artefacts (le code compile pour arm64 : ajouter la cible au build).

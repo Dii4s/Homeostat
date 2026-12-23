@@ -30,6 +30,9 @@ services:
     pids_limit: 256
     volumes:
       - homeostat-data:/data
+      # Sauvegardes sur un autre disque ou un partage : montez-le, donnez-le à l'utilisateur de
+      # l'image (chown 7272:7272), puis mettez /backup dans Paramètres > Sauvegarde.
+      # - /mnt/nas/homeostat:/backup
       # Configuration complète optionnelle (LDAP, OIDC…) :
       # - ./server.toml:/etc/homeostat/server.toml:ro
 

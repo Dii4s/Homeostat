@@ -6,8 +6,11 @@
 // Lignes SQL lues en tuples (sqlx::query_as) : volontaire.
 #![allow(clippy::type_complexity)]
 
+mod access;
+mod addresses;
 mod agent_api;
 mod alerts;
+mod backup;
 mod config;
 mod contacts;
 mod containers;
@@ -24,14 +27,14 @@ mod scripts;
 mod security;
 mod state;
 mod tlsserve;
+mod vault;
 mod web;
 
 use anyhow::Context;
 use clap::{Parser, Subcommand};
 use config::{Config, WebTls};
 use state::AppState;
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
 use tokio::net::TcpListener;
 
 #[derive(Parser)]
@@ -62,6 +65,21 @@ enum Cmd {
         #[arg(long)]
         password: Option<String>,
     },
+    /// Retire la double authentification d'un compte (téléphone perdu).
+    ResetMfa {
+        #[arg(default_value = "admin")]
+        username: String,
+    },
+    /// Écrit une sauvegarde chiffrée. Le mot de passe est celui réglé dans l'interface, sinon
+    /// HOMEOSTAT_BACKUP_PASSWORD ou l'entrée standard.
+    Backup {
+        /// Dossier (par défaut, celui réglé dans l'interface).
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+    /// Prépare la restauration d'une sauvegarde : elle remplace la configuration au prochain
+    /// démarrage du serveur. Mot de passe : HOMEOSTAT_BACKUP_PASSWORD ou l'entrée standard.
+    Restore { file: PathBuf },
     /// Affiche l'empreinte de la CA et les informations d'enrôlement.
     Info,
     /// Vérifie que l'interface répond (HEALTHCHECK Docker).
@@ -96,6 +114,79 @@ async fn main() -> anyhow::Result<()> {
             println!("Mot de passe de « {username} » : {pw}\n(à changer obligatoirement à la prochaine connexion)");
             Ok(())
         }
+        Cmd::ResetMfa { username } => {
+            let cfg = Config::load(&cli.config)?;
+            let db = db::connect(&cfg.db_path()).await?;
+            let id: i64 = sqlx::query_scalar("SELECT id FROM users WHERE username = ?")
+                .bind(&username)
+                .fetch_optional(&db)
+                .await?
+                .with_context(|| format!("compte « {username} » introuvable"))?;
+            web::mfa::remove(&db, id).await?;
+            db::audit(&db, "cli", "mfa.reset", &username, "").await;
+            println!("Double authentification retirée pour « {username} ».");
+            Ok(())
+        }
+        Cmd::Backup { output } => {
+            let cfg = Config::load(&cli.config)?;
+            let db = db::connect(&cfg.db_path()).await?;
+            let s = backup::settings(&db).await?;
+            let vault = vault::Vault::load_or_create(&cfg.pki_dir())?;
+            let key = match backup::key(&db, &vault).await? {
+                Some(k) => k,
+                None => {
+                    let pw = backup_password()?;
+                    anyhow::ensure!(
+                        pw.chars().count() >= backup::MIN_PASSWORD,
+                        "mot de passe trop court ({} caractères au moins)",
+                        backup::MIN_PASSWORD
+                    );
+                    backup::container::Key::new(&pw)?
+                }
+            };
+            let pki = pki::Pki::load_or_create(&cfg.pki_dir(), &agent_sans(&cfg, &db).await?)?;
+            let dir = output
+                .or(s.dir)
+                .unwrap_or_else(|| backup::default_dir(&cfg));
+            let job = backup::Job {
+                ca: backup::ca_id(&pki.ca_fingerprint),
+                cfg_path: cli.config,
+                dir: dir.clone(),
+                keep: s.keep,
+                key,
+                cfg: cfg.clone(),
+            };
+            let name = backup::write(&db, job).await?;
+            db.close().await;
+            give_to_service(&cfg, &dir.join(&name))?;
+            println!("{}", dir.join(name).display());
+            Ok(())
+        }
+        Cmd::Restore { file } => {
+            let cfg = Config::load(&cli.config)?;
+            std::fs::create_dir_all(&cfg.server.data_dir)?;
+            let current = match cfg.db_path().exists() {
+                true => Some(db::connect(&cfg.db_path()).await?),
+                false => None,
+            };
+            let pw = backup_password()?;
+            let s = backup::stage(&cfg, &cli.config, file, pw, current.as_ref(), "cli").await?;
+            backup::confirm(&cfg, &s.id)?;
+            give_to_service(&cfg, &cfg.server.data_dir.join("restore"))?;
+            println!(
+                "Sauvegarde de {} du {} (version {}) : {} host(s), comptes : {}.",
+                s.host,
+                s.created_at,
+                s.version,
+                s.hosts,
+                s.users.join(", ")
+            );
+            if !s.lost_hosts.is_empty() {
+                println!("À réenrôler ensuite : {}", s.lost_hosts.join(", "));
+            }
+            println!("Elle remplacera la configuration actuelle au redémarrage du serveur :\n  sudo systemctl restart homeostat-server");
+            Ok(())
+        }
         Cmd::Info => {
             let cfg = Config::load(&cli.config)?;
             let pki = pki::Pki::load_or_create(&cfg.pki_dir(), &sans(&cfg))?;
@@ -125,11 +216,79 @@ async fn main() -> anyhow::Result<()> {
             Ok(())
         }
         Cmd::Run => {
-            run(Config::load(&cli.config)
-                .with_context(|| format!("lecture de {}", cli.config.display()))?)
-            .await
+            let cfg = Config::load(&cli.config)
+                .with_context(|| format!("lecture de {}", cli.config.display()))?;
+            if run(cfg, cli.config).await? {
+                restart()?;
+            }
+            Ok(())
         }
     }
+}
+
+/// Relance le programme à la place de celui-ci (même PID, pour systemd comme pour Docker).
+fn restart() -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let e = std::process::Command::new(std::env::current_exe()?)
+            .args(std::env::args_os().skip(1))
+            .exec();
+        // Le gestionnaire de services relance un programme sorti en erreur.
+        Err(e).context("redémarrage")
+    }
+    #[cfg(not(unix))]
+    anyhow::bail!("redémarrage demandé")
+}
+
+fn backup_password() -> anyhow::Result<String> {
+    if let Ok(p) = std::env::var("HOMEOSTAT_BACKUP_PASSWORD") {
+        return Ok(p);
+    }
+    eprintln!("Mot de passe des sauvegardes :");
+    let mut s = String::new();
+    std::io::stdin().read_line(&mut s)?;
+    Ok(s.trim_end_matches(['\r', '\n']).to_string())
+}
+
+/// Commande lancée par root : les fichiers écrits doivent rester accessibles au service.
+fn give_to_service(cfg: &Config, path: &Path) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{lchown, MetadataExt};
+        let own = std::fs::metadata(&cfg.server.data_dir)?;
+        if std::fs::symlink_metadata(path)?.uid() == own.uid() {
+            return Ok(());
+        }
+        fn walk(p: &Path, uid: u32, gid: u32) -> std::io::Result<()> {
+            lchown(p, Some(uid), Some(gid))?;
+            if std::fs::symlink_metadata(p)?.is_dir() {
+                for e in std::fs::read_dir(p)? {
+                    walk(&e?.path(), uid, gid)?;
+                }
+            }
+            Ok(())
+        }
+        walk(path, own.uid(), own.gid()).context("changement de propriétaire")?;
+        // Une sauvegarde rangée dans le dossier par défaut, créé ici par root.
+        if let Some(d) = path.parent().filter(|d| *d == backup::default_dir(cfg)) {
+            lchown(d, Some(own.uid()), Some(own.gid()))?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (cfg, path);
+    Ok(())
+}
+
+/// Noms et IP du certificat 7171, adresses de secours comprises : l'agent n'en a pas besoin,
+/// mais un client qui vérifie le nom (navigateur, curl) si.
+async fn agent_sans(cfg: &Config, db: &db::Db) -> anyhow::Result<Vec<String>> {
+    let mut v = sans(cfg);
+    for a in addresses::fallbacks(db, cfg).await? {
+        let host = a.rsplit_once(':').map_or(a.as_str(), |(h, _)| h);
+        v.push(host.trim_matches(['[', ']']).to_string());
+    }
+    Ok(v)
 }
 
 fn sans(cfg: &Config) -> Vec<String> {
@@ -192,7 +351,8 @@ async fn bootstrap_admin(st: &AppState) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn run(cfg: Config) -> anyhow::Result<()> {
+/// `true` : redémarrage demandé.
+async fn run(cfg: Config, cfg_path: PathBuf) -> anyhow::Result<bool> {
     let _guard = logging::init(&cfg.log)?;
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
@@ -201,10 +361,16 @@ async fn run(cfg: Config) -> anyhow::Result<()> {
     std::fs::create_dir_all(&cfg.server.data_dir)
         .with_context(|| format!("création de {}", cfg.server.data_dir.display()))?;
 
-    let sans = sans(&cfg);
+    if let Some(old) = backup::apply_pending(&cfg).context("restauration de la sauvegarde")? {
+        tracing::warn!(
+            "sauvegarde restaurée ; configuration précédente gardée dans {}",
+            old.display()
+        );
+    }
+    let db = db::connect(&cfg.db_path()).await?;
+    let sans = agent_sans(&cfg, &db).await?;
     let pki = pki::Pki::load_or_create(&cfg.pki_dir(), &sans)?;
     tracing::info!(fingerprint = %pki.ca_fingerprint, "CA chargée");
-    let db = db::connect(&cfg.db_path()).await?;
 
     let web_tls = match cfg.web.tls {
         WebTls::Off => None,
@@ -231,27 +397,7 @@ async fn run(cfg: Config) -> anyhow::Result<()> {
     };
     let agent_tls = pki.agent_tls_config()?;
 
-    let http = reqwest::Client::builder()
-        .use_rustls_tls()
-        .timeout(std::time::Duration::from_secs(20))
-        .user_agent(concat!("homeostat/", env!("CARGO_PKG_VERSION")))
-        .build()?;
-
-    let guards = security::Guards::new(cfg.web.login_max_failures, cfg.web.lockout_minutes);
-    let proxies = security::TrustedProxies::parse(&cfg.web.trusted_proxies)?;
-    let st = Arc::new_cyclic(|this| AppState {
-        this: this.clone(),
-        cfg: cfg.clone(),
-        db,
-        pki,
-        wakeups: Default::default(),
-        live: Default::default(),
-        http,
-        started_at: chrono::Utc::now(),
-        guards,
-        proxies,
-        notices: Default::default(),
-    });
+    let st = AppState::new(cfg.clone(), cfg_path, db, pki)?;
     security_warnings(&st);
     bootstrap_admin(&st).await?;
     scheduler::spawn(st.clone());
@@ -284,13 +430,18 @@ async fn run(cfg: Config) -> anyhow::Result<()> {
         "web",
     );
 
+    let mut again = false;
     tokio::select! {
         r = agents => r?,
         r = webui => r?,
         _ = shutdown_signal() => tracing::info!("arrêt demandé"),
+        _ = st.restart.notified() => {
+            tracing::info!("redémarrage demandé par l'interface");
+            again = true;
+        }
     }
     st.db.close().await;
-    Ok(())
+    Ok(again)
 }
 
 /// Avertissements de configuration à risque, répétés à chaque démarrage.

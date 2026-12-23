@@ -1,0 +1,723 @@
+//! Essais des vraies routes : qui voit quoi, qui peut faire quoi, double authentification.
+
+use super::{auth, mfa};
+use crate::config::Config;
+use crate::state::{AppState, Shared};
+use crate::tlsserve::ClientAddr;
+use axum::body::Body;
+use axum::http::Request;
+use axum::Router;
+use serde_json::{json, Value};
+use tower::ServiceExt;
+
+struct App {
+    st: Shared,
+    router: Router,
+    admin: Who,
+}
+
+#[derive(Clone)]
+struct Who {
+    id: i64,
+    cookie: String,
+    csrf: String,
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.st.cfg.server.data_dir);
+    }
+}
+
+const PW: &str = "Correct-horse-9";
+
+impl App {
+    async fn new(name: &str) -> App {
+        let dir = std::env::temp_dir().join(format!("homeostat-web-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = Config::default();
+        cfg.server.data_dir = dir.clone();
+        cfg.server.public_host = "patch.lan".into();
+        let _ = crate::pki::ring_provider().install_default();
+        let pki = crate::pki::Pki::load_or_create(&cfg.pki_dir(), &crate::sans(&cfg)).unwrap();
+        let db = crate::db::connect(&cfg.db_path()).await.unwrap();
+        let st = AppState::new(cfg, dir.join("server.toml"), db, pki).unwrap();
+        let router = super::router(st.clone());
+        let nobody = Who {
+            id: 0,
+            cookie: String::new(),
+            csrf: String::new(),
+        };
+        let mut app = App {
+            st,
+            router,
+            admin: nobody,
+        };
+        app.admin = app.user("chef", "admin", &[]).await;
+        app
+    }
+
+    async fn sql(&self, q: &'static str) {
+        sqlx::raw_sql(q).execute(&self.st.db).await.unwrap();
+    }
+
+    async fn session(&self, id: i64) -> Who {
+        let (token, csrf) = auth::create_session(&self.st, id).await.unwrap();
+        Who {
+            id,
+            cookie: format!("{}={token}", auth::session_cookie_name(&self.st)),
+            csrf,
+        }
+    }
+
+    async fn user(&self, name: &str, role: &str, groups: &[i64]) -> Who {
+        let id: i64 = sqlx::query_scalar(
+            "INSERT INTO users (username, password_hash, role) VALUES (?,?,?) RETURNING id",
+        )
+        .bind(name)
+        .bind(auth::hash_password(PW).unwrap())
+        .bind(role)
+        .fetch_one(&self.st.db)
+        .await
+        .unwrap();
+        for g in groups {
+            sqlx::query("INSERT INTO user_group_members (user_group_id, user_id) VALUES (?,?)")
+                .bind(g)
+                .bind(id)
+                .execute(&self.st.db)
+                .await
+                .unwrap();
+        }
+        self.session(id).await
+    }
+
+    async fn call(&self, who: Option<&Who>, method: &str, path: &str, body: Value) -> (u16, Value) {
+        let mut r = Request::builder()
+            .method(method)
+            .uri(format!("/api{path}"))
+            .header("content-type", "application/json");
+        if let Some(w) = who {
+            r = r
+                .header("cookie", &w.cookie)
+                .header("x-csrf-token", &w.csrf);
+        }
+        let mut r = r.body(Body::from(body.to_string())).unwrap();
+        r.extensions_mut()
+            .insert(ClientAddr("192.0.2.7:5000".parse().unwrap()));
+        let resp = self.router.clone().oneshot(r).await.unwrap();
+        let status = resp.status().as_u16();
+        let bytes = axum::body::to_bytes(resp.into_body(), 10 << 20)
+            .await
+            .unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+    async fn get(&self, who: &Who, path: &str) -> (u16, Value) {
+        self.call(Some(who), "GET", path, Value::Null).await
+    }
+
+    /// Deux groupes de hosts, trois hosts (le dernier sans groupe), des jobs et des alertes.
+    async fn fleet(&self) {
+        self.sql(
+            "INSERT INTO groups (id, name) VALUES (1,'prod'), (2,'labo');
+             INSERT INTO hosts (id, name, os, group_id, status) VALUES
+               ('a','srv-a','debian',1,'active'), ('b','srv-b','debian',2,'active'), ('c','srv-c','debian',NULL,'active');
+             INSERT INTO packages (host_id, name, version, source) VALUES ('a','nginx','1','apt'), ('b','secret-b','1','apt');
+             INSERT INTO jobs (id, host_id, kind, params, trigger, status, created_at, finished_at) VALUES
+               (1,'a','upgrade','{}','manual','success','2026-01-01T00:00:00Z',strftime('%Y-%m-%dT%H:%M:%SZ','now')),
+               (2,'b','upgrade','{}','manual','failed','2026-01-01T00:00:00Z',strftime('%Y-%m-%dT%H:%M:%SZ','now')),
+               (3,'a','containers','{}','manual','failed','2026-01-01T00:00:00Z',strftime('%Y-%m-%dT%H:%M:%SZ','now')),
+               (4,'b','upgrade','{}','manual','queued','2026-01-01T00:00:00Z',NULL);
+             INSERT INTO alerts (id, host_id, kind, severity, key, message, opened_at) VALUES
+               (1,'a','offline','warning','k','A','2026-01-01T00:00:00Z'), (2,'b','offline','critical','k','B','2026-01-01T00:00:00Z');",
+        )
+        .await;
+    }
+
+    async fn group(&self, rights: Value, hosts: &[i64]) -> i64 {
+        let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM user_groups")
+            .fetch_one(&self.st.db)
+            .await
+            .unwrap();
+        let (s, v) = self
+            .call(
+                Some(&self.admin),
+                "POST",
+                "/user-groups",
+                json!({"name": format!("g{n}"), "rights": rights, "host_groups": hosts, "all_hosts": hosts.is_empty()}),
+            )
+            .await;
+        assert_eq!(s, 200, "{v}");
+        v["id"].as_i64().unwrap()
+    }
+}
+
+fn names(v: &Value) -> Vec<&str> {
+    v.as_array()
+        .unwrap()
+        .iter()
+        .map(|h| h["name"].as_str().unwrap())
+        .collect()
+}
+
+/// Toutes les routes protégées. `{…}` : valeurs du parc d'essai.
+const ROUTES: &[(&str, &str)] = &[
+    ("GET", "/dashboard"),
+    ("GET", "/hosts"),
+    ("POST", "/hosts"),
+    ("POST", "/hosts/bulk"),
+    ("GET", "/hosts/b"),
+    ("PATCH", "/hosts/b"),
+    ("DELETE", "/hosts/b"),
+    ("POST", "/hosts/b/token"),
+    ("GET", "/hosts/b/packages"),
+    ("GET", "/hosts/b/updates"),
+    ("GET", "/hosts/b/containers"),
+    ("POST", "/hosts/b/actions"),
+    ("GET", "/hosts/b/bans"),
+    ("POST", "/hosts/b/bans"),
+    ("DELETE", "/hosts/b/bans/1"),
+    ("GET", "/groups"),
+    ("POST", "/groups"),
+    ("PUT", "/groups/2"),
+    ("DELETE", "/groups/2"),
+    ("GET", "/policies"),
+    ("GET", "/policies/host/b"),
+    ("PUT", "/policies/host/b"),
+    ("DELETE", "/policies/group/2"),
+    ("GET", "/jobs"),
+    ("GET", "/jobs/2"),
+    ("POST", "/jobs/4/cancel"),
+    ("GET", "/jobs/2/live"),
+    ("GET", "/summary"),
+    ("GET", "/search?q=srv"),
+    ("GET", "/alerts"),
+    ("POST", "/alerts/2/resolve"),
+    ("GET", "/software"),
+    ("GET", "/audit"),
+    ("GET", "/logs"),
+    ("GET", "/settings"),
+    ("GET", "/contacts"),
+    ("POST", "/contacts"),
+    ("POST", "/contacts/test"),
+    ("PUT", "/contacts/1"),
+    ("DELETE", "/contacts/1"),
+    ("POST", "/monitoring/token"),
+    ("DELETE", "/monitoring/token"),
+    ("GET", "/users"),
+    ("POST", "/users"),
+    ("PATCH", "/users/1"),
+    ("DELETE", "/users/1"),
+    ("DELETE", "/users/1/mfa"),
+    ("GET", "/user-groups"),
+    ("POST", "/user-groups"),
+    ("PUT", "/user-groups/1"),
+    ("DELETE", "/user-groups/1"),
+    ("PUT", "/settings/mfa"),
+    ("PUT", "/settings/addresses"),
+    ("GET", "/backups"),
+    ("PUT", "/backups/config"),
+    ("POST", "/backups/run"),
+    ("GET", "/backups/files/homeostat-x-20260101-020000.hbk"),
+    ("DELETE", "/backups/files/homeostat-x-20260101-020000.hbk"),
+    ("POST", "/backups/open"),
+    ("POST", "/backups/import"),
+    ("POST", "/backups/restore"),
+    ("DELETE", "/backups/restore"),
+    ("GET", "/me/mfa"),
+    ("POST", "/me/mfa/setup"),
+    ("POST", "/me/mfa/enable"),
+    ("POST", "/me/mfa/disable"),
+    ("POST", "/me/mfa/codes"),
+    ("GET", "/monitoring/templates/zabbix-7.0.yaml"),
+];
+
+/// Un corps acceptable pour chaque route : seul le contrôle des droits doit la refuser.
+fn body(method: &str, path: &str) -> Value {
+    match (method, path) {
+        ("POST", "/hosts") => json!({"name": "neuf", "os": "debian", "group_id": 2}),
+        ("POST", "/hosts/bulk") => json!({"action": "scan", "host_ids": ["b"]}),
+        ("PATCH", "/hosts/b") => json!({"notes": "x"}),
+        ("POST", "/hosts/b/actions") => json!({"action": "scan"}),
+        ("POST", "/hosts/b/bans") => json!({"pattern": "nginx"}),
+        ("PUT", "/policies/host/b") => json!({"mode": "instant"}),
+        ("POST" | "PUT", "/contacts" | "/contacts/test" | "/contacts/1") => {
+            json!({"name": "x", "target": {"kind": "ntfy", "url": "https://192.0.2.1", "topic": "x"}})
+        }
+        ("POST" | "PUT", "/groups" | "/groups/2") => json!({"name": "g", "description": ""}),
+        ("PATCH", "/users/1") => json!({"password": "Nouveau-secret-42"}),
+        ("POST", "/users") => {
+            json!({"username": "x", "password": "Nouveau-secret-42", "role": "admin"})
+        }
+        ("PUT", "/settings/mfa") => json!({"required": "all"}),
+        ("PUT", "/settings/addresses") => json!({"fallbacks": []}),
+        ("POST" | "PUT", "/user-groups" | "/user-groups/1") => {
+            json!({"name": "pirate", "rights": {"users": "write"}, "all_hosts": true})
+        }
+        ("PUT", "/backups/config") => {
+            json!({"enabled": false, "time": "02:00", "timezone": "Europe/Paris", "dir": null, "keep": 3})
+        }
+        ("POST", "/backups/open") => json!({"password": "x"}),
+        ("POST", "/backups/restore") => json!({"id": "x"}),
+        _ => json!({}),
+    }
+}
+
+/// Un corps mal formé est refusé (4xx) avant le contrôle des droits : sans danger, mais ce
+/// n'est pas ce qu'on teste, d'où les corps ci-dessus.
+const REFUSED: [u16; 4] = [401, 403, 404, 422];
+
+#[tokio::test]
+async fn nothing_answers_without_a_session() {
+    let app = App::new("anonyme").await;
+    app.fleet().await;
+    for (m, p) in ROUTES {
+        let (s, v) = app.call(None, m, p, body(m, p)).await;
+        assert_eq!(s, 401, "{m} {p} : {v}");
+    }
+    let (s, _) = app.call(None, "GET", "/monitoring", json!({})).await;
+    assert_eq!(s, 401);
+}
+
+/// Un compte sans aucun droit n'obtient rien, et ne change rien.
+#[tokio::test]
+async fn an_account_without_rights_sees_nothing() {
+    let app = App::new("rien").await;
+    app.fleet().await;
+    let u = app.user("vide", "custom", &[]).await;
+    // Listes ouvertes à tous, mais vides pour lui.
+    let open = [
+        "/dashboard",
+        "/hosts",
+        "/hosts/bulk",
+        "/groups",
+        "/jobs",
+        "/summary",
+        "/search?q=srv",
+        "/alerts",
+        "/software",
+        "/settings",
+        "/me/mfa",
+    ];
+    for (m, p) in ROUTES {
+        let (s, v) = app.call(Some(&u), m, p, body(m, p)).await;
+        if open.contains(p) && *m == "GET" || *p == "/hosts/bulk" {
+            assert_eq!(s, 200, "{m} {p}");
+            let text = v.to_string();
+            assert!(
+                !text.contains("srv-") && !text.contains("secret-b"),
+                "{m} {p} : {text}"
+            );
+        } else if !p.starts_with("/me/") {
+            assert!(REFUSED.contains(&s), "{m} {p} : {s} {v}");
+            assert_ne!(s, 422, "{m} {p} : corps d'essai à revoir : {v}");
+        }
+    }
+    let (_, s) = app.get(&u, "/summary").await;
+    assert_eq!(
+        (
+            s["hosts"].as_i64(),
+            s["groups"].as_i64(),
+            s["alerts"].as_i64()
+        ),
+        (Some(0), Some(0), Some(0))
+    );
+    let (_, s) = app.get(&u, "/settings").await;
+    assert!(s["version"].is_string() && s.get("auth").is_none() && s.get("agents").is_none());
+    let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM hosts")
+        .fetch_one(&app.st.db)
+        .await
+        .unwrap();
+    assert_eq!(n, 3);
+}
+
+/// Droits limités au groupe 1 : tout ce qui touche au groupe 2 est invisible.
+#[tokio::test]
+async fn rights_stop_at_the_group() {
+    let app = App::new("groupe").await;
+    app.fleet().await;
+    let g = app
+        .group(json!({"hosts": "write", "patches": "write", "policies": "write", "alerts": "write", "containers": "read"}), &[1])
+        .await;
+    let u = app.user("prod", "custom", &[g]).await;
+
+    assert_eq!(names(&app.get(&u, "/hosts").await.1), ["srv-a"]);
+    assert_eq!(names(&app.get(&u, "/groups").await.1), ["prod"]);
+    for (m, p) in ROUTES.iter().filter(|(_, p)| {
+        p.contains("/b") && p.starts_with("/hosts/b") && *p != "/hosts/bulk"
+            || [
+                "/groups/2",
+                "/policies/host/b",
+                "/policies/group/2",
+                "/jobs/2",
+                "/jobs/4/cancel",
+                "/jobs/2/live",
+                "/alerts/2/resolve",
+            ]
+            .contains(p)
+    }) {
+        let (s, v) = app.call(Some(&u), m, p, body(m, p)).await;
+        assert!([403, 404].contains(&s), "{m} {p} : {s} {v}");
+    }
+    let jobs = app.get(&u, "/jobs").await.1.to_string();
+    assert!(jobs.contains("srv-a") && !jobs.contains("srv-b"), "{jobs}");
+    let alerts = app.get(&u, "/alerts").await.1;
+    assert!(alerts.to_string().contains("srv-a") && !alerts.to_string().contains("srv-b"));
+    let soft = app.get(&u, "/software").await.1.to_string();
+    assert!(soft.contains("nginx") && !soft.contains("secret-b"));
+    for q in ["srv", "secret", "2"] {
+        let r = app.get(&u, &format!("/search?q={q}")).await.1.to_string();
+        assert!(!r.contains("srv-b") && !r.contains("secret-b"), "{q} : {r}");
+    }
+    let dash = app.get(&u, "/dashboard").await.1.to_string();
+    assert!(!dash.contains("srv-b") && !dash.contains("srv-c"));
+    let (_, sum) = app.get(&u, "/summary").await;
+    assert_eq!(
+        (sum["hosts"].as_i64(), sum["alerts"].as_i64()),
+        (Some(1), Some(1))
+    );
+
+    // Ce qui est permis marche ; la lecture seule ne modifie pas.
+    let act =
+        |a: &'static str| app.call(Some(&u), "POST", "/hosts/a/actions", json!({"action": a}));
+    assert_eq!(act("scan").await.0, 200);
+    assert_eq!(act("containers").await.0, 403);
+    assert_eq!(app.get(&u, "/jobs/3").await.0, 200);
+    assert_eq!(
+        app.call(Some(&u), "POST", "/alerts/1/resolve", json!({}))
+            .await
+            .0
+            / 100,
+        2
+    );
+
+    // Ni déplacer un host hors de son périmètre, ni en créer ailleurs.
+    let mv = |g: Value| app.call(Some(&u), "PATCH", "/hosts/a", json!({"group_id": g}));
+    assert_eq!(mv(json!(2)).await.0, 400);
+    assert_eq!(mv(Value::Null).await.0, 400);
+    let out = |b: Value| app.call(Some(&app.admin), "PATCH", "/hosts/a", b);
+    assert_eq!(
+        out(json!({"notes": "x"})).await.1["group_id"],
+        1,
+        "groupe absent : inchangé"
+    );
+    assert_eq!(
+        out(json!({"group_id": null})).await.1["group_id"],
+        Value::Null
+    );
+    assert_eq!(
+        app.get(&u, "/hosts/a").await.0,
+        404,
+        "sorti du groupe : plus visible"
+    );
+    assert_eq!(out(json!({"group_id": 1})).await.1["group_id"], 1);
+    for g in [json!(2), Value::Null] {
+        let b = json!({"name": "neuf", "os": "debian", "group_id": g});
+        assert_eq!(app.call(Some(&u), "POST", "/hosts", b).await.0, 400);
+    }
+    // La politique globale touche tout le parc : lisible, pas modifiable.
+    assert_eq!(app.get(&u, "/policies/global/global").await.0, 200);
+    let p = json!({"mode": "instant"});
+    let (s, _) = app
+        .call(Some(&u), "PUT", "/policies/global/global", p)
+        .await;
+    assert_eq!(s, 403);
+    // Une action groupée ignore les hosts hors de portée.
+    let b = json!({"action": "scan", "host_ids": ["a", "b"]});
+    let r = app
+        .call(Some(&u), "POST", "/hosts/bulk", b)
+        .await
+        .1
+        .to_string();
+    assert!(!r.contains("srv-b"), "{r}");
+    let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM jobs WHERE host_id = 'b'")
+        .fetch_one(&app.st.db)
+        .await
+        .unwrap();
+    assert_eq!(n, 2);
+}
+
+/// Un gestionnaire de comptes ne peut pas se hisser au-dessus de ses droits.
+#[tokio::test]
+async fn account_managers_cannot_climb() {
+    let app = App::new("comptes").await;
+    app.fleet().await;
+    let g = app
+        .group(json!({"users": "write", "patches": "read"}), &[1])
+        .await;
+    let strong = app.group(json!({"patches": "write"}), &[1]).await;
+    let u = app.user("rh", "custom", &[g]).await;
+    let new = |role: &str, groups: Value| json!({"username": format!("n{}", rand::random::<u32>()), "password": "Nouveau-secret-42", "role": role, "groups": groups});
+    for (b, want) in [
+        (new("admin", json!([])), 403),
+        (new("operator", json!([])), 403),
+        (new("viewer", json!([])), 403),
+        (new("custom", json!([strong])), 403),
+        (new("custom", json!([g])), 200),
+        (new("custom", json!([])), 200),
+    ] {
+        let (s, v) = app.call(Some(&u), "POST", "/users", b.clone()).await;
+        assert_eq!(s, want, "{b} : {v}");
+    }
+    // Le compte de l'admin et le sien propre.
+    let admin = format!("/users/{}", app.admin.id);
+    let me = format!("/users/{}", u.id);
+    let pw = json!({"password": "Nouveau-secret-42"});
+    assert_eq!(app.call(Some(&u), "PATCH", &admin, pw).await.0, 403);
+    assert_eq!(app.call(Some(&u), "DELETE", &admin, json!({})).await.0, 403);
+    assert_eq!(
+        app.call(Some(&u), "DELETE", &format!("{admin}/mfa"), json!({}))
+            .await
+            .0,
+        403
+    );
+    assert_eq!(
+        app.call(Some(&u), "PATCH", &me, json!({"role": "admin"}))
+            .await
+            .0,
+        400
+    );
+    assert_eq!(
+        app.call(Some(&u), "PATCH", &me, json!({"groups": [g, strong]}))
+            .await
+            .0,
+        403
+    );
+    // Les groupes d'utilisateurs restent aux administrateurs.
+    let b = json!({"name": "x", "rights": {"patches": "write"}, "all_hosts": true});
+    assert_eq!(
+        app.call(Some(&u), "PUT", &format!("/user-groups/{g}"), b)
+            .await
+            .0,
+        403
+    );
+    // Un groupe retiré : l'effet est immédiat.
+    assert_eq!(app.get(&u, "/users").await.0, 200);
+    app.call(
+        Some(&app.admin),
+        "DELETE",
+        &format!("/user-groups/{g}"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(app.get(&u, "/users").await.0, 403);
+}
+
+#[tokio::test]
+async fn two_factor_login() {
+    let app = App::new("mfa").await;
+    let u = app.user("alice", "operator", &[]).await;
+    let other = app.session(u.id).await;
+    let post = |who: Option<Who>, path: &'static str, b: Value| {
+        let app = &app;
+        async move { app.call(who.as_ref(), "POST", path, b).await }
+    };
+    let me = Some(u.clone());
+    assert_eq!(
+        post(me.clone(), "/me/mfa/setup", json!({"password": "faux"}))
+            .await
+            .0,
+        400
+    );
+    let (s, v) = post(me.clone(), "/me/mfa/setup", json!({"password": PW})).await;
+    assert_eq!(s, 200, "{v}");
+    assert!(v["qr"].as_str().unwrap().starts_with("<svg"));
+    let stored: String = sqlx::query_scalar("SELECT totp_pending FROM users WHERE id = ?")
+        .bind(u.id)
+        .fetch_one(&app.st.db)
+        .await
+        .unwrap();
+    let secret = app
+        .st
+        .vault
+        .open(&stored, &format!("totp:{}", u.id))
+        .unwrap();
+    let code = |shift: i64| mfa::test_code(&secret, shift);
+    // Tant que rien n'est confirmé, la connexion ne change pas.
+    let login = || {
+        post(
+            None,
+            "/auth/login",
+            json!({"username": "alice", "password": PW}),
+        )
+    };
+    assert_eq!(login().await.1["username"], "alice");
+    let (s, v) = post(me.clone(), "/me/mfa/enable", json!({"code": code(-1)})).await;
+    assert_eq!(s, 200, "{v}");
+    let codes: Vec<String> = serde_json::from_value(v["recovery_codes"].clone()).unwrap();
+    assert_eq!(codes.len(), 10);
+    // Les autres sessions tombent, celle-ci reste.
+    assert_eq!(app.get(&other, "/auth/me").await.0, 401);
+    assert_eq!(app.get(&u, "/auth/me").await.1["mfa"], true);
+
+    // Le mot de passe seul ne donne qu'un ticket.
+    let (s, v) = login().await;
+    assert_eq!((s, &v["mfa"]), (200, &json!(true)));
+    assert!(v.get("csrf").is_none());
+    let t = v["ticket"].as_str().unwrap().to_string();
+    let step2 = |t: &str, c: &str| post(None, "/auth/mfa", json!({"ticket": t, "code": c}));
+    assert_eq!(step2(&t, "000").await.0, 401);
+    assert_eq!(step2(&t, &code(-1)).await.0, 401, "code déjà utilisé");
+    let good = code(0);
+    assert_eq!(step2(&t, &good).await.1["username"], "alice");
+    assert_eq!(step2(&t, &codes[0]).await.0, 401, "ticket déjà utilisé");
+    let t = login().await.1["ticket"].as_str().unwrap().to_string();
+    assert_eq!(step2(&t, &good).await.0, 401, "code rejoué");
+    // Code de secours : une seule fois, casse et tirets indifférents.
+    assert_eq!(
+        step2(&t, &codes[1].to_lowercase().replace('-', " "))
+            .await
+            .0,
+        200
+    );
+    let t = login().await.1["ticket"].as_str().unwrap().to_string();
+    assert_eq!(step2(&t, &codes[1]).await.0, 401);
+    // Désactivation : mot de passe ET code.
+    let off = |b: Value| post(me.clone(), "/me/mfa/disable", b);
+    assert_eq!(off(json!({"password": PW})).await.0, 400);
+    assert_eq!(off(json!({"password": PW, "code": codes[2]})).await.0, 204);
+    assert_eq!(login().await.1["username"], "alice");
+}
+
+/// Mot de passe connu, codes essayés au hasard : le compte se bloque, même avec de nouveaux
+/// tickets.
+#[tokio::test]
+async fn guessing_codes_locks_the_account() {
+    let app = App::new("mfa-force").await;
+    let u = app.user("bob", "viewer", &[]).await;
+    let sealed = app
+        .st
+        .vault
+        .seal(&[7; 20], &format!("totp:{}", u.id))
+        .unwrap();
+    sqlx::query("UPDATE users SET totp_secret = ? WHERE id = ?")
+        .bind(sealed)
+        .bind(u.id)
+        .execute(&app.st.db)
+        .await
+        .unwrap();
+    let mut locked = false;
+    for _ in 0..40 {
+        let b = json!({"username": "bob", "password": PW});
+        let (s, v) = app.call(None, "POST", "/auth/login", b).await;
+        if s == 429 {
+            locked = true;
+            break;
+        }
+        let b = json!({"ticket": v["ticket"], "code": "123"});
+        app.call(None, "POST", "/auth/mfa", b).await;
+    }
+    assert!(locked);
+}
+
+#[tokio::test]
+async fn imposed_two_factor_blocks_until_set_up() {
+    let app = App::new("mfa-impose").await;
+    let op = app.user("op", "operator", &[]).await;
+    let view = app.user("vue", "viewer", &[]).await;
+    let set = json!({"required": "write"});
+    assert_eq!(
+        app.call(Some(&app.admin), "PUT", "/settings/mfa", set)
+            .await
+            .0,
+        204
+    );
+    let (_, me) = app.get(&op, "/auth/me").await;
+    assert_eq!(me["must_setup_mfa"], true);
+    assert_eq!(app.get(&op, "/hosts").await.0, 403);
+    assert_eq!(app.get(&op, "/me/mfa").await.0, 200);
+    let b = json!({"password": PW});
+    assert_eq!(app.call(Some(&op), "POST", "/me/mfa/setup", b).await.0, 200);
+    assert_eq!(app.get(&view, "/hosts").await.0, 200);
+    // L'admin qui l'impose y est soumis aussi.
+    assert_eq!(app.get(&app.admin, "/hosts").await.0, 403);
+}
+
+#[tokio::test]
+async fn backup_api() {
+    let app = App::new("sauvegarde").await;
+    let a = app.admin.clone();
+    let conf = |extra: Value| {
+        let mut b = json!({"enabled": true, "time": "02:00", "timezone": "Europe/Paris", "dir": null, "keep": 3});
+        b.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        b
+    };
+    let put = |b: Value| app.call(Some(&a), "PUT", "/backups/config", b);
+    assert_eq!(
+        put(conf(json!({}))).await.0,
+        400,
+        "mot de passe obligatoire"
+    );
+    let bpw = "phrase de sauvegarde";
+    assert_eq!(
+        put(conf(json!({"password": bpw}))).await.0,
+        400,
+        "mot de passe du compte"
+    );
+    assert_eq!(
+        put(conf(json!({"password": "court", "account_password": PW})))
+            .await
+            .0,
+        400
+    );
+    for dir in ["relatif/x", "/proc/interdit", "/tmp/../etc"] {
+        assert_eq!(
+            put(conf(
+                json!({"dir": dir, "password": bpw, "account_password": PW})
+            ))
+            .await
+            .0,
+            400,
+            "{dir}"
+        );
+    }
+    let (s, v) = put(conf(json!({"password": bpw, "account_password": PW}))).await;
+    assert_eq!(s, 204, "{v}");
+    let (s, v) = app.call(Some(&a), "POST", "/backups/run", json!({})).await;
+    assert_eq!(s, 200, "{v}");
+    let name = v["name"].as_str().unwrap().to_string();
+    let (_, l) = app.get(&a, "/backups").await;
+    assert_eq!(
+        (&l["files"][0]["name"], &l["has_password"], &l["same_disk"]),
+        (&json!(name), &json!(true), &json!(true))
+    );
+    assert!(!l.to_string().contains("salt"));
+    assert_eq!(app.get(&a, &format!("/backups/files/{name}")).await.0, 200);
+    assert_eq!(app.get(&a, "/backups/files/..%2Fhomeostat.db").await.0, 404);
+    let open = |pw: &str| {
+        app.call(
+            Some(&a),
+            "POST",
+            "/backups/open",
+            json!({"name": name, "password": pw}),
+        )
+    };
+    assert_eq!(open("mauvais").await.0, 400);
+    let (s, v) = open(bpw).await;
+    assert_eq!((s, &v["users"]), (200, &json!(["chef"])), "{v}");
+    let staged = app
+        .st
+        .cfg
+        .server
+        .data_dir
+        .join("restore/staged/homeostat.db");
+    assert!(staged.exists());
+    assert_eq!(
+        app.call(Some(&a), "DELETE", "/backups/restore", json!({}))
+            .await
+            .0,
+        204
+    );
+    assert!(!staged.exists());
+    // Après l'abandon, l'ancien identifiant ne sert plus.
+    let b = json!({"id": v["id"]});
+    assert_eq!(
+        app.call(Some(&a), "POST", "/backups/restore", b).await.0,
+        400
+    );
+}

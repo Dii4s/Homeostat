@@ -3,6 +3,31 @@
 Ce fichier alimente la description des Releases GitHub : une section par version, la plus récente en haut.
 La CI refuse une version sans section.
 
+## À venir
+
+**Comptes et droits**
+
+- Double authentification : code à 6 chiffres d'une application (Google Authenticator, Microsoft Authenticator, Aegis, Bitwarden…) et 10 codes de secours. Facultative ; un administrateur peut l'imposer aux comptes qui modifient, ou à tous.
+- Groupes d'utilisateurs : pour chaque rubrique, aucun droit, lecture, ou lecture et modification, sur tout le parc ou certains groupes de hosts. Nouveau rôle « Selon ses groupes », sans aucun droit de base.
+- « Paramètres » n'est plus visible que des administrateurs et des groupes qui y ont droit.
+- Page « Mon compte » : mot de passe et double authentification (clic sur son nom, en bas du menu).
+
+**Sauvegarde**
+
+- Sauvegarde automatique chaque jour, chiffrée par mot de passe, dans le dossier de votre choix. Un échec prévient les contacts.
+- Restauration et import depuis l'interface ou en ligne de commande : le contenu est montré avant de remplacer la configuration actuelle, qui est gardée de côté.
+
+**Agents**
+
+- Un agent joint le serveur par son nom, puis par son IP si le nom ne répond pas, et revient au nom dès que possible. Les adresses se règlent dans Paramètres. Une commande d'installation est proposée pour chacune.
+
+**Corrections**
+
+- Bibliothèques LDAP et SQLite mises à jour : les 9 failles connues signalées par `cargo audit` sont corrigées.
+- Retirer un host de son groupe (« Aucun groupe ») n'avait aucun effet.
+
+**Mise à niveau** : le serveur d'abord, puis les agents (l'adresse de secours demande le nouvel agent). Tout le monde devra se reconnecter une fois. Pas de réenrôlement. Aucun retour à une version précédente possible sans reprendre une copie des données : faites-en une avant.
+
 ## 0.3.3
 
 Corrections uniquement, issues des essais de la 0.3.2.

@@ -191,10 +191,11 @@ pub async fn refresh_banned(
     Ok(())
 }
 
-async fn names(db: &Db, host_id: &str, filter: &str) -> sqlx::Result<Vec<String>> {
-    sqlx::query_scalar(&format!(
+async fn names(db: &Db, host_id: &str, filter: &'static str) -> sqlx::Result<Vec<String>> {
+    // `filter` : toujours une constante de ce fichier.
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT name FROM containers WHERE host_id = ? AND {filter} ORDER BY project, name"
-    ))
+    )))
     .bind(host_id)
     .fetch_all(db)
     .await
