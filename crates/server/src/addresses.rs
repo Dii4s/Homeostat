@@ -19,10 +19,14 @@ use url::Host;
 const KEY: &str = "agent_addresses";
 const MAX: usize = 5;
 
+fn in_docker() -> bool {
+    std::path::Path::new("/.dockerenv").exists()
+}
+
 /// IP de cette machine sur son réseau principal. Aucun paquet n'est envoyé : c'est la table de
 /// routage qui répond. `None` dans un conteneur, où l'IP n'est pas joignable de l'extérieur.
 fn detect() -> Option<IpAddr> {
-    if std::path::Path::new("/.dockerenv").exists() {
+    if in_docker() {
         return None;
     }
     let s = UdpSocket::bind("0.0.0.0:0").ok()?;
@@ -63,6 +67,11 @@ async fn chosen(db: &Db) -> sqlx::Result<Option<Vec<String>>> {
     Ok(db::setting(db, KEY)
         .await?
         .and_then(|v| serde_json::from_str(&v).ok()))
+}
+
+/// L'IP de secours est automatique, mais introuvable pour l'instant.
+pub async fn undetected(db: &Db) -> sqlx::Result<bool> {
+    Ok(!in_docker() && detect().is_none() && chosen(db).await?.is_none())
 }
 
 /// Adresses de secours, `hôte:port`.

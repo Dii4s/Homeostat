@@ -44,13 +44,25 @@ pub fn summary(cfg: &Config) -> Option<Summary> {
     serde_json::from_slice(&fs::read(root(cfg).join(SUMMARY)).ok()?).ok()
 }
 
+/// Fichier qui confirme la restauration.
+pub fn marker(cfg: &Config) -> PathBuf {
+    root(cfg).join(MARKER)
+}
+
+fn stuck(dir: &Path) -> String {
+    format!(
+        "{d} n'est pas accessible au service, supprimez-le avec « sudo rm -rf {d} »",
+        d = dir.display()
+    )
+}
+
 /// Efface une restauration préparée et pas confirmée.
-pub fn clean(cfg: &Config) -> io::Result<()> {
+pub fn clean(cfg: &Config) -> Result<()> {
     let r = root(cfg);
     if r.join(MARKER).exists() || !r.exists() {
         return Ok(());
     }
-    fs::remove_dir_all(r)
+    fs::remove_dir_all(&r).with_context(|| stuck(&r))
 }
 
 /// Seuls les fichiers attendus sont écrits, jamais un chemin venu de l'archive.
@@ -99,7 +111,7 @@ pub async fn stage(
     let dir = staged(cfg);
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_file(r.join(SUMMARY));
-    private_dir(&r)?;
+    private_dir(&r).with_context(|| stuck(&r))?;
     private_dir(&dir)?;
     let result = prepare(cfg, cfg_path, file, password, current, actor).await;
     if result.is_err() {
@@ -243,7 +255,26 @@ pub fn confirm(cfg: &Config, id: &str) -> Result<Summary> {
     fs::write(&tmp, keep)?;
     File::open(&tmp)?.sync_all()?;
     fs::rename(&tmp, r.join(MARKER))?;
+    // Sans cela, une coupure de courant juste après peut faire oublier la confirmation.
+    let dir = staged(cfg);
+    for d in [&dir.join("pki"), &dir, &r, &cfg.server.data_dir] {
+        sync_dir(d);
+    }
     Ok(s)
+}
+
+/// Écrit sur le disque la liste des fichiers d'un dossier (créations et renommages).
+fn sync_dir(dir: &Path) {
+    if let Err(e) = File::open(dir).and_then(|d| d.sync_all()) {
+        tracing::debug!("{} : {e}", dir.display());
+    }
+}
+
+/// Un ménage impossible ne doit pas empêcher le serveur de démarrer.
+fn clean_or_warn(cfg: &Config) {
+    if let Err(e) = clean(cfg) {
+        tracing::warn!("ménage d'une restauration abandonnée : {e:#}");
+    }
 }
 
 /// À appeler avant d'ouvrir la base et la PKI. Peut être interrompu puis repris n'importe où.
@@ -251,7 +282,7 @@ pub fn confirm(cfg: &Config, id: &str) -> Result<Summary> {
 pub fn apply_pending(cfg: &Config) -> Result<Option<PathBuf>> {
     let marker = root(cfg).join(MARKER);
     let Ok(keep) = fs::read_to_string(&marker) else {
-        clean(cfg)?;
+        clean_or_warn(cfg);
         return Ok(None);
     };
     let data = &cfg.server.data_dir;
@@ -283,11 +314,10 @@ pub fn apply_pending(cfg: &Config) -> Result<Option<PathBuf>> {
     if from.join("server.toml").exists() {
         fs::rename(from.join("server.toml"), data.join("server.toml.restored"))?;
     }
-    if let Ok(d) = File::open(data) {
-        let _ = d.sync_all();
-    }
+    sync_dir(&keep);
+    sync_dir(data);
     fs::remove_file(&marker)?;
-    clean(cfg)?;
+    clean_or_warn(cfg);
     Ok(Some(keep))
 }
 
@@ -329,6 +359,7 @@ mod tests {
             cfg_path: cfg.server.data_dir.join("server.toml"),
             ca: "ca".into(),
             dir: cfg.server.data_dir.join("backups"),
+            folder_id: None,
             keep,
             key: Key::new(PW).unwrap(),
         }
@@ -402,6 +433,44 @@ mod tests {
         assert!(!root(&c).exists());
         assert!(apply_pending(&c).unwrap().is_none());
         fs::remove_dir_all(&data).unwrap();
+    }
+
+    /// Mauvais mot de passe en ligne de commande : rien ne reste, l'interface n'est pas bloquée.
+    #[tokio::test]
+    async fn refused_cli_restore_leaves_nothing() {
+        let c = cfg("refus");
+        let data = c.server.data_dir.clone();
+        crate::pki::Pki::load_or_create(&c.pki_dir(), &crate::sans(&c)).unwrap();
+        let db = db::connect(&c.db_path()).await.unwrap();
+        add_user(&db, "ancien").await;
+        let name = write(&db, job(&c, 5)).await.unwrap();
+        let file = data.join("backups").join(&name);
+        let broken = data.join("abime.hbk");
+        fs::write(&broken, &fs::read(&file).unwrap()[..2000]).unwrap();
+        for (f, pw) in [
+            (&file, "mauvais mot de passe"),
+            (&broken, PW),
+            (&data.join("absent"), PW),
+        ] {
+            let r = crate::prepare_restore(&c, &data.join("x"), f.clone(), pw.into()).await;
+            assert!(r.is_err());
+            assert!(!root(&c).exists(), "{}", f.display());
+        }
+        crate::prepare_restore(&c, &data.join("x"), file, PW.into())
+            .await
+            .unwrap();
+        assert!(marker(&c).exists());
+        fs::remove_dir_all(&data).unwrap();
+    }
+
+    /// Un reste impossible à effacer (ici, un fichier à la place du dossier) : démarrage quand même.
+    #[test]
+    fn stuck_leftovers_do_not_stop_the_server() {
+        let c = cfg("reste");
+        fs::write(root(&c), "x").unwrap();
+        assert!(clean(&c).is_err());
+        assert!(apply_pending(&c).unwrap().is_none());
+        fs::remove_dir_all(&c.server.data_dir).unwrap();
     }
 
     /// Coupure de courant au milieu de la mise en place : le démarrage suivant la termine.

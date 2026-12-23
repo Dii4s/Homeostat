@@ -317,6 +317,9 @@ pub async fn login(
             )
             .await;
         }
+        if let Some(s) = g.mfa.blocked(&key) {
+            return Err(locked(s));
+        }
         return Err(ApiError(
             StatusCode::UNAUTHORIZED,
             "code refusé (vérifiez l'heure du téléphone, un code ne sert qu'une fois)".into(),

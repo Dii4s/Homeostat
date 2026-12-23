@@ -41,6 +41,16 @@ pub fn write_private(path: &Path, content: &str) -> Result<()> {
     Ok(())
 }
 
+/// Noms et IP du certificat 7171 en place.
+pub fn issued_sans(dir: &Path) -> Vec<String> {
+    std::fs::read_to_string(dir.join("server.sans"))
+        .unwrap_or_default()
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
 fn random_serial() -> SerialNumber {
     let mut b: [u8; 16] = rand::random();
     b[0] &= 0x7f; // positif

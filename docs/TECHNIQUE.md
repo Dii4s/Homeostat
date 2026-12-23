@@ -254,7 +254,9 @@ Protections de l'enrôlement (route non authentifiée) :
 * Côté agent, le vérificateur valide la chaîne vers la **seule CA épinglée** (pas les CA système).
   Par défaut (`relaxed_hostname_check = true`) un nom ne figurant pas dans les SAN est toléré,
   la chaîne et l'EKU `serverAuth` restant vérifiés (un certificat d'agent, `clientAuth`, ne
-  peut pas usurper le serveur). Mettre `false` pour exiger la correspondance stricte du nom.
+  peut pas usurper le serveur). Mettre `false` pour exiger la correspondance stricte du nom. L'IP de secours est
+  dans le certificat, mais lue au démarrage du serveur : avec `false`, donner une IP fixe au serveur, ou le
+  redémarrer après un changement d'IP.
 
 ### 5.3 bis Adresses du serveur : nom, puis IP
 
@@ -266,7 +268,8 @@ règle dans **Paramètres → Canal agents** ; vide, seule l'adresse principale 
   HTTP du serveur ne change pas d'adresse.
 * Toutes les 10 min, il réessaie l'adresse principale en arrière-plan et y revient dès qu'elle répond.
 * Le serveur envoie la liste à chaque contact ; l'agent la garde sur le disque. L'adresse de son enrôlement
-  reste toujours en dernier recours. La fiche du host, onglet *Système*, montre celle qui sert.
+  reste toujours en dernier recours. La fiche du host, onglet *Réseau*, montre celle qui sert.
+* Après une longue panne, l'agent espace ses essais jusqu'à 2 min : un host peut mettre ce temps à revenir.
 * À l'ajout d'un host, la commande d'installation est proposée par le nom ou par l'IP.
 
 **L'IP est aussi sûre que le nom** : sur 7171, l'agent ne se fie ni au DNS ni à une autorité publique, il
@@ -1229,8 +1232,12 @@ pour reconstruire le serveur **sans réenrôler un seul agent**.
     ses données, et le dossier doit appartenir à `homeostat`. Pour un autre emplacement, `systemctl edit
     homeostat-server` et `ReadWritePaths=`.
   * Docker : monter le dossier dans le conteneur (exemple dans `docker-compose.yml`), propriétaire `7272:7272`.
+* **Partage non monté** : un fichier témoin (`.homeostat-dossier-…`) est posé dans le dossier choisi. S'il manque, la
+  sauvegarde échoue et rien n'est écrit : sans lui, elle irait sur le disque du serveur, dans le point de montage
+  vide. Monter le partage **avant** de régler le dossier. Disque remplacé ou dossier vidé : enregistrer de nouveau les
+  réglages et confirmer. Un dossier réglé en 0.3.4 est repris s'il contient la dernière sauvegarde.
 * Serveur arrêté à l'heure prévue : la sauvegarde se fait à son retour. Un échec prévient les contacts (*Sauvegarde
-  en échec*) et se voit dans `/api/monitoring`.
+  en échec*), avec un rappel par jour tant qu'il dure, et se voit dans `/api/monitoring`.
 * La rotation ne supprime que les fichiers de **ce** serveur : plusieurs peuvent partager un dossier.
 
 ### Restauration
@@ -1302,6 +1309,8 @@ bloquée, et garde le fichier en place.
 | Code de double authentification toujours refusé | Heure du serveur ou du téléphone décalée de plus de 30 s (`timedatectl`). Téléphone perdu : code de secours, ou `homeostat-server reset-mfa admin` |
 | Sauvegarde : `Read-only file system` | Dossier hors de ceux ouverts au service, ou volume Docker pas monté : voir *Sauvegarde* |
 | Sauvegarde : `Permission denied` | `chown homeostat:homeostat <dossier>` (Docker : `7272:7272`) |
+| Sauvegarde : `partage non monté, ou dossier vidé` | Monter le partage (`findmnt <dossier>`). Disque remplacé : enregistrer de nouveau les réglages |
+| 0.3.4 : le service ne démarre plus, `restauration de la sauvegarde … Permission denied` | Reste d'un `restore` refusé : `sudo rm -rf /var/lib/homeostat/restore`, puis redémarrer le service. Corrigé en 0.3.5 |
 | Host joint par l'IP au lieu du nom | Le nom ne se résout pas depuis cette machine ; l'agent y revient seul quand il répond |
 
 Diagnostic agent hors serveur : `homeostat-agent inventory --refresh` (JSON complet),

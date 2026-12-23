@@ -599,7 +599,7 @@ async fn guessing_codes_locks_the_account() {
         .execute(&app.st.db)
         .await
         .unwrap();
-    let mut locked = false;
+    let (mut locked, mut told) = (false, false);
     for _ in 0..40 {
         let b = json!({"username": "bob", "password": PW});
         let (s, v) = app.call(None, "POST", "/auth/login", b).await;
@@ -608,9 +608,11 @@ async fn guessing_codes_locks_the_account() {
             break;
         }
         let b = json!({"ticket": v["ticket"], "code": "123"});
-        app.call(None, "POST", "/auth/mfa", b).await;
+        let (s, v) = app.call(None, "POST", "/auth/mfa", b).await;
+        told |= s == 429 && v.to_string().contains("trop de tentatives");
     }
     assert!(locked);
+    assert!(told, "l'essai de trop l'annonce lui-même");
 }
 
 #[tokio::test]
@@ -720,4 +722,74 @@ async fn backup_api() {
         app.call(Some(&a), "POST", "/backups/restore", b).await.0,
         400
     );
+}
+
+/// Partage non monté : le point de montage vide ne doit pas recevoir les sauvegardes.
+#[tokio::test]
+async fn backup_refuses_an_unmounted_share() {
+    let app = App::new("partage").await;
+    let a = app.admin.clone();
+    let nas = app.st.cfg.server.data_dir.join("nas/homeostat");
+    let away = app.st.cfg.server.data_dir.join("ailleurs");
+    let put = |accept: bool| {
+        let b = json!({"enabled": false, "time": "02:00", "timezone": "Europe/Paris", "dir": nas, "keep": 3,
+            "password": "phrase de sauvegarde", "account_password": PW, "accept_dir": accept});
+        app.call(Some(&a), "PUT", "/backups/config", b)
+    };
+    let run = || app.call(Some(&a), "POST", "/backups/run", json!({}));
+    let empty = || std::fs::read_dir(&nas).unwrap().next().is_none();
+    let (s, v) = put(false).await;
+    assert_eq!(s, 204, "{v}");
+    assert_eq!(run().await.0, 200);
+    assert_eq!(put(false).await.0, 204, "même dossier, même témoin");
+    assert_eq!(run().await.0, 200);
+
+    // Démonté : dossier vide, mais accessible en écriture.
+    std::fs::rename(&nas, &away).unwrap();
+    std::fs::create_dir(&nas).unwrap();
+    let (s, v) = run().await;
+    assert_eq!(s, 400, "{v}");
+    assert!(empty());
+    let (_, l) = app.get(&a, "/backups").await;
+    assert!(l["state"]["last_error"]
+        .as_str()
+        .unwrap()
+        .contains("non monté"));
+    assert!(l["state"]["last_notified"].is_string());
+    assert!(l["dir_error"].as_str().unwrap().contains("non monté"));
+    assert_eq!(
+        put(false).await.0,
+        409,
+        "un réglage ne l'accepte pas en silence"
+    );
+    assert!(empty());
+    // Point de montage absent : pas recréé.
+    std::fs::remove_dir(&nas).unwrap();
+    assert_eq!(run().await.0, 400);
+    assert!(!nas.exists());
+
+    // Remonté : rien à régler.
+    std::fs::rename(&away, &nas).unwrap();
+    assert_eq!(run().await.0, 200);
+    let (_, l) = app.get(&a, "/backups").await;
+    assert!(l["state"]["last_error"].is_null() && l["dir_error"].is_null());
+
+    // Réglage venu de la 0.3.4, sans témoin : repris, sauf si la dernière sauvegarde n'y est pas.
+    let forget = || async {
+        sqlx::query("DELETE FROM settings WHERE key = 'backup_folder'")
+            .execute(&app.st.db)
+            .await
+            .unwrap();
+    };
+    forget().await;
+    assert_eq!(run().await.0, 200);
+    forget().await;
+    std::fs::rename(&nas, &away).unwrap();
+    std::fs::create_dir(&nas).unwrap();
+    assert_eq!(run().await.0, 400);
+    assert!(empty());
+
+    // Disque remplacé : accepté sur demande explicite.
+    assert_eq!(put(true).await.0, 204);
+    assert_eq!(run().await.0, 200);
 }

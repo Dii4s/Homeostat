@@ -8,7 +8,7 @@ pub mod container;
 mod restore;
 pub mod web;
 
-pub use restore::{apply_pending, clean as clean_staged, confirm, stage};
+pub use restore::{apply_pending, clean as clean_staged, confirm, marker, stage, Summary};
 
 use crate::config::Config;
 use crate::contacts::{self, Level, Notice};
@@ -27,6 +27,8 @@ use std::path::{Path, PathBuf};
 
 const CONFIG_KEY: &str = "backup";
 const STATE_KEY: &str = "backup_state";
+/// Dossier choisi et son témoin.
+const FOLDER_KEY: &str = "backup_folder";
 /// Clé tirée du mot de passe, chiffrée par le coffre.
 const SECRET_KEY: &str = "backup_key";
 const EXT: &str = ".hbk";
@@ -65,6 +67,17 @@ pub struct State {
     pub last_ok: Option<String>,
     pub last_file: Option<String>,
     pub last_error: Option<String>,
+    /// Dernier message d'échec envoyé aux contacts.
+    pub last_notified: Option<String>,
+}
+
+/// Un fichier témoin est posé dans le dossier choisi. Il manque : le partage n'est pas monté, et
+/// une sauvegarde irait sur le disque du serveur sans que rien ne le montre.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Folder {
+    dir: PathBuf,
+    id: String,
 }
 
 async fn read<T: serde::de::DeserializeOwned + Default>(db: &Db, key: &str) -> sqlx::Result<T> {
@@ -107,6 +120,74 @@ pub fn private_dir(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn witness(dir: &Path, id: &str) -> PathBuf {
+    dir.join(format!(".homeostat-dossier-{id}"))
+}
+
+fn missing(dir: &Path, id: &str) -> bool {
+    fs::symlink_metadata(witness(dir, id)).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+}
+
+fn not_mounted(dir: &Path) -> String {
+    format!(
+        "{} : partage non monté, ou dossier vidé. Rien n'y est écrit. Montez le partage ; si ce dossier est \
+         bien le bon, enregistrez de nouveau les réglages de sauvegarde",
+        dir.display()
+    )
+}
+
+/// Pose un nouveau témoin. Renvoie son identifiant.
+fn mark(dir: &Path) -> Result<String> {
+    let id = hex::encode(rand::random::<[u8; 6]>());
+    create_private(&witness(dir, &id))
+        .and_then(|mut f| {
+            f.write_all(
+                "Homeostat vérifie avec ce fichier que le partage est monté. À garder.\n"
+                    .as_bytes(),
+            )?;
+            f.sync_all()
+        })
+        .with_context(|| format!("écriture dans {}", dir.display()))?;
+    Ok(id)
+}
+
+/// Témoin attendu dans ce dossier, s'il a déjà été posé.
+async fn folder_id(db: &Db, dir: &Path) -> sqlx::Result<Option<String>> {
+    let f: Folder = read(db, FOLDER_KEY).await?;
+    Ok((f.dir == dir && !f.id.is_empty()).then_some(f.id))
+}
+
+async fn save_folder(db: &Db, dir: &Path, id: String) -> sqlx::Result<()> {
+    let f = Folder {
+        dir: dir.into(),
+        id,
+    };
+    db::set_setting(db, FOLDER_KEY, &json!(f).to_string()).await
+}
+
+/// Où écrire, et le témoin à y trouver (aucun pour le dossier par défaut).
+pub async fn target(db: &Db, cfg: &Config, s: &Settings) -> Result<(PathBuf, Option<String>)> {
+    let Some(dir) = s.dir.clone() else {
+        return Ok((default_dir(cfg), None));
+    };
+    if let Some(id) = folder_id(db, &dir).await? {
+        return Ok((dir, Some(id)));
+    }
+    // Dossier réglé avant la 0.3.5 : reconnu s'il contient bien la dernière sauvegarde.
+    let last = state(db).await?.last_file;
+    let d = dir.clone();
+    let id = tokio::task::spawn_blocking(move || {
+        if last.is_some_and(|n| !d.join(n).exists()) {
+            bail!(not_mounted(&d));
+        }
+        check_dir(&d)?;
+        mark(&d)
+    })
+    .await??;
+    save_folder(db, &dir, id.clone()).await?;
+    Ok((dir, Some(id)))
+}
+
 /// Fichier lisible par le seul compte du serveur, dès sa création.
 fn create_private(path: &Path) -> io::Result<File> {
     let mut o = fs::OpenOptions::new();
@@ -143,7 +224,7 @@ pub fn check_dir(dir: &Path) -> Result<()> {
         );
     }
     if e.kind() == io::ErrorKind::PermissionDenied {
-        bail!("{d} : accès refusé. Donnez ce dossier au compte du service : sudo install -d -o homeostat -g homeostat -m 0750 {d}");
+        bail!("{d} : accès refusé. Si c'est un partage réseau, vérifiez d'abord qu'il est monté. Sinon, donnez ce dossier au compte du service : sudo install -d -o homeostat -g homeostat -m 0750 {d}");
     }
     bail!("{d} : {e}")
 }
@@ -221,6 +302,8 @@ pub struct Job {
     pub cfg_path: PathBuf,
     pub ca: String,
     pub dir: PathBuf,
+    /// Témoin attendu dans `dir`.
+    pub folder_id: Option<String>,
     pub keep: usize,
     pub key: Key,
 }
@@ -256,6 +339,13 @@ pub async fn write(db: &Db, job: Job) -> Result<String> {
 }
 
 fn pack(snapshot: &Path, job: &Job) -> Result<String> {
+    if job
+        .folder_id
+        .as_ref()
+        .is_some_and(|id| missing(&job.dir, id))
+    {
+        bail!(not_mounted(&job.dir));
+    }
     check_dir(&job.dir)?;
     let now = Utc::now();
     let host = slug(&job.cfg.server.public_host);
@@ -337,17 +427,18 @@ pub async fn run(st: &AppState) -> Result<String> {
     let Ok(_one) = st.backup_lock.try_lock() else {
         bail!("une sauvegarde est déjà en cours");
     };
-    let before = state(&st.db).await?;
     let r = async {
         let s = settings(&st.db).await?;
         let key = key(&st.db, &st.vault)
             .await?
             .context("choisissez d'abord le mot de passe des sauvegardes")?;
+        let (dir, folder_id) = target(&st.db, &st.cfg, &s).await?;
         let job = Job {
             cfg: st.cfg.clone(),
             cfg_path: st.cfg_path.clone(),
             ca: ca_id(&st.pki.ca_fingerprint),
-            dir: s.dir.unwrap_or_else(|| default_dir(&st.cfg)),
+            dir,
+            folder_id,
             keep: s.keep,
             key,
         };
@@ -362,18 +453,26 @@ pub async fn run(st: &AppState) -> Result<String> {
             s.last_ok = s.last_attempt.clone();
             s.last_file = Some(name.clone());
             s.last_error = None;
+            s.last_notified = None;
         }
         Err(e) => {
             let text = format!("{e:#}");
             tracing::error!("sauvegarde : {text}");
-            if before.last_error.is_none() {
+            if remind(Utc::now(), &s) {
                 notify_failure(st, &text);
+                s.last_notified = s.last_attempt.clone();
             }
             s.last_error = Some(text);
         }
     }
     save_state(&st.db, &s).await?;
     r
+}
+
+/// Premier échec, puis un rappel par jour tant que ça dure.
+fn remind(now: DateTime<Utc>, s: &State) -> bool {
+    let last = s.last_notified.as_deref().and_then(db::parse);
+    last.is_none_or(|t| now - t >= Duration::days(1))
 }
 
 fn notify_failure(st: &AppState, error: &str) {
@@ -513,5 +612,13 @@ mod tests {
         st.slot = Some("2026-01-10T01:00:00Z".into());
         assert!(due(t("2026-01-10T09:31:00Z"), &s, &st).is_none());
         assert!(due(now, &Settings::default(), &State::default()).is_none());
+
+        assert!(remind(now, &st), "premier échec");
+        st.last_notified = Some("2026-01-09T09:30:00Z".into());
+        assert!(!remind(now, &st));
+        assert!(
+            remind(t("2026-01-10T09:30:00Z"), &st),
+            "rappel le lendemain"
+        );
     }
 }

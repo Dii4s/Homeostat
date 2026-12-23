@@ -61,7 +61,7 @@ async function api(method, path, body) {
   const text = await r.text();
   let data = null;
   try { data = text ? JSON.parse(text) : null; } catch { data = text; }
-  if (!r.ok) throw new Error((data && data.error) || `HTTP ${r.status}`);
+  if (!r.ok) throw Object.assign(new Error((data && data.error) || `HTTP ${r.status}`), { status: r.status });
   return data;
 }
 
@@ -221,7 +221,7 @@ $('#login-form').addEventListener('submit', async (e) => {
     if (location.hash.startsWith('#/login')) location.hash = '#/dashboard';
     await enterApp();
   } catch (err) {
-    if (/délai dépassé/.test(err.message)) loginStep(null);
+    if (/délai dépassé|trop de tentatives/.test(err.message)) loginStep(null);
     if (loginTicket) { $('#login-code input').value = ''; $('#login-code input').focus(); }
     $('#login-error').textContent = err.message;
     $('#login-error').classList.remove('hidden');
@@ -409,7 +409,12 @@ async function route() {
   }
   location.hash = '#/dashboard';
 }
-window.addEventListener('hashchange', route);
+window.addEventListener('hashchange', () => {
+  // Une fenêtre ouverte se ferme avec sa page, sauf celles qu'on ne peut pas quitter.
+  const x = $('#modal-root [data-close]');
+  if (x) x.click();
+  route();
+});
 
 function autoRefresh(fn, ms = 15000) {
   const r = S.route;
@@ -1886,7 +1891,7 @@ async function backupPanel(el) {
       <datalist id="bk-tz">${tzs.map((t) => `<option value="${esc(t)}">`).join('')}</datalist>
       <div class="form-row"><label style="flex:3">Dossier sur le serveur<input name="dir" value="${esc(c.dir || '')}" placeholder="${esc(b.default_dir)}" spellcheck="false"></label>
         <label>Fichiers gardés<input type="number" name="keep" min="1" max="365" value="${c.keep}" required></label></div>
-      ${b.dir_error ? `<div class="alert error">${esc(b.dir_error)}</div>` : b.same_disk ? '<p class="small muted">Ce dossier est sur le même disque que le serveur : si ce disque meurt, les sauvegardes aussi. Préférez un partage réseau monté sur le serveur, ou téléchargez-en une de temps en temps.</p>' : ''}
+      ${b.dir_error ? `<div class="alert error">${esc(b.dir_error)}</div>` : b.same_disk && c.dir ? '<div class="alert warn">Ce dossier est sur le même disque que le serveur. Si vous attendiez un partage réseau, il n\'est pas monté.</div>' : b.same_disk ? '<p class="small muted">Ce dossier est sur le même disque que le serveur : si ce disque meurt, les sauvegardes aussi. Préférez un partage réseau monté sur le serveur, ou téléchargez-en une de temps en temps.</p>' : ''}
       <div id="bk-pw">${b.has_password ? '<p class="small"><button class="link" type="button" id="bk-chg">Changer le mot de passe des sauvegardes</button></p>' : ''}</div>
       <div class="actions" style="justify-content:flex-start"><button class="btn primary">Enregistrer</button><button class="btn" type="button" id="bk-run" ${b.has_password ? '' : 'disabled'}>Sauvegarder maintenant</button><button class="btn" type="button" id="bk-imp">Importer une sauvegarde</button></div>
     </form>
@@ -1905,8 +1910,14 @@ async function backupPanel(el) {
   f.onsubmit = async (e) => {
     e.preventDefault();
     if (f.password && f.password.value !== f.password2.value) return toast('Les deux mots de passe ne correspondent pas', 'err');
-    await run(() => api('PUT', '/backups/config', { enabled: f.enabled.checked, time: f.time.value, timezone: f.timezone.value, dir: f.dir.value.trim() || null, keep: +f.keep.value,
-      password: f.password ? f.password.value : null, account_password: f.account ? f.account.value : '' }), 'Sauvegarde réglée');
+    const put = (accept_dir) => api('PUT', '/backups/config', { enabled: f.enabled.checked, time: f.time.value, timezone: f.timezone.value, dir: f.dir.value.trim() || null, keep: +f.keep.value,
+      password: f.password ? f.password.value : null, account_password: f.account ? f.account.value : '', accept_dir });
+    try { await put(false); } catch (x) {
+      if (x.status !== 409) return toast(x.message, 'err');
+      if (!(await confirmBox('Utiliser ce dossier quand même ?', `${esc(x.message)}<br><br>Montez le partage puis réessayez. Ne confirmez que si le disque a été remplacé ou le dossier vidé : sinon les sauvegardes iraient sur le disque du serveur.`))) return;
+      await run(() => put(true));
+    }
+    toast('Sauvegarde réglée', 'ok');
     again();
   };
   $('#bk-run', el).onclick = async (e) => {
@@ -1940,7 +1951,10 @@ function restoreModal(file) {
         const r = await fetch('/api/backups/import', { method: 'POST', credentials: 'same-origin', headers: { 'X-CSRF-Token': S.user.csrf }, body: f.file.files[0] });
         if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || `HTTP ${r.status}`);
       }
-      restoreConfirm(await api('POST', '/backups/open', { name: file ? file.name : null, password: f.password.value }));
+      const s = await api('POST', '/backups/open', { name: file ? file.name : null, password: f.password.value });
+      // Fenêtre fermée pendant la vérification : on abandonne.
+      if (!f.isConnected) return api('DELETE', '/backups/restore').catch(() => {});
+      restoreConfirm(s);
     } catch (x) { fail(x.message); }
   };
 }

@@ -3,6 +3,30 @@
 Ce fichier alimente la description des Releases GitHub : une section par version, la plus récente en haut.
 La CI refuse une version sans section.
 
+## À venir
+
+Corrections uniquement, issues des essais de la 0.3.4.
+
+**Sauvegarde**
+
+- `homeostat-server restore` avec un mauvais mot de passe ou un fichier abîmé empêchait le serveur de démarrer au redémarrage suivant. La commande ne laisse plus rien derrière elle.
+- Partage réseau non monté : la sauvegarde s'écrivait sur le disque du serveur et s'annonçait réussie. Elle échoue maintenant, n'écrit rien et prévient les contacts.
+- Une sauvegarde qui échoue est rappelée aux contacts chaque jour, et plus seulement la première fois.
+- Coupure de courant juste après avoir confirmé une restauration : la confirmation n'est plus oubliée.
+- `homeostat-server backup -o` : un dossier créé par la commande appartient au service.
+
+**Agents**
+
+- Serveur redémarré avant que le réseau soit prêt : le certificat du port 7171 perdait l'IP de secours. Seuls les agents réglés sur la vérification stricte du nom étaient touchés.
+- `homeostat-server info` ne modifie plus ce certificat.
+
+**Interface**
+
+- Une fenêtre ouverte se ferme quand on change de page.
+- Trop de mauvais codes de double authentification : le message le dit tout de suite.
+
+**Mise à niveau** : seul le serveur change. Les agents 0.3.4 peuvent rester en place. Si les sauvegardes vont sur un partage, vérifier qu'il est monté.
+
 ## 0.3.4
 
 **Comptes et droits**

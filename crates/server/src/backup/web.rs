@@ -56,14 +56,18 @@ pub async fn list(State(st): State<Shared>, u: CurrentUser) -> ApiResult<Json<Va
     u.need_admin()?;
     let d = dir(&st).await?;
     let data = st.cfg.server.data_dir.clone();
+    let id = super::folder_id(&st.db, &d).await?;
     let files = on_disk(move || {
+        let gone = id
+            .filter(|id| super::missing(&d, id))
+            .map(|_| super::not_mounted(&d));
         // Le dossier par défaut est créé à la première sauvegarde.
         let same = !d.exists() || same_disk(&d, &data);
-        (super::list(&d), same)
+        (super::list(&d), same, gone)
     })
     .await;
     let (files, same, dir_error) = match files {
-        Ok((f, s)) => (f, s, None),
+        Ok(v) => v,
         Err(e) => (vec![], false, Some(e.1)),
     };
     Ok(Json(json!({
@@ -88,6 +92,9 @@ pub struct ConfigReq {
     /// Mot de passe du compte, demandé pour changer celui des sauvegardes.
     #[serde(default)]
     account_password: String,
+    /// Garder ce dossier même si son témoin a disparu (disque remplacé, dossier vidé).
+    #[serde(default)]
+    accept_dir: bool,
 }
 
 pub async fn configure(
@@ -109,6 +116,7 @@ pub async fn configure(
     s.dir = s
         .dir
         .filter(|d| !d.as_os_str().is_empty() && *d != super::default_dir(&st.cfg));
+    let mut new_folder = false;
     if let Some(d) = &s.dir {
         if !d.is_absolute() || d.components().any(|c| c == std::path::Component::ParentDir) {
             return Err(ApiError::bad(
@@ -119,8 +127,21 @@ pub async fn configure(
         if *d == st.cfg.server.data_dir || private.iter().any(|p| d.starts_with(p)) {
             return Err(ApiError::bad("ce dossier est réservé au serveur"));
         }
-        let d = d.clone();
-        on_disk(move || super::check_dir(&d)).await?.map_err(bad)?;
+        let id = super::folder_id(&st.db, d).await?;
+        let (d, accept) = (d.clone(), r.accept_dir);
+        let known = on_disk(move || {
+            let gone = id.as_ref().is_some_and(|id| super::missing(&d, id));
+            if gone && !accept {
+                return Err(ApiError::conflict(format!(
+                    "{} ne contient plus le fichier témoin de Homeostat : le partage n'est sans doute pas monté.",
+                    d.display()
+                )));
+            }
+            super::check_dir(&d).map_err(bad)?;
+            Ok(id.is_some() && !gone)
+        })
+        .await??;
+        new_folder = !known;
     }
     let new = r.password.filter(|p| !p.is_empty());
     if let Some(p) = &new {
@@ -142,6 +163,11 @@ pub async fn configure(
         db::set_setting(&st.db, super::SECRET_KEY, &sealed).await?;
     } else if s.enabled && super::key(&st.db, &st.vault).await?.is_none() {
         return Err(ApiError::bad("choisissez le mot de passe des sauvegardes"));
+    }
+    if let Some(d) = s.dir.clone().filter(|_| new_folder) {
+        let to = d.clone();
+        let id = on_disk(move || super::mark(&to)).await?.map_err(bad)?;
+        super::save_folder(&st.db, &d, id).await?;
     }
     let old = super::settings(&st.db).await?;
     db::set_setting(&st.db, super::CONFIG_KEY, &json!(s).to_string()).await?;
@@ -250,7 +276,7 @@ pub async fn import(
         .restore_lock
         .try_lock()
         .map_err(|_| ApiError::conflict("une restauration est déjà en préparation"))?;
-    super::clean_staged(&st.cfg).map_err(anyhow::Error::from)?;
+    super::clean_staged(&st.cfg).map_err(bad)?;
     let path = restore::upload_path(&st.cfg);
     if let Some(d) = path.parent() {
         super::private_dir(d).map_err(anyhow::Error::from)?;
@@ -363,6 +389,6 @@ pub async fn cancel(State(st): State<Shared>, u: CurrentUser) -> ApiResult<Statu
         .restore_lock
         .try_lock()
         .map_err(|_| ApiError::conflict("une restauration est en préparation"))?;
-    super::clean_staged(&st.cfg).map_err(anyhow::Error::from)?;
+    super::clean_staged(&st.cfg).map_err(bad)?;
     Ok(StatusCode::NO_CONTENT)
 }

@@ -144,35 +144,33 @@ async fn main() -> anyhow::Result<()> {
                     backup::container::Key::new(&pw)?
                 }
             };
-            let pki = pki::Pki::load_or_create(&cfg.pki_dir(), &agent_sans(&cfg, &db).await?)?;
-            let dir = output
-                .or(s.dir)
-                .unwrap_or_else(|| backup::default_dir(&cfg));
+            let pki = pki::Pki::load_or_create(&cfg.pki_dir(), &issued_sans(&cfg))?;
+            let (dir, folder_id) = match output {
+                Some(d) => (std::path::absolute(d)?, None),
+                None => backup::target(&db, &cfg, &s).await?,
+            };
+            // Dossiers que cette commande va créer : à rendre au service, eux aussi.
+            let created = dir.ancestors().take_while(|d| !d.exists()).last();
+            let created = created.map(Path::to_path_buf);
             let job = backup::Job {
                 ca: backup::ca_id(&pki.ca_fingerprint),
                 cfg_path: cli.config,
                 dir: dir.clone(),
+                folder_id,
                 keep: s.keep,
                 key,
                 cfg: cfg.clone(),
             };
             let name = backup::write(&db, job).await?;
             db.close().await;
-            give_to_service(&cfg, &dir.join(&name))?;
+            give_to_service(&cfg, &created.unwrap_or_else(|| dir.join(&name)))?;
             println!("{}", dir.join(name).display());
             Ok(())
         }
         Cmd::Restore { file } => {
             let cfg = Config::load(&cli.config)?;
-            std::fs::create_dir_all(&cfg.server.data_dir)?;
-            let current = match cfg.db_path().exists() {
-                true => Some(db::connect(&cfg.db_path()).await?),
-                false => None,
-            };
             let pw = backup_password()?;
-            let s = backup::stage(&cfg, &cli.config, file, pw, current.as_ref(), "cli").await?;
-            backup::confirm(&cfg, &s.id)?;
-            give_to_service(&cfg, &cfg.server.data_dir.join("restore"))?;
+            let s = prepare_restore(&cfg, &cli.config, file, pw).await?;
             println!(
                 "Sauvegarde de {} du {} (version {}) : {} host(s), comptes : {}.",
                 s.host,
@@ -189,7 +187,7 @@ async fn main() -> anyhow::Result<()> {
         }
         Cmd::Info => {
             let cfg = Config::load(&cli.config)?;
-            let pki = pki::Pki::load_or_create(&cfg.pki_dir(), &sans(&cfg))?;
+            let pki = pki::Pki::load_or_create(&cfg.pki_dir(), &issued_sans(&cfg))?;
             println!("URL agents            : {}", cfg.agent_url());
             println!("Empreinte CA          : {}", pki.ca_fingerprint);
             println!("Épinglage curl (7171) : {}", pki.server_spki_pin);
@@ -251,6 +249,36 @@ fn backup_password() -> anyhow::Result<String> {
     Ok(s.trim_end_matches(['\r', '\n']).to_string())
 }
 
+/// `homeostat-server restore`. En échec, rien ne reste : un dossier laissé à root bloquerait
+/// les restaurations suivantes.
+async fn prepare_restore(
+    cfg: &Config,
+    cfg_path: &Path,
+    file: PathBuf,
+    password: String,
+) -> anyhow::Result<backup::Summary> {
+    std::fs::create_dir_all(&cfg.server.data_dir)?;
+    let current = match cfg.db_path().exists() {
+        true => Some(db::connect(&cfg.db_path()).await?),
+        false => None,
+    };
+    let r = async {
+        let s = backup::stage(cfg, cfg_path, file, password, current.as_ref(), "cli").await?;
+        // Avant la confirmation : une fois confirmée, le service doit pouvoir tout lire.
+        give_to_service(cfg, &cfg.server.data_dir.join("restore"))?;
+        backup::confirm(cfg, &s.id)?;
+        give_to_service(cfg, &backup::marker(cfg))?;
+        Ok(s)
+    }
+    .await;
+    if r.is_err() {
+        if let Err(e) = backup::clean_staged(cfg) {
+            eprintln!("{e:#}");
+        }
+    }
+    r
+}
+
 /// Commande lancée par root : les fichiers écrits doivent rester accessibles au service.
 fn give_to_service(cfg: &Config, path: &Path) -> anyhow::Result<()> {
     #[cfg(unix)]
@@ -288,7 +316,26 @@ async fn agent_sans(cfg: &Config, db: &db::Db) -> anyhow::Result<Vec<String>> {
         let host = a.rsplit_once(':').map_or(a.as_str(), |(h, _)| h);
         v.push(host.trim_matches(['[', ']']).to_string());
     }
+    if addresses::undetected(db).await? {
+        // Au démarrage de la machine, le réseau peut ne pas être prêt : l'IP déjà connue reste.
+        keep_ips(&mut v, &pki::issued_sans(&cfg.pki_dir()));
+    }
     Ok(v)
+}
+
+fn keep_ips(sans: &mut Vec<String>, issued: &[String]) {
+    let ips = issued
+        .iter()
+        .filter(|s| s.parse::<std::net::IpAddr>().is_ok());
+    sans.extend(ips.cloned());
+}
+
+/// Pour les commandes, qui ne doivent pas réémettre le certificat du serveur en marche.
+fn issued_sans(cfg: &Config) -> Vec<String> {
+    match pki::issued_sans(&cfg.pki_dir()) {
+        v if v.is_empty() => sans(cfg),
+        v => v,
+    }
 }
 
 fn sans(cfg: &Config) -> Vec<String> {
@@ -488,5 +535,34 @@ async fn shutdown_signal() {
     #[cfg(not(unix))]
     {
         let _ = ctrl_c.await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Machine redémarrée, réseau pas encore prêt : le certificat garde l'IP et n'est pas réémis.
+    #[test]
+    fn known_ip_survives_a_start_without_network() {
+        let dir = std::env::temp_dir().join(format!("homeostat-sans-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = Config::default();
+        cfg.server.data_dir = dir.clone();
+        cfg.server.public_host = "patch.lan".into();
+        let mut first = sans(&cfg);
+        first.push("10.0.0.5".into());
+        let before = pki::Pki::load_or_create(&cfg.pki_dir(), &first).unwrap();
+
+        let mut again = sans(&cfg);
+        keep_ips(&mut again, &pki::issued_sans(&cfg.pki_dir()));
+        assert!(again.contains(&"10.0.0.5".to_string()));
+        let after = pki::Pki::load_or_create(&cfg.pki_dir(), &again).unwrap();
+        assert_eq!(after.server_cert_sha256, before.server_cert_sha256);
+
+        // `info` et `backup` n'y touchent pas non plus.
+        let cli = pki::Pki::load_or_create(&cfg.pki_dir(), &issued_sans(&cfg)).unwrap();
+        assert_eq!(cli.server_cert_sha256, before.server_cert_sha256);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
