@@ -271,7 +271,7 @@ règle dans **Paramètres → Canal agents** ; vide, seule l'adresse principale 
 
 **L'IP est aussi sûre que le nom** : sur 7171, l'agent ne se fie ni au DNS ni à une autorité publique, il
 n'accepte qu'un certificat signé par la CA interne qu'il a épinglée. Le certificat de l'interface web (7272),
-auto-signé ou public, n'entre pas en jeu. Demande un agent ≥ 0.4.0 ; un plus ancien garde son adresse unique.
+auto-signé ou public, n'entre pas en jeu. Demande un agent ≥ 0.3.4 ; un plus ancien garde son adresse unique.
 
 ### 5.4 Interface web
 
@@ -391,7 +391,7 @@ Champs ajoutés en 0.1.2 (tous optionnels, un agent ou serveur plus ancien les i
 En 0.1.3 : `Inventory.boot_time` et `Inventory.failed_units`.
 En 0.3.0 : `Inventory.docker` (`DockerReport` : cause du problème, points vérifiés, conteneurs) et le
 job `containers`, jamais envoyé à un agent plus ancien.
-En 0.4.0 : `settings.servers` (adresses du serveur, voir 5.3 bis).
+En 0.3.4 : `settings.servers` (adresses du serveur, voir 5.3 bis).
 
 **Journal en direct** (0.2.0) : pendant un patch, une réparation ou la reprise d'un patch, l'agent
 envoie chaque seconde ce qui a changé. `text` remplace la fin du journal à partir de l'octet `at` ;
