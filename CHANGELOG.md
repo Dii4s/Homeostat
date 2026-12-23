@@ -3,6 +3,11 @@
 Ce fichier alimente la description des Releases GitHub : une section par version, la plus récente en haut.
 La CI refuse une version sans section.
 
+## À venir
+
+- Machine redémarrée au moment où un job lui est remis : il repart dès que l'agent rappelle. Il bloquait les suivants du même type pendant 10 minutes. Avec un agent 0.3.2 ou plus, seul le serveur est à mettre à jour.
+- Page d'un host : les boutons et les onglets ne bougent plus quand une opération commence ou se termine.
+
 ## 0.3.2
 
 Corrections uniquement, issues des essais de la 0.3.1.

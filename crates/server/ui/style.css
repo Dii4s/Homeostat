@@ -66,6 +66,9 @@ h3 { font-size: 14px; font-weight: 600; margin: 0 0 8px; }
 .topbar { display: flex; gap: 12px; align-items: center; justify-content: space-between; padding: 12px 28px; border-bottom: 1px solid var(--line); position: sticky; top: 0; background: var(--page); z-index: 15; }
 .main { padding: 22px 28px 48px; max-width: 1360px; min-width: 0; }
 .page-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin-bottom: 18px; flex-wrap: wrap; }
+.page-head > :first-child { flex: 1 1 340px; min-width: 0; } /* base fixe : les badges ne déplacent pas les boutons */
+.page-head .back, .page-head .back + .live { vertical-align: top; }
+.page-head .back + .live { margin-left: 14px; }
 .page-head .sub { margin-top: 3px; }
 .page-head .back { display: inline-flex; align-items: center; gap: 5px; font-size: 13px; color: var(--ink2); margin-bottom: 4px; }
 .actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }

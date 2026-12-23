@@ -329,6 +329,7 @@ async fn poll(
         let known: Vec<i64> = known.split(',').filter_map(|s| s.parse().ok()).collect();
         let lost = policy::lost_jobs(&st.db, &host.id, &known, Utc::now()).await?;
         policy::close_lost(&st, lost, policy::LOST).await?;
+        policy::requeue_unknown(&st.db, &host.id, &known, Utc::now()).await?;
     }
     let (slot, generation) = st.wakeups.register(&host.id);
     loop {
@@ -354,8 +355,9 @@ async fn poll(
                 match serde_json::from_str::<JobKind>(&params) {
                     Ok(kind) => {
                         let r = sqlx::query(
-                            "UPDATE jobs SET status = 'sent' WHERE id = ? AND status = 'queued'",
+                            "UPDATE jobs SET status = 'sent', sent_at = ? WHERE id = ? AND status = 'queued'",
                         )
+                        .bind(db::now())
                         .bind(id)
                         .execute(&st.db)
                         .await?;

@@ -556,6 +556,34 @@ pub async fn lost_jobs(
     Ok(v)
 }
 
+/// Remet en file les jobs remis à l'agent mais qu'il n'annonce pas : il a redémarré avant de
+/// les commencer, ou n'a pas reçu la réponse. Remettre deux fois un job est sans danger, il ne
+/// démarre qu'une fois (`job_start`) : quelques secondes de marge suffisent.
+pub async fn requeue_unknown(
+    db: &Db,
+    host_id: &str,
+    known: &[i64],
+    now: DateTime<Utc>,
+) -> sqlx::Result<u64> {
+    let sent: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM jobs WHERE host_id = ? AND status = 'sent' AND started_at IS NULL AND COALESCE(sent_at, created_at) < ?",
+    )
+    .bind(host_id)
+    .bind(db::fmt(now - Duration::seconds(5)))
+    .fetch_all(db)
+    .await?;
+    let mut n = 0;
+    for id in sent.into_iter().filter(|id| !known.contains(id)) {
+        n += sqlx::query("UPDATE jobs SET status = 'queued' WHERE id = ? AND status = 'sent'")
+            .bind(id)
+            .execute(db)
+            .await?
+            .rows_affected();
+        tracing::info!(job = id, "job jamais commencé par l'agent : remis en file");
+    }
+    Ok(n)
+}
+
 /// Met en échec des jobs dont aucun résultat ne viendra, comme si l'agent l'avait annoncé.
 pub async fn close_lost(st: &AppState, jobs: Vec<LostJob>, error: &str) -> sqlx::Result<()> {
     for j in jobs {
@@ -729,6 +757,31 @@ mod db_tests {
         assert_eq!(lost(vec![], "h1").await, [old, kept]);
         assert!(lost(vec![], "h2").await.is_empty());
         assert_eq!(test_db::status(&db, queued).await.0, "queued");
+    }
+
+    /// Retour 6, point V : un job remis à un agent qui a redémarré repart sans attendre 10 min.
+    #[tokio::test]
+    async fn sent_jobs_unknown_to_the_agent_go_back_to_the_queue() {
+        let db = test_db::new("requeue").await;
+        let now = Utc::now();
+        let mut ids = vec![];
+        for secs in [30, 30, 1] {
+            let id = test_db::job(&db, "sent", "manual", None).await;
+            sqlx::query("UPDATE jobs SET sent_at = ? WHERE id = ?")
+                .bind(db::fmt(now - Duration::seconds(secs)))
+                .bind(id)
+                .execute(&db)
+                .await
+                .unwrap();
+            ids.push(id);
+        }
+        // Perdu : remis en file. Annoncé par l'agent, ou tout juste remis : laissé.
+        assert_eq!(requeue_unknown(&db, "h1", &[ids[1]], now).await.unwrap(), 1);
+        let mut states = vec![];
+        for id in ids {
+            states.push(test_db::status(&db, id).await.0);
+        }
+        assert_eq!(states, ["queued", "sent", "sent"]);
     }
 
     /// Bug 4 : un job resté « running » peut être abandonné, puis un nouveau patch créé.

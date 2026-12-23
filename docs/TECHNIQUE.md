@@ -662,7 +662,8 @@ queued ──(long-poll)──▶ sent ──(/start)──▶ running ──(/r
   redevient possible. L'agent peut encore être en train de patcher : vérifier l'état (inventaire, Réparer).
 * **Coupure de la machine** : l'agent écrit le job en cours et son état sur le disque (`fsync`) avant d'agir,
   puis le reprend ou le met en échec à son retour. S'il l'a perdu, il ne l'annonce plus dans `/poll` : le
-  serveur met en échec tout job `running` non annoncé et démarré depuis plus d'une minute.
+  serveur met en échec tout job `running` non annoncé et démarré depuis plus d'une minute, et remet en file
+  tout job `sent` non annoncé (sans attendre les 10 min, qui restent pour un agent plus ancien).
 * L'erreur affichée vient du champ dédié `JobResult.error` (et non de la dernière ligne du journal).
 
 * Un seul job **de chaque type** actif par host (doublon refusé : HTTP 409).

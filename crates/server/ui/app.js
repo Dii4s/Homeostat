@@ -745,13 +745,12 @@ async function pageHost(id) {
     const kept = $('#tab') && $('#tab').dataset.tab === tab ? $('#tab').innerHTML : '';
     const scroll = $('.tabs')?.scrollLeft || 0;
     main().innerHTML = `
-      <div class="page-head"><div><a class="back" href="#/hosts">${ico('arrow-left', 's')}Hosts</a><h1>${esc(h.name)}</h1>
+      <div class="page-head"><div><a class="back" href="#/hosts">${ico('arrow-left', 's')}Hosts</a>${h.active_jobs ? '<span class="live">Opération en cours</span>' : ''}<h1>${esc(h.name)}</h1>
         <div class="pills">${h.state === 'error' ? statePill('online') : statePill(h.state)}
           ${active && h.last_inventory_at ? (h.pending_updates ? pill(h.security_updates ? 'err' : 'warn', h.security_updates ? 'shield-alert' : 'package', `${h.pending_updates} mise${h.pending_updates > 1 ? 's' : ''} à jour${h.security_updates ? `, dont ${h.security_updates} de sécurité` : ''}`) : pill('ok', 'circle-check', 'À jour')) : ''}
           ${h.pending_containers ? pill('warn', 'container', `${plural(h.pending_containers, 'conteneur')} à mettre à jour`) : ''}
           ${h.reboot_required ? pill('warn', 'rotate-cw', 'Redémarrage requis') : ''}
-          ${h.last_patch_status === 'failed' ? pill('err', 'circle-x', 'Dernier patch en échec') : ''}
-          ${h.active_jobs ? pill('accent', 'clock', 'Opération en cours') : ''}</div></div>
+          ${h.last_patch_status === 'failed' ? pill('err', 'circle-x', 'Dernier patch en échec') : ''}</div></div>
         <div class="actions">${op && active ? `${btn('scan', 'refresh-cw', 'Scanner')}${btn('reboot', 'rotate-cw', 'Redémarrer')}${h.os === 'debian' ? btn('repair', 'wrench', 'Réparer', '', 'Aperçu puis réparation d\'un système de paquets cassé') : ''}` : ''}
           ${op ? `<button class="btn" id="regen">${ico('key-round', 's')}${active ? 'Réenrôler' : 'Commande d\'installation'}</button><button class="btn danger" id="del">${ico('trash-2', 's')}Supprimer</button>` : ''}
           ${op && active ? btn('upgrade', 'play', 'Patcher', 'primary') : ''}</div></div>

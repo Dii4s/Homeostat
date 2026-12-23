@@ -48,8 +48,9 @@ pub fn spawn(st: Shared) {
 
 async fn expire_jobs(st: &Shared) -> anyhow::Result<()> {
     let now = Utc::now();
-    // Job remis à l'agent mais jamais démarré (agent redémarré) : on le remet en file.
-    let r = sqlx::query("UPDATE jobs SET status = 'queued' WHERE status = 'sent' AND started_at IS NULL AND created_at < ?")
+    // Job remis à l'agent mais jamais démarré : remis en file. À partir de l'agent 0.3.2,
+    // `policy::requeue_unknown` le fait dès que l'agent rappelle.
+    let r = sqlx::query("UPDATE jobs SET status = 'queued' WHERE status = 'sent' AND started_at IS NULL AND COALESCE(sent_at, created_at) < ?")
         .bind(db::fmt(now - Duration::minutes(10)))
         .execute(&st.db)
         .await?;
