@@ -3,7 +3,7 @@
 Ce fichier alimente la description des Releases GitHub : une section par version, la plus récente en haut.
 La CI refuse une version sans section.
 
-## À venir
+## 0.3.5
 
 Corrections uniquement, issues des essais de la 0.3.4.
 
