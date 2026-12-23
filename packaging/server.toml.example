@@ -13,6 +13,7 @@ web_listen = "0.0.0.0:7272"
 agent_listen = "0.0.0.0:7171"
 # Nom DNS ou IP par lequel les AGENTS joignent ce serveur.
 # Utilisé dans les commandes d'installation et dans le certificat du port 7171.
+# Adresses de secours (IP) : dans l'interface, Paramètres > Canal agents.
 public_host = "patch.example.lan"
 # Noms/IP supplémentaires à inclure dans le certificat 7171
 extra_sans = []
