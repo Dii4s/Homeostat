@@ -143,7 +143,12 @@ async fn prepare(
             "sauvegarde incomplète : pki/{f} absent"
         );
     }
-    crate::pki::Pki::load_or_create(&pki, &crate::sans(cfg)).context("PKI de la sauvegarde")?;
+    // Avec ses propres noms : rien à réémettre tant que la restauration n'est pas confirmée.
+    let names = match crate::pki::issued_sans(&pki) {
+        v if v.is_empty() => crate::sans(cfg),
+        v => v,
+    };
+    crate::pki::Pki::load_or_create(&pki, &names).context("PKI de la sauvegarde")?;
 
     let db_file = dir.join("homeostat.db");
     anyhow::ensure!(db_file.is_file(), "sauvegarde incomplète : base absente");
@@ -217,14 +222,9 @@ async fn settle(
     .bind(db::now())
     .execute(db)
     .await?;
-    db::audit(
-        db,
-        actor,
-        "backup.restored",
-        &header.host,
-        format!("sauvegarde du {}", header.created_at),
-    )
-    .await;
+    // Dans la copie seulement : rien n'est restauré tant que ce n'est pas confirmé.
+    let detail = format!("sauvegarde du {}", header.created_at);
+    db::audit_row(db, actor, "backup.restored", &header.host, &detail).await;
 
     let mut lost = vec![];
     if let Some(cur) = current {

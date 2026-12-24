@@ -51,7 +51,20 @@ pub struct Notice {
 #[derive(Default)]
 pub struct Queue(Mutex<Vec<Notice>>);
 
-const GROUP_FOR: Duration = Duration::from_secs(5);
+#[cfg(test)]
+impl Queue {
+    pub fn titles(&self) -> Vec<String> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|n| n.title.clone())
+            .collect()
+    }
+}
+
+/// En test, rien ne part : les messages restent à lire dans la file.
+const GROUP_FOR: Duration = Duration::from_secs(if cfg!(test) { 3600 } else { 5 });
 /// Au-delà, les événements d'un même envoi sont réunis en un message.
 const MAX_SEPARATE: usize = 3;
 const RETRY_AFTER: [u64; 3] = [0, 15, 120];

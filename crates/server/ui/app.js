@@ -1914,7 +1914,7 @@ async function backupPanel(el) {
       password: f.password ? f.password.value : null, account_password: f.account ? f.account.value : '', accept_dir });
     try { await put(false); } catch (x) {
       if (x.status !== 409) return toast(x.message, 'err');
-      if (!(await confirmBox('Utiliser ce dossier quand même ?', `${esc(x.message)}<br><br>Montez le partage puis réessayez. Ne confirmez que si le disque a été remplacé ou le dossier vidé : sinon les sauvegardes iraient sur le disque du serveur.`))) return;
+      if (!(await confirmBox('Utiliser ce dossier quand même ?', `${esc(x.message)}<br><br>Vérifiez d\'abord que le bon partage est monté. Ne confirmez que si vous avez changé de disque ou vidé ce dossier.`))) return;
       await run(() => put(true));
     }
     toast('Sauvegarde réglée', 'ok');

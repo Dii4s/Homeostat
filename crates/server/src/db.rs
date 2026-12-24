@@ -57,6 +57,11 @@ pub fn parse(s: &str) -> Option<DateTime<Utc>> {
 pub async fn audit(db: &Db, actor: &str, action: &str, target: &str, details: impl AsRef<str>) {
     let details = details.as_ref();
     tracing::info!(actor, action, target, details, "audit");
+    audit_row(db, actor, action, target, details).await;
+}
+
+/// Sans passer par le journal du service.
+pub async fn audit_row(db: &Db, actor: &str, action: &str, target: &str, details: &str) {
     let r = sqlx::query(
         "INSERT INTO audit_log (ts, actor, action, target, details) VALUES (?,?,?,?,?)",
     )

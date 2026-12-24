@@ -3,6 +3,18 @@
 Ce fichier alimente la description des Releases GitHub : une section par version, la plus récente en haut.
 La CI refuse une version sans section.
 
+## À venir
+
+Corrections uniquement, issues des essais de la 0.3.5.
+
+- Passage de la 0.3.4 : si les sauvegardes s'écrivaient déjà sur le disque du serveur faute de partage monté, les contacts sont maintenant prévenus.
+- Fausse alerte « partage non monté » après une mise à jour ou la restauration d'une sauvegarde 0.3.4, alors que le partage était monté.
+- Le message distingue un partage non monté d'un autre partage monté au même endroit.
+- Ouvrir une sauvegarde puis annuler n'écrit plus « restaurée » dans le journal du service.
+- Documentation : installation depuis les Releases, mise à jour, et commandes de sauvegarde sur un partage NFS.
+
+**Mise à niveau** : seul le serveur change. Les agents 0.3.4 et 0.3.5 peuvent rester en place.
+
 ## 0.3.5
 
 Corrections uniquement, issues des essais de la 0.3.4.

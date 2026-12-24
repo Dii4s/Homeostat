@@ -35,28 +35,26 @@ Gestion centralisée des mises à jour pour parcs **Debian 13** et **Windows**, 
 | Pare-feu | **7272/tcp** depuis les postes d'admin (interface web) · **7171/tcp** depuis tous les hosts gérés (agents) |
 | Accès aux dépôts | Chaque host télécharge ses MAJ depuis ses sources habituelles (miroirs Debian, Windows Update / WSUS, winget). Le serveur ne relaie pas les paquets. |
 
-Récupérer le projet (dépôt privé : `gh auth login` ou un token GitHub au préalable) :
-
-```bash
-git clone https://github.com/Dii4s/Homeostat.git
-```
-
-```bash
-cd Homeostat
-```
+Le dépôt est privé : se connecter au préalable avec `gh auth login`, ou télécharger les fichiers depuis la page [Releases](https://github.com/Dii4s/Homeostat/releases) dans un navigateur connecté.
 
 ### 1. Installer le serveur — choisir **A** ou **B**
 
 #### A. Docker (le plus simple)
 
-1. Dans `docker-compose.yml`, remplacer `HOMEOSTAT_SERVER__PUBLIC_HOST: "patch.example.lan"` par votre nom/IP.
-2. Construire et démarrer (premier build ≈ 10 min : il compile aussi les agents Debian et Windows) :
+1. Récupérer le projet :
+
+```bash
+gh repo clone Dii4s/Homeostat && cd Homeostat
+```
+
+2. Dans `docker-compose.yml`, remplacer `HOMEOSTAT_SERVER__PUBLIC_HOST: "patch.example.lan"` par votre nom/IP.
+3. Construire et démarrer (premier build ≈ 10 min : il compile aussi les agents Debian et Windows) :
 
 ```bash
 docker compose up -d --build
 ```
 
-3. Récupérer le mot de passe `admin` initial :
+4. Récupérer le mot de passe `admin` initial :
 
 ```bash
 docker compose exec homeostat cat /data/initial-admin-password
@@ -66,28 +64,16 @@ Base, PKI et journaux sont dans le volume `homeostat-data` (`/data` dans le cont
 
 #### B. Paquet Debian natif
 
-Tant qu'aucune release n'est publiée, construire les paquets une fois (sur le serveur ou une machine de build Debian 13) :
+Télécharger la dernière version :
 
 ```bash
-sudo apt install -y build-essential curl git mingw-w64 dpkg-dev
+gh release download -R Dii4s/Homeostat -p 'homeostat-server_*_amd64.deb'
 ```
 
-```bash
-curl -sSf https://sh.rustup.rs | sh -s -- -y && . "$HOME/.cargo/env"
-```
+L'installer (le paquet contient aussi les agents à distribuer aux hosts) :
 
 ```bash
-rustup target add x86_64-pc-windows-gnu && cargo install cargo-deb --locked
-```
-
-```bash
-bash packaging/build-release.sh
-```
-
-Puis installer le serveur (il embarque les agents à distribuer aux hosts) :
-
-```bash
-sudo apt install ./dist/homeostat-server_*_amd64.deb
+sudo apt install ./homeostat-server_*_amd64.deb
 ```
 
 L'installation crée l'utilisateur système, les répertoires et le service `homeostat-server` (activé et démarré), puis affiche l'URL. Le mot de passe `admin` initial n'est écrit que dans un fichier (jamais dans les journaux) : `sudo cat /var/lib/homeostat/initial-admin-password`.
@@ -103,8 +89,9 @@ L'installation crée l'utilisateur système, les répertoires et le service `hom
 1. Ouvrir `https://<serveur>:7272` (certificat auto-signé au départ : accepter l'exception, ou fournir le vôtre dans `server.toml`, section `[web]`).
 2. Se connecter en `admin` avec le mot de passe initial.
 3. Le changement de mot de passe est **imposé** à cette première connexion ; le fichier `initial-admin-password` est alors supprimé automatiquement.
-4. **Paramètres → Sauvegarde** : choisir un mot de passe et activer la sauvegarde quotidienne.
-5. Optionnel : **Utilisateurs** pour créer d'autres comptes ; LDAP/AD et OIDC se configurent dans `server.toml` (voir [`docs/TECHNIQUE.md`](docs/TECHNIQUE.md)).
+4. **Mon compte** (nom en bas du menu) : activer la double authentification et garder les codes de secours.
+5. **Paramètres → Sauvegarde** : choisir un mot de passe et activer la sauvegarde quotidienne. Vers un partage réseau, le monter **avant** de régler le dossier.
+6. Optionnel : **Utilisateurs** pour créer d'autres comptes ; LDAP/AD et OIDC se configurent dans `server.toml` (voir [`docs/TECHNIQUE.md`](docs/TECHNIQUE.md)).
 
 ### 3. Ajouter les machines
 
@@ -144,6 +131,17 @@ Réglages associés : sécurité seulement ou tout, redémarrage (jamais / si re
 - **Patchs** : étapes et journal, en direct pendant l'exécution.
 - **Journaux** : journal applicatif et audit des actions.
 
+### 7. Mettre à jour Homeostat
+
+Lire les notes de la version ([`CHANGELOG.md`](CHANGELOG.md)) et faire une sauvegarde. Le serveur d'abord, puis les agents si les notes le demandent.
+
+| Installation | Mise à jour du serveur |
+|---|---|
+| Paquet Debian | Télécharger le nouveau paquet dans un dossier vide et relancer `apt install`, comme à l'installation |
+| Docker | `git pull && docker compose up -d --build` |
+
+Agents, restauration d'une sauvegarde et dépannage : [`docs/TECHNIQUE.md`, § 19](docs/TECHNIQUE.md#19-exploitation--sauvegarde-mise-à-jour-dépannage).
+
 ### Désinstaller
 
 Serveur, ou agent sur un host Debian :
@@ -167,6 +165,8 @@ Supprimer un host dans l'interface révoque immédiatement son certificat.
 ---
 
 ## Développement
+
+Prérequis et publication d'une version : [`docs/TECHNIQUE.md`, § 18](docs/TECHNIQUE.md#18-build-ci-et-releases).
 
 ```bash
 cargo test --workspace

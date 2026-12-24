@@ -78,6 +78,8 @@ pub struct State {
 struct Folder {
     dir: PathBuf,
     id: String,
+    /// Repris de la 0.3.4 sur le disque du serveur : à signaler une fois aux contacts.
+    tell_local: bool,
 }
 
 async fn read<T: serde::de::DeserializeOwned + Default>(db: &Db, key: &str) -> sqlx::Result<T> {
@@ -128,11 +130,31 @@ fn missing(dir: &Path, id: &str) -> bool {
     fs::symlink_metadata(witness(dir, id)).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
 }
 
-fn not_mounted(dir: &Path) -> String {
+/// Le dossier est-il sur un disque du serveur (données ou système) ? Un partage n'y est jamais.
+#[cfg(unix)]
+fn on_server_disk(dir: &Path, data: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let dev = |p: &Path| p.metadata().map(|m| m.dev()).ok();
+    let d = dev(dir);
+    d.is_some() && (d == dev(data) || d == dev(Path::new("/")))
+}
+#[cfg(not(unix))]
+fn on_server_disk(dir: &Path, data: &Path) -> bool {
+    dir.starts_with(data)
+}
+
+/// Le témoin manque : dit pourquoi, selon ce qui se trouve à cet endroit.
+fn not_ours(dir: &Path, data: &Path) -> String {
+    let d = dir.display();
+    if dir.exists() && !on_server_disk(dir, data) {
+        return format!(
+            "{d} : ce n'est pas le dossier déjà utilisé (autre disque ou partage, ou dossier vidé). Rien n'y est \
+             écrit. Si c'est bien le bon, enregistrez de nouveau les réglages de sauvegarde"
+        );
+    }
     format!(
-        "{} : partage non monté, ou dossier vidé. Rien n'y est écrit. Montez le partage ; si ce dossier est \
-         bien le bon, enregistrez de nouveau les réglages de sauvegarde",
-        dir.display()
+        "{d} : partage non monté, ou dossier vidé. Rien n'y est écrit. Montez le partage ; si ce dossier est \
+         bien le bon, enregistrez de nouveau les réglages de sauvegarde"
     )
 }
 
@@ -157,35 +179,45 @@ async fn folder_id(db: &Db, dir: &Path) -> sqlx::Result<Option<String>> {
     Ok((f.dir == dir && !f.id.is_empty()).then_some(f.id))
 }
 
-async fn save_folder(db: &Db, dir: &Path, id: String) -> sqlx::Result<()> {
-    let f = Folder {
-        dir: dir.into(),
-        id,
-    };
+async fn save_folder(db: &Db, f: &Folder) -> sqlx::Result<()> {
     db::set_setting(db, FOLDER_KEY, &json!(f).to_string()).await
 }
 
 /// Où écrire, et le témoin à y trouver (aucun pour le dossier par défaut).
-pub async fn target(db: &Db, cfg: &Config, s: &Settings) -> Result<(PathBuf, Option<String>)> {
+pub async fn target(
+    db: &Db,
+    cfg: &Config,
+    s: &Settings,
+    ca: &str,
+) -> Result<(PathBuf, Option<String>)> {
     let Some(dir) = s.dir.clone() else {
         return Ok((default_dir(cfg), None));
     };
     if let Some(id) = folder_id(db, &dir).await? {
         return Ok((dir, Some(id)));
     }
-    // Dossier réglé avant la 0.3.5 : reconnu s'il contient bien la dernière sauvegarde.
-    let last = state(db).await?.last_file;
-    let d = dir.clone();
-    let id = tokio::task::spawn_blocking(move || {
-        if last.is_some_and(|n| !d.join(n).exists()) {
-            bail!(not_mounted(&d));
-        }
-        check_dir(&d)?;
-        mark(&d)
+    let used = state(db).await?.last_file.is_some();
+    let (d, data, ca) = (dir.clone(), cfg.server.data_dir.clone(), ca.to_string());
+    let f = tokio::task::spawn_blocking(move || adopt(d, &data, &ca, used)).await??;
+    save_folder(db, &f).await?;
+    Ok((dir, Some(f.id)))
+}
+
+/// Dossier réglé avant la 0.3.5, sans témoin. Sur un autre disque, le partage est monté. Sur celui
+/// du serveur, il faut y trouver nos sauvegardes, et le dire : la 0.3.4 a pu les y écrire faute de
+/// partage.
+fn adopt(dir: PathBuf, data: &Path, ca: &str, used: bool) -> Result<Folder> {
+    let local = on_server_disk(&dir, data);
+    if !dir.exists() || (local && used && !list(&dir).iter().any(|f| f.ca == ca)) {
+        bail!(not_ours(&dir, data));
+    }
+    check_dir(&dir)?;
+    let id = mark(&dir)?;
+    Ok(Folder {
+        dir,
+        id,
+        tell_local: local,
     })
-    .await??;
-    save_folder(db, &dir, id.clone()).await?;
-    Ok((dir, Some(id)))
 }
 
 /// Fichier lisible par le seul compte du serveur, dès sa création.
@@ -344,7 +376,7 @@ fn pack(snapshot: &Path, job: &Job) -> Result<String> {
         .as_ref()
         .is_some_and(|id| missing(&job.dir, id))
     {
-        bail!(not_mounted(&job.dir));
+        bail!(not_ours(&job.dir, &job.cfg.server.data_dir));
     }
     check_dir(&job.dir)?;
     let now = Utc::now();
@@ -432,11 +464,12 @@ pub async fn run(st: &AppState) -> Result<String> {
         let key = key(&st.db, &st.vault)
             .await?
             .context("choisissez d'abord le mot de passe des sauvegardes")?;
-        let (dir, folder_id) = target(&st.db, &st.cfg, &s).await?;
+        let ca = ca_id(&st.pki.ca_fingerprint);
+        let (dir, folder_id) = target(&st.db, &st.cfg, &s, &ca).await?;
         let job = Job {
             cfg: st.cfg.clone(),
             cfg_path: st.cfg_path.clone(),
-            ca: ca_id(&st.pki.ca_fingerprint),
+            ca,
             dir,
             folder_id,
             keep: s.keep,
@@ -466,6 +499,9 @@ pub async fn run(st: &AppState) -> Result<String> {
         }
     }
     save_state(&st.db, &s).await?;
+    if r.is_ok() {
+        tell_local(st).await?;
+    }
     r
 }
 
@@ -478,15 +514,42 @@ fn remind(now: DateTime<Utc>, s: &State) -> bool {
 fn notify_failure(st: &AppState, error: &str) {
     let host = &st.cfg.server.public_host;
     let text = format!("❌ Homeostat — sauvegarde du serveur {host} en échec : {error}");
+    let body = json!({ "text": text, "content": text, "event": "backup.failed", "host": host, "error": error });
+    let title = "Sauvegarde de Homeostat en échec";
+    notify(st, Level::Critical, title, error.to_string(), body);
+}
+
+/// La sauvegarde a réussi, mais sur le disque du serveur, sans que personne l'ait confirmé.
+async fn tell_local(st: &AppState) -> Result<()> {
+    let mut f: Folder = read(&st.db, FOLDER_KEY).await?;
+    if !f.tell_local {
+        return Ok(());
+    }
+    let host = &st.cfg.server.public_host;
+    let detail = format!(
+        "{} est sur le disque du serveur. Si vous attendiez un partage réseau, il n'est pas monté.",
+        f.dir.display()
+    );
+    tracing::warn!("sauvegarde : {detail}");
+    let text = format!("⚠️ Homeostat — sauvegarde du serveur {host} : {detail}");
+    let body = json!({ "text": text, "content": text, "event": "backup.local", "host": host, "detail": detail });
+    let title = "Sauvegarde sur le disque du serveur";
+    notify(st, Level::Warning, title, detail, body);
+    f.tell_local = false;
+    save_folder(&st.db, &f).await?;
+    Ok(())
+}
+
+fn notify(st: &AppState, level: Level, title: &str, text: String, body: serde_json::Value) {
     contacts::push(
         st,
         Notice {
             topic: "backup",
-            level: Level::Critical,
-            title: "Sauvegarde de Homeostat en échec".into(),
-            text: error.to_string(),
+            level,
+            title: title.into(),
+            text,
             link: format!("{}/#/settings", st.cfg.web_url()),
-            body: json!({ "text": text, "content": text, "event": "backup.failed", "host": host, "error": error }),
+            body,
         },
     );
 }
@@ -557,6 +620,32 @@ pub async fn tick(st: &Shared) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Reprise d'un dossier de la 0.3.4, sans témoin.
+    #[cfg(unix)]
+    #[test]
+    fn adoption_of_an_older_folder() {
+        let data = std::env::temp_dir().join(format!("homeostat-adopt-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&data);
+        let dir = data.join("nas");
+        let go = |d: &Path, used| adopt(d.into(), &data, "ca", used);
+        assert!(go(&dir, true).is_err() && !dir.exists(), "jamais créé ici");
+        fs::create_dir_all(&dir).unwrap();
+        assert!(go(&dir, true).is_err(), "point de montage vide");
+        assert!(list(&dir).is_empty() && fs::read_dir(&dir).unwrap().next().is_none());
+        assert!(go(&dir, false).unwrap().tell_local);
+
+        // Autre disque : le partage est monté, même si nos sauvegardes n'y sont plus.
+        let shm = Path::new("/dev/shm").join(data.file_name().unwrap());
+        if fs::create_dir_all(&shm).is_ok() && !on_server_disk(&shm, &data) {
+            let f = go(&shm, true).unwrap();
+            assert!(!f.tell_local && !missing(&shm, &f.id));
+            assert!(not_ours(&shm, &data).contains("autre disque"));
+        }
+        let _ = fs::remove_dir_all(&shm);
+        assert!(not_ours(&dir, &data).contains("non monté"));
+        fs::remove_dir_all(&data).unwrap();
+    }
 
     #[test]
     fn only_our_names() {

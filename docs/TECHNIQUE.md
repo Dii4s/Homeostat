@@ -44,8 +44,9 @@ Homeostat centralise l'**inventaire logiciel** et l'**application des mises à j
 | Conteneurs | Projets **Docker Compose**, sur les hosts où l'option est cochée : nouvelles images, mise à jour, retour à l'ancienne image si la nouvelle ne démarre pas |
 | Bannissement | Catégories bannies héritées global > groupe > host (bêta, préversions Windows, pilotes, versions majeures, noyau, backports) + bannissement d'une MAJ précise par host, réversible |
 | Redémarrage | Jamais / si nécessaire / toujours, après patch |
-| Interface | Dashboard, Hosts (ajout Debian/Windows, applications installées, MAJ, historique), Groupes, Planification, Logiciels (inventaire transverse), Jobs, Journaux, Utilisateurs, Paramètres |
-| Sécurité | mTLS agent ↔ serveur avec CA interne, jetons d'enrôlement à usage unique, empreinte épinglée, RBAC 3 rôles, CSRF, audit |
+| Interface | Dashboard, Hosts (ajout Debian/Windows, applications installées, MAJ, historique), Groupes, Logiciels (inventaire transverse), Patchs, Planification, Alertes, Journaux, Utilisateurs, Paramètres |
+| Sécurité | mTLS agent ↔ serveur avec CA interne, jetons d'enrôlement à usage unique, empreinte épinglée, rôles et groupes d'utilisateurs avec droits par rubrique, double authentification (TOTP), CSRF, audit |
+| Sauvegarde | Fichier chiffré quotidien (base, PKI, configuration), restauration depuis l'interface ou en ligne de commande |
 | Auth UI | Comptes locaux (argon2), LDAP / Active Directory, OIDC (Authentik, Keycloak, Entra ID…) |
 | Déploiement | Image Docker **ou** paquet `.deb` natif qui crée le service automatiquement |
 | Journaux | stdout + fichiers à rotation quotidienne (serveur et agents), audit en base, sortie complète de chaque job |
@@ -162,6 +163,7 @@ homeostat/
 │   ├── zabbix/                   # modèles 7.0 et 8.0, produits par generate.py
 │   └── build-release.sh          # construit dist/ (debs + agents)
 ├── Dockerfile, docker-compose.yml
+├── README.md, CHANGELOG.md       # installation ; notes de version, reprises dans les Releases
 ├── .github/workflows/            # ci.yml (tests, clippy, cross Windows), release.yml (debs, GitHub Release)
 └── docs/TECHNIQUE.md             # ce document
 ```
@@ -786,7 +788,7 @@ d'essai.
 | Webhook | URL ; reçoit le JSON décrit ci-dessous |
 
 Événements au choix : patch en échec, patch réussi, host hors ligne et retour, disque presque plein,
-redémarrage, Docker introuvable.
+redémarrage, Docker introuvable, sauvegarde du serveur en échec.
 
 * Les événements sont réunis pendant 5 s ; au-delà de 3, un seul message les résume (`"event":"digest"`
   pour un webhook).
@@ -804,6 +806,9 @@ Le webhook de `server.toml` (`[notify]`) reste disponible, à côté des contact
 {"event":"host.offline","text":"🔌 Homeostat — srv-01 hors ligne (dernier contact …)",
  "content":"…","host":"srv-01","last_seen":"2026-12-21T23:02:52Z"}
 ```
+
+Un contact *Webhook* reçoit en plus `backup.failed` (`error`) et `backup.local` (`detail` : sauvegarde faite sur le disque
+du serveur, à la reprise d'un dossier réglé en 0.3.4).
 
 `host.disk_low` ajoute `"alerts":["/boot : 120 Mio libres sur 470 Mio (minimum 200 Mio)"]`.
 
@@ -998,7 +1003,8 @@ URL de redirection à déclarer chez l'IdP : `https://<serveur>:7272/auth/oidc/c
 * `log.json = true` produit du JSON (Loki, ELK, Graylog).
 * Événements audités : connexions (réussies/échouées, méthode, IP), création/modification/suppression
   de hosts, groupes, politiques, utilisateurs, enrôlements, jobs manuels, déclenchements
-  automatiques/planifiés, résultats de patch, réinitialisations de mot de passe en CLI.
+  automatiques/planifiés, résultats de patch, réglages, double authentification, sauvegardes et restaurations,
+  réinitialisations en CLI.
 
 ---
 
@@ -1090,7 +1096,7 @@ homeostat-server healthcheck                         # utilisé par Docker
 ## 15. Déploiement : paquet Debian natif
 
 ```bash
-sudo apt install ./homeostat-server_0.1.1-1_amd64.deb
+sudo apt install ./homeostat-server_<version>-1_amd64.deb
 ```
 
 Le `postinst` :
@@ -1102,7 +1108,8 @@ Le `postinst` :
    question ;
 4. active et démarre `homeostat-server.service` (systemd durci : `ProtectSystem=strict`,
    `NoNewPrivileges`, etc.) ;
-5. affiche l'URL et le **mot de passe admin initial**.
+5. affiche l'URL et le **fichier** où lire le mot de passe admin initial (jamais le mot de passe : apt garde cette
+   sortie dans ses journaux).
 
 Le paquet serveur **embarque les agents** (`/usr/share/homeostat/agents/` : `.deb` agent,
 binaire Linux, `.exe` Windows, `install-agent.ps1`) : les commandes « Ajouter un host » fonctionnent
@@ -1123,7 +1130,7 @@ docker compose exec homeostat cat /data/initial-admin-password
 
 * Image multi-étapes : compilation (serveur + agent Linux + agent Windows cross + `.deb` agent)
   puis runtime `debian:trixie-slim`, utilisateur non-root `homeostat` (uid 7272).
-* Volume `/data` : base, PKI, journaux (`/data/logs`). **À sauvegarder.**
+* Volume `/data` : base, PKI, journaux (`/data/logs`). **À sauvegarder** (§ 19).
 * Ports publiés : `7272` (UI) et `7171` (agents).
 * `HEALTHCHECK` intégré (`homeostat-server healthcheck`).
 * Configuration avancée : monter un `server.toml` en lecture seule sur `/etc/homeostat/server.toml`
@@ -1155,7 +1162,7 @@ docker compose exec homeostat cat /data/initial-admin-password
 
 ```bash
 # Debian
-apt install ./homeostat-agent_0.1.1-1_amd64.deb
+apt install ./homeostat-agent_<version>-1_amd64.deb
 homeostat-agent enroll --server https://patch.corp.lan:7171 --token <JETON> --ca-fingerprint sha256:<…>
 systemctl enable --now homeostat-agent
 ```
@@ -1180,7 +1187,7 @@ lancer `enroll` sur chaque machine.
 
 ## 18. Build, CI et releases
 
-Prérequis : Rust stable (≥ 1.87), `rustup target add x86_64-pc-windows-gnu`, `mingw-w64`,
+Prérequis : Rust stable (≥ 1.94), `rustup target add x86_64-pc-windows-gnu`, `mingw-w64`,
 `cargo install cargo-deb`.
 
 ```bash
@@ -1235,7 +1242,10 @@ pour reconstruire le serveur **sans réenrôler un seul agent**.
 * **Partage non monté** : un fichier témoin (`.homeostat-dossier-…`) est posé dans le dossier choisi. S'il manque, la
   sauvegarde échoue et rien n'est écrit : sans lui, elle irait sur le disque du serveur, dans le point de montage
   vide. Monter le partage **avant** de régler le dossier. Disque remplacé ou dossier vidé : enregistrer de nouveau les
-  réglages et confirmer. Un dossier réglé en 0.3.4 est repris s'il contient la dernière sauvegarde.
+  réglages et confirmer.
+  * Dossier réglé en 0.3.4, sans témoin : repris s'il est sur un autre disque que le serveur, ou s'il contient des
+    sauvegardes de ce serveur. Dans ce second cas, les contacts sont prévenus une fois : la 0.3.4 a pu les écrire là
+    faute de partage.
 * Serveur arrêté à l'heure prévue : la sauvegarde se fait à son retour. Un échec prévient les contacts (*Sauvegarde
   en échec*), avec un rappel par jour tant qu'il dure, et se voit dans `/api/monitoring`.
 * La rotation ne supprime que les fichiers de **ce** serveur : plusieurs peuvent partager un dossier.
@@ -1254,9 +1264,12 @@ actuelle est alors **remplacée** et le serveur redémarre seul.
   importer. En ligne de commande :
 
 ```bash
-sudo homeostat-server restore /mnt/nas/homeostat-srv-20270101-010000.hbk
+sudo -u homeostat homeostat-server restore /mnt/nas/homeostat-srv-20270101-010000.hbk
 sudo systemctl restart homeostat-server
 ```
+
+`-u homeostat` : sur un partage NFS, root n'a en général pas accès au dossier (`root_squash`). De même pour
+`sudo -u homeostat homeostat-server backup`.
 
 ### Mise à jour du serveur
 
@@ -1284,6 +1297,8 @@ bloquée, et garde le fichier en place.
   agent plus ancien, l'onglet le dit et rien n'est envoyé.
 * **0.3.1** : les corrections de conteneurs, d'apt et de Windows Update sont dans l'agent, le mettre à jour aussi.
 * **0.3.2** : un job perdu n'est détecté qu'avec un serveur et un agent 0.3.2.
+* **0.3.4** : l'adresse de secours (IP) demande un agent 0.3.4.
+* **0.3.5** et suivantes : rien à faire sur les agents 0.3.4, sauf mention dans `CHANGELOG.md`.
 
 ### Dépannage
 
@@ -1308,8 +1323,9 @@ bloquée, et garde le fichier en place.
 | Mot de passe admin perdu | `homeostat-server reset-password admin` |
 | Code de double authentification toujours refusé | Heure du serveur ou du téléphone décalée de plus de 30 s (`timedatectl`). Téléphone perdu : code de secours, ou `homeostat-server reset-mfa admin` |
 | Sauvegarde : `Read-only file system` | Dossier hors de ceux ouverts au service, ou volume Docker pas monté : voir *Sauvegarde* |
-| Sauvegarde : `Permission denied` | `chown homeostat:homeostat <dossier>` (Docker : `7272:7272`) |
-| Sauvegarde : `partage non monté, ou dossier vidé` | Monter le partage (`findmnt <dossier>`). Disque remplacé : enregistrer de nouveau les réglages |
+| Sauvegarde : `accès refusé`, `Permission denied` | `chown homeostat:homeostat <dossier>` (Docker : `7272:7272`). En ligne de commande sur un partage NFS : `sudo -u homeostat homeostat-server …` |
+| Sauvegarde : `partage non monté, ou dossier vidé` | Monter le partage (`findmnt -T <dossier>`). Disque remplacé : enregistrer de nouveau les réglages |
+| Sauvegarde : `ce n'est pas le dossier déjà utilisé` | Un partage est monté, mais ce n'est pas celui d'avant, ou il a été vidé. Si c'est le bon : enregistrer de nouveau les réglages |
 | 0.3.4 : le service ne démarre plus, `restauration de la sauvegarde … Permission denied` | Reste d'un `restore` refusé : `sudo rm -rf /var/lib/homeostat/restore`, puis redémarrer le service. Corrigé en 0.3.5 |
 | Host joint par l'IP au lieu du nom | Le nom ne se résout pas depuis cette machine ; l'agent y revient seul quand il répond |
 

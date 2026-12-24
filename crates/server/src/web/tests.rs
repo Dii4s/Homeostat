@@ -781,7 +781,25 @@ async fn backup_refuses_an_unmounted_share() {
             .await
             .unwrap();
     };
+    let told = || {
+        let t = app.st.notices.titles();
+        t.iter().filter(|t| t.contains("disque du serveur")).count()
+    };
+    assert_eq!(told(), 0);
     forget().await;
+    assert_eq!(run().await.0, 200);
+    assert_eq!(told(), 1, "sur le disque du serveur : signalé");
+    assert_eq!(run().await.0, 200);
+    assert_eq!(told(), 1, "une seule fois");
+    // Dernière sauvegarde effacée, mais une autre de ce serveur est là.
+    forget().await;
+    let (_, l) = app.get(&a, "/backups").await;
+    let last = l["state"]["last_file"].as_str().unwrap();
+    std::fs::rename(
+        nas.join(last),
+        nas.join("homeostat-patch.lan-20200101-000000.hbk"),
+    )
+    .unwrap();
     assert_eq!(run().await.0, 200);
     forget().await;
     std::fs::rename(&nas, &away).unwrap();

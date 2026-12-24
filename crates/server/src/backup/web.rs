@@ -39,19 +39,6 @@ fn bad(e: anyhow::Error) -> ApiError {
     ApiError::bad(format!("{e:#}"))
 }
 
-#[cfg(unix)]
-fn same_disk(a: &std::path::Path, b: &std::path::Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    match (a.metadata(), b.metadata()) {
-        (Ok(a), Ok(b)) => a.dev() == b.dev(),
-        _ => false,
-    }
-}
-#[cfg(not(unix))]
-fn same_disk(a: &std::path::Path, b: &std::path::Path) -> bool {
-    a.starts_with(b)
-}
-
 pub async fn list(State(st): State<Shared>, u: CurrentUser) -> ApiResult<Json<Value>> {
     u.need_admin()?;
     let d = dir(&st).await?;
@@ -60,9 +47,9 @@ pub async fn list(State(st): State<Shared>, u: CurrentUser) -> ApiResult<Json<Va
     let files = on_disk(move || {
         let gone = id
             .filter(|id| super::missing(&d, id))
-            .map(|_| super::not_mounted(&d));
+            .map(|_| super::not_ours(&d, &data));
         // Le dossier par défaut est créé à la première sauvegarde.
-        let same = !d.exists() || same_disk(&d, &data);
+        let same = !d.exists() || super::on_server_disk(&d, &data);
         (super::list(&d), same, gone)
     })
     .await;
@@ -128,14 +115,14 @@ pub async fn configure(
             return Err(ApiError::bad("ce dossier est réservé au serveur"));
         }
         let id = super::folder_id(&st.db, d).await?;
-        let (d, accept) = (d.clone(), r.accept_dir);
+        let (d, data, accept) = (d.clone(), st.cfg.server.data_dir.clone(), r.accept_dir);
         let known = on_disk(move || {
             let gone = id.as_ref().is_some_and(|id| super::missing(&d, id));
             if gone && !accept {
-                return Err(ApiError::conflict(format!(
-                    "{} ne contient plus le fichier témoin de Homeostat : le partage n'est sans doute pas monté.",
-                    d.display()
-                )));
+                return Err(ApiError::conflict(match super::on_server_disk(&d, &data) || !d.exists() {
+                    true => format!("{} ne contient plus le fichier témoin de Homeostat : le partage n'est sans doute pas monté.", d.display()),
+                    false => format!("{} n'est pas le dossier déjà utilisé : un autre disque ou partage est monté là, ou il a été vidé.", d.display()),
+                }));
             }
             super::check_dir(&d).map_err(bad)?;
             Ok(id.is_some() && !gone)
@@ -167,7 +154,13 @@ pub async fn configure(
     if let Some(d) = s.dir.clone().filter(|_| new_folder) {
         let to = d.clone();
         let id = on_disk(move || super::mark(&to)).await?.map_err(bad)?;
-        super::save_folder(&st.db, &d, id).await?;
+        let f = super::Folder {
+            dir: d,
+            id,
+            // L'interface affiche déjà où se trouve le dossier.
+            tell_local: false,
+        };
+        super::save_folder(&st.db, &f).await?;
     }
     let old = super::settings(&st.db).await?;
     db::set_setting(&st.db, super::CONFIG_KEY, &json!(s).to_string()).await?;

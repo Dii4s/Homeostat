@@ -145,15 +145,16 @@ async fn main() -> anyhow::Result<()> {
                 }
             };
             let pki = pki::Pki::load_or_create(&cfg.pki_dir(), &issued_sans(&cfg))?;
+            let ca = backup::ca_id(&pki.ca_fingerprint);
             let (dir, folder_id) = match output {
                 Some(d) => (std::path::absolute(d)?, None),
-                None => backup::target(&db, &cfg, &s).await?,
+                None => backup::target(&db, &cfg, &s, &ca).await?,
             };
             // Dossiers que cette commande va créer : à rendre au service, eux aussi.
             let created = dir.ancestors().take_while(|d| !d.exists()).last();
             let created = created.map(Path::to_path_buf);
             let job = backup::Job {
-                ca: backup::ca_id(&pki.ca_fingerprint),
+                ca,
                 cfg_path: cli.config,
                 dir: dir.clone(),
                 folder_id,
