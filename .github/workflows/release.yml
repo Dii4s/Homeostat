@@ -2,8 +2,10 @@ name: Release
 
 # Une version est publiée :
 # - automatiquement après une CI verte sur main, si la version de Cargo.toml n'a pas
-#   encore de tag (le job « tag » crée v<version>) ;
+#   encore de tag ;
 # - ou par un tag v* poussé à la main.
+# Ordre : construction, essai de l'exe sous Windows, puis seulement tag et Release.
+# Un exe qui ne démarre pas ne laisse donc ni tag ni Release.
 # La description vient de CHANGELOG.md. Le job « notes » la remet aussi à jour sur les
 # Releases déjà publiées : corriger CHANGELOG.md suffit.
 on:
@@ -22,7 +24,7 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  tag:
+  version:
     if: github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'
     runs-on: ubuntu-24.04
     outputs:
@@ -32,7 +34,7 @@ jobs:
         with:
           ref: ${{ github.event.workflow_run.head_sha }}
       - id: t
-        name: Tag v<version> s'il n'existe pas
+        name: v<version> est-elle à publier ?
         run: |
           V=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           [ -n "$V" ] || { echo "version introuvable dans Cargo.toml"; exit 1; }
@@ -40,24 +42,19 @@ jobs:
             echo "v$V existe déjà : rien à publier"
             exit 0
           fi
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git tag -a "v$V" -m "v$V"
-          git push origin "v$V"
           echo "tag=v$V" >> "$GITHUB_OUTPUT"
 
   packages:
-    needs: tag
-    # Tag poussé à la main ou lancement manuel : le job « tag » est sauté.
-    if: always() && needs.tag.result != 'failure' && (github.event_name != 'workflow_run' || needs.tag.outputs.tag != '')
+    needs: version
+    # Tag poussé à la main ou lancement manuel : le job « version » est sauté.
+    if: always() && needs.version.result != 'failure' && (github.event_name != 'workflow_run' || needs.version.outputs.tag != '')
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.tag.outputs.tag || github.ref }}
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-pc-windows-gnu
+          ref: ${{ github.event.workflow_run.head_sha || github.ref }}
+      - name: Rust (version de rust-toolchain.toml)
+        run: rustup toolchain install && rustc -V
       - uses: Swatinem/rust-cache@v2
       - name: Outils
         run: |
@@ -74,16 +71,58 @@ jobs:
         with:
           name: homeostat-dist
           path: dist/
+
+  # Le fichier publié lui-même, lancé sous Windows. Le parcours complet (installation,
+  # mise à jour, retour en arrière) est dans ci.yml.
+  windows:
+    needs: packages
+    if: always() && needs.packages.result == 'success'
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: homeostat-dist
+          path: dist
+      - name: L'agent Windows démarre
+        shell: powershell
+        run: |
+          $exe = 'dist\agents\homeostat-agent-windows-amd64.exe'
+          foreach ($i in 1..3) {
+            $out = (& $exe --version) -join ' '
+            Write-Host "$out (code $LASTEXITCODE)"
+            if ($LASTEXITCODE -ne 0 -or $out -notmatch '^homeostat-agent \d') { exit 1 }
+          }
+          & $exe status
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+  publish:
+    needs: [version, packages, windows]
+    if: always() && needs.windows.result == 'success' && (needs.version.outputs.tag != '' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-24.04
+    env:
+      TAG: ${{ needs.version.outputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.ref }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: homeostat-dist
+          path: dist
       - name: Description
-        if: needs.tag.outputs.tag != '' || startsWith(github.ref, 'refs/tags/v')
-        env:
-          TAG: ${{ needs.tag.outputs.tag || github.ref_name }}
         run: sh packaging/release-notes.sh "$TAG" > "$RUNNER_TEMP/notes.md"
+      - name: Tag
+        if: needs.version.outputs.tag != ''
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$TAG" -m "$TAG"
+          git push origin "$TAG"
       - name: Publication GitHub Release
-        if: needs.tag.outputs.tag != '' || startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ needs.tag.outputs.tag || github.ref_name }}
+          tag_name: ${{ env.TAG }}
           body_path: ${{ runner.temp }}/notes.md
           files: |
             dist/*.deb
@@ -93,8 +132,8 @@ jobs:
             dist/SHA256SUMS
 
   notes:
-    needs: [tag, packages]
-    if: always() && needs.tag.result == 'success' && needs.packages.result != 'failure'
+    needs: [version, publish]
+    if: always() && needs.version.result == 'success' && needs.publish.result != 'failure'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4

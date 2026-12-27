@@ -1,0 +1,183 @@
+﻿# =============================================================================
+#  Essai réel de l'agent et de install-agent.ps1 sous Windows (PowerShell 5.1, administrateur).
+#  Lancé par la CI sur windows-latest ; MACHINE JETABLE UNIQUEMENT : installe, casse et
+#  désinstalle le service HomeostatAgent.
+#    -Agent      exe à essayer
+#    -ServerExe  serveur compilé pour Windows (pour l'essai seulement)
+#    -Previous   exe d'une version publiée, pour essayer la mise à jour (facultatif)
+# =============================================================================
+param(
+    [Parameter(Mandatory)] [string] $Agent,
+    [Parameter(Mandatory)] [string] $ServerExe,
+    [string] $Previous
+)
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+$exe = Join-Path $env:ProgramFiles 'Homeostat\homeostat-agent.exe'
+if (Get-Service HomeostatAgent -ErrorAction SilentlyContinue) { throw 'Un agent est déjà installé ici : essai refusé.' }
+
+function Step([string] $t) { Write-Host "`n== $t" -ForegroundColor Cyan }
+function Check([bool] $ok, [string] $what) {
+    if (-not $ok) { throw "ÉCHEC : $what" }
+    Write-Host "  ok  $what"
+}
+function Hash([string] $p) { (Get-FileHash $p -Algorithm SHA256).Hash }
+function Running { (Get-Service HomeostatAgent -ErrorAction SilentlyContinue).Status -eq 'Running' }
+
+Step "L'exe démarre (3 fois)"
+$version = ''
+foreach ($i in 1..3) {
+    $version = (& $Agent --version) -join ' '
+    Check ($LASTEXITCODE -eq 0 -and $version -match '^homeostat-agent \d') "--version : « $version », code $LASTEXITCODE"
+}
+$version = $version.Split(' ')[1]
+
+# --- Serveur local ------------------------------------------------------------
+$work = Join-Path $env:TEMP ('homeostat-essai-' + [guid]::NewGuid().ToString('N'))
+$served = Join-Path $work 'agents\homeostat-agent-windows-amd64.exe'
+New-Item -ItemType Directory -Force "$work\data", "$work\log", "$work\agents" | Out-Null
+$env:HOMEOSTAT_CONFIG = "$work\absent.toml"
+$env:HOMEOSTAT_SERVER__DATA_DIR = "$work\data"
+$env:HOMEOSTAT_SERVER__DOWNLOADS_DIR = "$work\agents"
+$env:HOMEOSTAT_SERVER__PUBLIC_HOST = 'localhost'
+$env:HOMEOSTAT_SERVER__WEB_LISTEN = '127.0.0.1:7272'
+$env:HOMEOSTAT_LOG__DIR = "$work\log"
+$env:HOMEOSTAT_WEB__TLS = 'off'
+$server = Start-Process $ServerExe run -PassThru -NoNewWindow -RedirectStandardOutput "$work\out.txt" -RedirectStandardError "$work\err.txt"
+$null = $server.Handle
+
+$api = 'http://127.0.0.1:7272/api'
+function Api([string] $method, [string] $path, $body) {
+    $a = @{ Method = $method; Uri = "$api$path"; WebSession = $script:web; Headers = @{ 'X-CSRF-Token' = $script:csrf }; UseBasicParsing = $true }
+    if ($body) { $a.Body = [Text.Encoding]::UTF8.GetBytes(($body | ConvertTo-Json)); $a.ContentType = 'application/json' }
+    Invoke-RestMethod @a
+}
+function Login([string] $password) {
+    $script:csrf = ''
+    $script:web = New-Object Microsoft.PowerShell.Commands.WebRequestSession
+    $script:csrf = (Api POST '/auth/login' @{ username = 'admin'; password = $password }).csrf
+}
+# Attend que le host soit en ligne avec la version voulue.
+function Wait-Online([string] $id, [string] $v) {
+    foreach ($i in 1..60) {
+        $h = (Api GET "/hosts/$id").host
+        if ($h.status -eq 'online' -and $h.agent_version -eq $v) { return $true }
+        Start-Sleep 1
+    }
+    Write-Host "  état : $($h.status), version $($h.agent_version)"
+    return $false
+}
+# Lance la commande affichée par l'interface, dans un nouveau PowerShell, comme un administrateur.
+function Install([string] $command) {
+    # Message sur une seule ligne : PowerShell coupe les erreurs à la largeur de la console.
+    Set-Content "$work\cmd.ps1" "try { $command } catch { Write-Output `$_.Exception.Message; exit 1 }" -Encoding UTF8
+    $ErrorActionPreference = 'Continue'
+    $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$work\cmd.ps1" 2>&1 | ForEach-Object { "$_" }
+    $code = $LASTEXITCODE
+    $out | ForEach-Object { Write-Host "  | $_" }
+    return @{ ok = ($code -eq 0); text = ($out -join ' ') -replace '\s+', ' ' }
+}
+# Après un échec : même exe, service démarré, aucun reste.
+function Check-Kept([string] $hash, [string] $id, [string] $v) {
+    Check ((Hash $exe) -eq $hash) "l'ancien exe est en place"
+    Check (Running) 'son service tourne'
+    Check (@(Get-ChildItem (Split-Path $exe)).Count -eq 1) 'aucun fichier de travail ne reste'
+    Check (Wait-Online $id $v) "le host est en ligne en $v"
+}
+
+try {
+    foreach ($i in 1..60) {
+        try { Invoke-RestMethod 'http://127.0.0.1:7272/healthz' -UseBasicParsing | Out-Null; break } catch { Start-Sleep 1 }
+    }
+    $first = (Get-Content "$work\data\initial-admin-password" -Raw).Trim()
+    Login $first
+    $password = 'Essai-' + [guid]::NewGuid().ToString('N')
+    Api POST '/me/password' @{ current = $first; new = $password } | Out-Null
+    Login $password
+    $r = Api POST '/hosts' @{ name = 'essai-windows'; os = 'windows' }
+    $id = $r.host.id
+    $command = $r.enroll.commands[0].windows
+
+    Step 'Exe défectueux sur une machine sans agent'
+    Set-Content $served 'ceci n''est pas un programme'
+    $r = Install $command
+    Check (-not $r.ok) "l'installation échoue"
+    Check ($r.text -match 'pas sur cette machine') 'le message donne la raison'
+    Check (-not (Test-Path $exe)) 'rien n''est installé'
+
+    $start = $version
+    if ($Previous) {
+        Copy-Item -Force $Previous $served
+        $start = ((& $Previous --version) -join ' ').Split(' ')[1]
+    } else { Copy-Item -Force $Agent $served }
+
+    Step "Première installation ($start)"
+    $r = Install $command
+    Check $r.ok "l'installation réussit"
+    Check (Running) 'le service tourne'
+    Check (Wait-Online $id $start) "le host est en ligne en $start"
+    $hash = Hash $exe
+
+    Step 'Mise à jour avec un exe illisible'
+    Set-Content $served 'ceci n''est pas un programme'
+    $r = Install $command
+    Check (-not $r.ok) "l'installation échoue"
+    Check-Kept $hash $id $start
+
+    Step 'Mise à jour avec un exe qui s''arrête sur une erreur'
+    Add-Type -OutputType ConsoleApplication -OutputAssembly "$work\plante.exe" -TypeDefinition 'class P { static int Main(string[] a) { return -1073741819; } }'
+    Copy-Item -Force "$work\plante.exe" $served
+    $r = Install $command
+    Check (-not $r.ok) "l'installation échoue"
+    Check ($r.text -match '0xC0000005') 'le code d''erreur est affiché'
+    Check-Kept $hash $id $start
+
+    Step 'Mise à jour avec un exe qui répond, mais dont le service ne démarre pas'
+    Add-Type -OutputType ConsoleApplication -OutputAssembly "$work\creux.exe" -TypeDefinition 'class Q { static int Main(string[] a) { if (a.Length > 0 && a[0] == "--version") System.Console.WriteLine("homeostat-agent 9.9.9"); return 0; } }'
+    Copy-Item -Force "$work\creux.exe" $served
+    $r = Install $command
+    Check (-not $r.ok) "l'installation échoue"
+    Check ($r.text -match 'ancien agent a .t. remis en place') 'le message le dit'
+    Check-Kept $hash $id $start
+
+    Step "Mise à jour vers la $version avec un jeton refusé"
+    Copy-Item -Force $Agent $served
+    $token = [regex]::Match($command, "-Token '([^']+)'").Groups[1].Value
+    $r = Install $command.Replace($token, 'jeton-invalide')
+    Check (-not $r.ok) "l'installation échoue"
+    Check-Kept $hash $id $start
+
+    Step "Mise à jour vers la $version"
+    $r = Install $command
+    Check $r.ok "l'installation réussit"
+    Check ((Hash $exe) -eq (Hash $Agent)) 'le nouvel exe est en place'
+    Check (@(Get-ChildItem (Split-Path $exe)).Count -eq 1) 'aucun fichier de travail ne reste'
+    Check (Running) 'le service tourne'
+    Check (Wait-Online $id $version) "le host est en ligne en $version"
+
+    Step 'Inventaire (indicatif : dépend de Windows Update sur la machine)'
+    foreach ($i in 1..90) {
+        $h = (Api GET "/hosts/$id").host
+        if ($h.last_inventory_at) { break }
+        Start-Sleep 2
+    }
+    if ($h.last_inventory_at) {
+        Write-Host "  $($h.os_name) $($h.os_version) : $($h.package_count) applications, $($h.pending_updates) MAJ"
+        Write-Host "  avertissements : $($h.warnings) $($h.update_error)"
+    } else { Write-Host '  pas encore reçu après 3 minutes' }
+
+    Step 'Désinstallation'
+    . (Join-Path $PSScriptRoot '..\scripts\install-agent.ps1')
+    Uninstall-HomeostatAgent
+    Check (-not (Get-Service HomeostatAgent -ErrorAction SilentlyContinue)) 'le service est supprimé'
+    Check (-not (Test-Path $exe)) 'l''exe est supprimé'
+    Write-Host "`nTout est bon." -ForegroundColor Green
+} catch {
+    Write-Host "`n$_" -ForegroundColor Red
+    foreach ($f in @("$work\out.txt", "$work\err.txt") + @(Get-ChildItem "$env:ProgramData\Homeostat\logs" -ErrorAction SilentlyContinue | ForEach-Object FullName)) {
+        Write-Host "--- $f"; Get-Content $f -Tail 25 -Encoding UTF8 -ErrorAction SilentlyContinue
+    }
+    exit 1
+} finally {
+    if (-not $server.HasExited) { $server.Kill() }
+}

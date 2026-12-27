@@ -3,7 +3,18 @@
 Ce fichier alimente la description des Releases GitHub : une section par version, la plus récente en haut.
 La CI refuse une version sans section.
 
+## À venir
+
+Corrections uniquement, issues du passage en production de la 0.3.6.
+
+- Agent Windows 0.3.6 inutilisable : il plantait dès le démarrage (`0xC0000005`). Son code n'avait pas changé, mais il avait été compilé par une version de Rust plus récente. La version de Rust est maintenant fixée, et une version n'est publiée que si son agent démarre sous Windows.
+- Installateur Windows : le nouvel agent est essayé avant de toucher à celui en place. Si l'installation échoue, l'ancien agent est remis et son service relancé.
+
+**Mise à niveau** : mettre à jour le serveur, puis relancer la commande d'installation sur les machines Windows. Les agents Debian peuvent rester en 0.3.6.
+
 ## 0.3.6
+
+> **Ne pas installer l'agent Windows de cette version** : il plante au démarrage. Le serveur et l'agent Debian ne sont pas touchés.
 
 Corrections uniquement, issues des essais de la 0.3.5.
 

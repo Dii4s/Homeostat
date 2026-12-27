@@ -1,0 +1,8 @@
+# Version de Rust fixée : elle ne change que par un commit, jamais entre deux Releases.
+# L'agent Windows 0.3.6, compilé par Rust 1.101.0 (cible windows-gnu), plante au démarrage
+# (0xC0000005 au premier accès au stockage local des threads). Pour changer de version : la
+# modifier ici et dans le Dockerfile, puis laisser la CI lancer l'agent sous Windows.
+[toolchain]
+channel = "1.100.1"
+components = ["clippy", "rustfmt"]
+targets = ["x86_64-pc-windows-gnu"]

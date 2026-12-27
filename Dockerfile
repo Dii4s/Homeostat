@@ -4,7 +4,10 @@
 #  Contient le serveur + les agents (Debian .deb amd64 et Windows .exe) servis
 #  aux machines lors de l'enrôlement.
 # =============================================================================
-FROM rust:1-bookworm AS build
+# Même version que rust-toolchain.toml (vérifié par la CI).
+FROM rust:1.100.1-bookworm AS build
+# Celle de l'image suffit : pas de clippy ni rustfmt à télécharger.
+ENV RUSTUP_TOOLCHAIN=1.100.1
 RUN apt-get update && apt-get install -y --no-install-recommends mingw-w64 dpkg-dev && rm -rf /var/lib/apt/lists/* \
  && rustup target add x86_64-pc-windows-gnu \
  && cargo install cargo-deb --locked --version ^2

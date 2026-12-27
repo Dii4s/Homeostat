@@ -160,9 +160,11 @@ homeostat/
 │   ├── server.toml.example       # configuration commentée (installée en /etc/homeostat/server.toml)
 │   ├── debian/                   # unités systemd + scripts mainteneur (postinst…)
 │   ├── scripts/                  # install-agent.sh / install-agent.ps1 (servis par le serveur)
+│   ├── tests/                    # essai réel de l'agent sous Windows (CI)
 │   ├── zabbix/                   # modèles 7.0 et 8.0, produits par generate.py
 │   └── build-release.sh          # construit dist/ (debs + agents)
 ├── Dockerfile, docker-compose.yml
+├── rust-toolchain.toml          # version de Rust fixée
 ├── README.md, CHANGELOG.md       # installation ; notes de version, reprises dans les Releases
 ├── .github/workflows/            # ci.yml (tests, clippy, cross Windows), release.yml (debs, GitHub Release)
 └── docs/TECHNIQUE.md             # ce document
@@ -1187,8 +1189,11 @@ lancer `enroll` sur chaque machine.
 
 ## 18. Build, CI et releases
 
-Prérequis : Rust stable (≥ 1.94), `rustup target add x86_64-pc-windows-gnu`, `mingw-w64`,
-`cargo install cargo-deb`.
+Prérequis : `rustup`, `mingw-w64`, `cargo install cargo-deb`. La version de Rust est **fixée** par
+`rust-toolchain.toml` (`rustup` l'installe tout seul, cible Windows comprise) et répétée dans le
+`Dockerfile` ; la CI refuse deux versions différentes. Elle ne change que par un commit : la 0.3.6,
+compilée par un Rust 1.101.0 arrivé entre deux Releases, a donné un agent Windows qui plante au
+démarrage.
 
 ```bash
 cargo test --workspace                     # tests unitaires (parseurs apt/winget, créneaux, rôles…)
@@ -1204,9 +1209,13 @@ GitHub Actions :
   scripts, et **test réel sous systemd** (runner Ubuntu, root) : un patch lancé dans son unité,
   processus « agent » tué en plein postinst, reprise → paquet installé, sortie complète, vrai code
   de sortie (succès puis échec de postinst).
-* **release.yml** : après une CI verte sur `main`, crée le tag `v<version>` (version de
-  `Cargo.toml`) s'il n'existe pas encore — ou se lance sur un tag `v*` poussé à la main —, puis
-  `build-release.sh` et publication d'une **GitHub Release** (debs,
+  **Essai réel sous Windows** (`windows-latest`, `packaging/tests/agent-windows.ps1`) : serveur local,
+  commande d'installation de l'interface, mise à jour depuis une version publiée, et quatre échecs
+  provoqués (exe illisible, exe qui plante, service qui ne démarre pas, jeton refusé) après lesquels
+  l'ancien agent doit tourner. Ce script installe et désinstalle le service : machine jetable uniquement.
+* **release.yml** : après une CI verte sur `main`, si la version de `Cargo.toml` n'a pas encore de tag
+  (ou sur un tag `v*` poussé à la main) : `build-release.sh`, puis l'exe obtenu est lancé sous Windows,
+  puis seulement tag `v<version>` et publication d'une **GitHub Release** (debs,
   exe Windows, binaire Linux, `install-agent.ps1`, sommes SHA-256). Visibilité de la Release =
   celle du dépôt (privé). **Aucune image n'est publiée sur un registre** : l'image Docker est
   construite localement (`docker compose up -d --build`, tag `homeostat:local`).
@@ -1290,7 +1299,9 @@ bloquée, et garde le fichier en place.
   > redémarre le service, le tube se ferme et dpkg est tué en pleine configuration (machine à
   > réparer). Installer d'abord la 0.1.1 avec `apt install` / `dpkg -i`, puis patcher.
 * **Windows** : relancer la commande d'installation (ou `install-agent.ps1`) ; la configuration et le
-  certificat sont conservés.
+  certificat sont conservés. Le nouvel exe est d'abord essayé (`--version`) à côté de l'ancien, sans
+  arrêter le service. Si la suite échoue (jeton expiré, service qui ne démarre pas…), l'ancien exe est
+  remis et son service relancé.
 * **0.2.0** : l'ordre serveur / agents n'a pas d'importance. Seul le journal en direct demande des
   agents 0.2.0.
 * **0.3.0** : l'ordre n'a pas d'importance non plus. Les conteneurs demandent des agents 0.3.0 ; sur un
