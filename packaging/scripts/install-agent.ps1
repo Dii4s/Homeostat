@@ -17,7 +17,7 @@ function Test-HomeostatExe([string] $Path) {
         if ($LASTEXITCODE -ne 0) { return ('code {0} (0x{0:X8})' -f $LASTEXITCODE) }
         if ($out -notmatch '^homeostat-agent \d') { return "réponse inattendue : $out" }
         return ''
-    } catch { return $_.Exception.Message }
+    } catch { return $_.Exception.GetBaseException().Message.TrimEnd('.', ' ') }
 }
 
 function Stop-HomeostatService([string] $Name) {

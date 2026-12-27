@@ -57,14 +57,14 @@ function Login([string] $password) {
     $script:web = New-Object Microsoft.PowerShell.Commands.WebRequestSession
     $script:csrf = (Api POST '/auth/login' @{ username = 'admin'; password = $password }).csrf
 }
-# Attend que le host soit en ligne avec la version voulue.
+# Attend un signe de vie du host postérieur à la dernière installation, avec la version voulue.
 function Wait-Online([string] $id, [string] $v) {
-    foreach ($i in 1..60) {
+    foreach ($i in 1..100) {
         $h = (Api GET "/hosts/$id").host
-        if ($h.status -eq 'online' -and $h.agent_version -eq $v) { return $true }
+        if ($h.last_seen -and [DateTimeOffset]::Parse($h.last_seen) -gt $script:since -and $h.agent_version -eq $v) { return $true }
         Start-Sleep 1
     }
-    Write-Host "  état : $($h.status), version $($h.agent_version)"
+    Write-Host "  vu le $($h.last_seen), installation finie le $($script:since.ToString('o')), version $($h.agent_version)"
     return $false
 }
 # Lance la commande affichée par l'interface, dans un nouveau PowerShell, comme un administrateur.
@@ -74,6 +74,7 @@ function Install([string] $command) {
     $ErrorActionPreference = 'Continue'
     $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$work\cmd.ps1" 2>&1 | ForEach-Object { "$_" }
     $code = $LASTEXITCODE
+    $script:since = [DateTimeOffset]::UtcNow
     $out | ForEach-Object { Write-Host "  | $_" }
     return @{ ok = ($code -eq 0); text = ($out -join ' ') -replace '\s+', ' ' }
 }
