@@ -1,0 +1,27 @@
+name: Image Docker
+
+# L'image se construit chez l'utilisateur, jamais ici : ce qui la concerne est donc essayé à
+# chaque changement.
+on:
+  push:
+    branches: [main]
+    paths: [Dockerfile, .dockerignore, .cargo/**, rust-toolchain.toml, packaging/build-agents.sh, .github/workflows/docker.yml]
+  workflow_dispatch:
+
+jobs:
+  image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Construction
+        run: docker build -t homeostat:essai .
+      - name: Le serveur démarre et a tous les agents
+        run: |
+          docker run -d --name essai -e HOMEOSTAT_SERVER__PUBLIC_HOST=localhost homeostat:essai
+          for i in $(seq 30); do docker exec essai homeostat-server healthcheck && break; sleep 1; done
+          docker exec essai homeostat-server healthcheck
+          for f in homeostat-agent_{amd64,arm64}.deb homeostat-agent-linux-{amd64,arm64} homeostat-agent-windows-amd64.exe; do
+            docker exec essai test -s "/usr/share/homeostat/agents/$f" && echo "ok $f"
+          done
+          docker exec essai /usr/share/homeostat/agents/homeostat-agent-linux-amd64 --version

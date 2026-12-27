@@ -169,7 +169,7 @@ homeostat/
 ├── Dockerfile, docker-compose.yml
 ├── rust-toolchain.toml          # version de Rust fixée
 ├── README.md, CHANGELOG.md       # installation ; notes de version, reprises dans les Releases
-├── .github/workflows/            # ci.yml (tests, clippy, cross Windows), release.yml (debs, GitHub Release)
+├── .github/workflows/            # ci.yml (tests, clippy, cross Windows), docker.yml (image, non publiée), release.yml (debs, GitHub Release)
 └── docs/TECHNIQUE.md             # ce document
 ```
 
@@ -1333,6 +1333,8 @@ GitHub Actions :
   **Essai réel sous Linux** (`packaging/tests/agent-linux.sh`, runners amd64 et **arm64** avec systemd) : serveur sans
   agent pour l'architecture, commande d'installation de l'interface, inventaire, scan, patch, redémarrage du service,
   réinstallation, binaire seul. Machine jetable uniquement, là aussi.
+* **docker.yml** (quand le Dockerfile ou les agents changent) : construit l'image, sans la publier, et vérifie que le
+  serveur démarre avec tous les agents.
 * **release.yml** : après une CI verte sur `main`, si la version de `Cargo.toml` n'a pas encore de tag
   (ou sur un tag `v*` poussé à la main) : `build-release.sh`, puis l'exe obtenu est lancé sous Windows et les agents
   Linux sont installés sur Debian 12 et 13, en amd64 et arm64, puis seulement tag `v<version>` et publication d'une **GitHub Release** (debs,
