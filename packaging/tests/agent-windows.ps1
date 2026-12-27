@@ -156,6 +156,16 @@ try {
     Check (Running) 'le service tourne'
     Check (Wait-Online $id $version) "le host est en ligne en $version"
 
+    Step 'Réparation : exe en place qui plante, service arrêté (cas laissé par la 0.3.6)'
+    Stop-Service HomeostatAgent -Force
+    Start-Sleep 2
+    Copy-Item -Force "$work\plante.exe" $exe
+    $r = Install $command
+    Check $r.ok "l'installation réussit"
+    Check ((Hash $exe) -eq (Hash $Agent)) 'le nouvel exe est en place'
+    Check (Running) 'le service tourne'
+    Check (Wait-Online $id $version) "le host est en ligne en $version"
+
     Step 'Inventaire (indicatif : dépend de Windows Update sur la machine)'
     foreach ($i in 1..90) {
         $h = (Api GET "/hosts/$id").host
