@@ -52,7 +52,7 @@ Homeostat centralise l'**inventaire logiciel** et l'**application des mises à j
 | Journaux | stdout + fichiers à rotation quotidienne (serveur et agents), audit en base, sortie complète de chaque job |
 | Notifications | E-mail (SMTP), Discord, Telegram, ntfy, Gotify et webhook JSON (Slack, Mattermost, Teams Workflows, n8n…), avec choix des événements par contact |
 | Supervision | Modèles **Zabbix** 7.0 LTS et 8.0, pour un serveur natif ou en conteneur |
-| Intégrations | **GitHub** : versions publiées et pas encore dans apt, signalées sans rien installer |
+| Intégrations | **GitHub** : versions publiées et pas encore dans apt, signalées sans rien installer. **Portainer** : mise à jour des stacks qu'il a déployées depuis Git |
 
 **Ce que Homeostat n'est pas** : un miroir de paquets (les agents téléchargent depuis leurs
 sources habituelles : dépôts Debian, Windows Update/WSUS, winget), ni un outil de déploiement
@@ -141,7 +141,7 @@ homeostat/
 │   │       ├── notify.rs         # événements, webhook de server.toml
 │   │       ├── contacts.rs       # contacts : e-mail, Discord, Telegram, ntfy, Gotify, webhook
 │   │       ├── monitoring.rs     # /api/monitoring et modèles Zabbix
-│   │       ├── integrations/     # services interrogés par le serveur : github.rs
+│   │       ├── integrations/     # services interrogés par le serveur : github.rs, portainer/
 │   │       ├── logging.rs        # tracing stdout + fichiers à rotation
 │   │       └── web/              # API REST UI : auth.rs (local/LDAP/OIDC), mfa.rs, api.rs, console.rs, users.rs
 │   └── agent/
@@ -183,6 +183,7 @@ homeostat/
 | sortant agents | agent → Internet/WSUS | selon OS | dépôts Debian, Windows Update / WSUS, sources winget, registres d'images Docker |
 | sortant serveur (optionnel) | serveur → IdP / annuaire / contacts | HTTPS / LDAP(S) / SMTP | OIDC, LDAP, notifications |
 | sortant serveur (optionnel) | serveur → `api.github.com` | HTTPS | intégration GitHub, une demande par projet et par jour |
+| sortant serveur (optionnel) | serveur → Portainer | HTTPS (9443 par défaut) | intégration Portainer : relevé toutes les 5 min, redéploiements |
 | supervision (optionnel) | Zabbix → serveur | HTTPS sur 7272 | `GET /api/monitoring` |
 
 Règles de pare-feu minimales : autoriser **7171** depuis les réseaux des agents, **7272** depuis
@@ -847,6 +848,55 @@ paquet pris sur GitHub ne passe pas par la signature du dépôt. Le host garde s
 * **Ignorer cette version** la masque sur tous les hosts jusqu'à la suivante.
 * **Contacts** : `release.available`, une seule fois par version.
 
+### Portainer
+
+Le fichier Compose d'une stack créée dans Portainer reste dans le volume de Portainer : l'agent voit ses conteneurs
+mais ne peut pas les mettre à jour. Le serveur passe donc par l'API de Portainer (essayé avec la CE 2.45.6). Un Portainer
+correspond à un host ; l'agent n'est pas nécessaire pour ses stacks.
+
+**Relier un Portainer** : nom, host, adresse, clé API (*Mon compte → Jetons d'accès*).
+
+* La clé d'un administrateur donne tous les droits sur ce Portainer, donc sur la machine. Un compte ordinaire ne voit que
+  ses stacks, et Portainer peut lui interdire de redéployer celles qui montent des dossiers de l'hôte.
+* Certificat non reconnu : la connexion s'arrête **avant l'envoi de la clé** et l'empreinte est montrée. Une fois
+  acceptée, seul ce certificat est admis ; s'il change, plus rien n'est envoyé jusqu'à une nouvelle confirmation.
+* Changer l'adresse oblige à ressaisir la clé. `http://` est accepté, avec un avertissement : la clé circule en clair.
+
+**Relevé** : stacks et conteneurs toutes les 5 minutes, registres au plus une fois par heure (« Vérifier maintenant » les
+interroge tout de suite), par l'intermédiaire de Portainer et avec ses accès aux registres.
+
+**Jamais redéployés** : une stack arrêtée ou sans conteneur en marche, une stack écrite dans l'éditeur de Portainer et non
+déployée depuis Git, la stack d'Homeostat, et Portainer lui-même (sa nouvelle version est signalée). Une image
+construite sur place n'est comparée à aucun registre. Une stack dont un conteneur **banni** a une nouvelle version attend :
+Portainer télécharge toutes les images d'une stack à la fois.
+
+**Mise à jour** (« Pull and redeploy »), stack par stack dans l'ordre choisi (1 à 99, 99 en dernier ; à réserver au
+reverse proxy) :
+
+1. La stack est relue. Les images en service reçoivent une étiquette `homeostat-precedent/…` : sans elle, Docker 29
+   les supprime dès le téléchargement. Si l'une n'est plus sur la machine, rien n'est lancé.
+2. Portainer relit le **dépôt Git** et recrée **tous** les conteneurs de la stack, même à jour. Une modification du fichier
+   Compose pas encore déployée part donc avec. Les variables de la stack sont renvoyées telles quelles.
+3. Portainer répond avant la fin : Homeostat attend, puis regarde les conteneurs. Mêmes critères que l'agent (7.4) : 15 s sans
+   redémarrage, contrôle de santé.
+4. Échec : les anciennes images sont remises et la stack redéployée sans téléchargement. La version est **Refusée** : plus
+   jamais installée seule, relançable à la main. Un déploiement coupé ne fait pas refuser la version. **Les données d'une
+   base déjà convertie ne reviennent pas en arrière.**
+5. Réussite : l'ancienne image est supprimée, sauf si un autre conteneur l'utilise, même arrêté.
+
+Un conteneur qui passe par le réseau d'un autre (`network_mode: "container:vpn"`) est redéployé après lui, une fois
+son tunnel (`tun…` ou `wg…`) remonté.
+
+**Manuel par défaut**, même si la politique du host est automatique. *Automatique* s'active stack par stack et suit alors le
+mode de la politique du host, si elle met les conteneurs à jour.
+
+**Coupures.** Serveur Homeostat arrêté pendant un redéploiement : au retour, l'état réel est relu, la stack en cours est
+menée à son terme sans être redemandée, les suivantes sont annoncées comme non faites. Un redéploiement en cours ne
+s'abandonne pas. Jobs de l'agent et redéploiements ne se chevauchent pas sur un même host.
+
+**Secrets** : la clé est chiffrée en base. Les variables des stacks ne sont ni enregistrées, ni affichées ; leurs valeurs (4
+caractères ou plus) sont masquées dans les journaux de conteneurs repris en cas d'échec.
+
 ### Supervision Zabbix
 
 **Intégrations → Zabbix** : télécharger le modèle de sa version (7.0 LTS ou 8.0), créer le jeton (affiché
@@ -884,7 +934,7 @@ fichiers, embarqués dans le serveur.
 | **Alertes** | Ouvertes et résolues, avec gravité, durée et auteur de la résolution |
 | **Journaux** | Audit (filtrable) ; journal technique du serveur (admin) |
 | **Utilisateurs** | Comptes : rôle, groupes, activation, réinitialisation, retrait de la double authentification ; comptes LDAP/OIDC provisionnés automatiquement. Groupes d'utilisateurs et leurs droits (5.5) |
-| **Intégrations** | GitHub (jeton, projets suivis et proposés, vérification), Zabbix (modèles, jeton) ; état de chaque service |
+| **Intégrations** | GitHub (jeton, projets suivis et proposés, vérification), Portainer (adresse, clé, certificat), Zabbix (modèles, jeton) ; état de chaque service |
 | **Paramètres** | Sauvegarde et restauration (admin), contacts, canal agents (adresses, empreinte), double authentification imposée, état des fournisseurs d'authentification, agents téléchargeables |
 | **Mon compte** (nom en bas du menu) | Double authentification, codes de secours, mot de passe |
 
@@ -922,7 +972,7 @@ Droits : rubrique et niveau (5.5), « L » lecture, « M » modification, sur le
 | GET/POST | `/groups` · PUT/DELETE `/groups/{id}` | hosts L · M (création et suppression : tout le parc) |
 | GET | `/policies` · GET/PUT/DELETE `/policies/{global\|group\|host}/{id}` | planification L · M |
 | GET | `/jobs?host&status&kind&limit` · `/jobs/{id}` · `/jobs/{id}/live?rev&from` | patchs ou conteneurs L |
-| POST | `/jobs/{id}/cancel` (en attente : annulé ; en cours : abandonné → échec) | patchs ou conteneurs M |
+| POST | `/jobs/{id}/cancel` (en attente : annulé ; en cours : abandonné → échec, sauf redéploiement par Portainer) | patchs ou conteneurs M |
 | GET | `/software?q=` · `/software?name=&source=` | hosts L |
 | GET | `/audit?q&limit` | audit L |
 | GET | `/logs?limit` | admin |
@@ -936,6 +986,11 @@ Droits : rubrique et niveau (5.5), « L » lecture, « M » modification, sur le
 | GET | `/integrations` (projets GitHub : admin seulement) | paramètres L |
 | PUT | `/integrations/github` `{enabled?, token?}` · POST `/integrations/github/test` · POST `/integrations/github/check` | admin |
 | POST | `/integrations/github/projects` `{repo, packages, prereleases}` · PUT/DELETE `…/projects/{id}` · POST `…/projects/{id}/ignore` `{tag}` | admin |
+| POST | `/integrations/portainer/test` `{url, key, fingerprint?, id?}` → version, environnements, ou empreinte à accepter | admin |
+| POST | `/integrations/portainer` `{name, url, key, fingerprint?, host_id, env_id}` · PUT/DELETE `…/{id}` · POST `…/{id}/enable` `{enabled}` | admin |
+| GET | `/hosts/{id}/portainer` (stacks et conteneurs) | conteneurs L |
+| POST | `/portainer/{id}/check` · `/portainer/{id}/update` `{stacks[]}` | conteneurs M |
+| PATCH | `/portainer/{id}/stacks/{stack}` `{auto?, rank?}` | planification M |
 | GET | `/releases?host=` (versions publiées et pas encore dans le dépôt) | hosts L |
 | GET/POST | `/users` · PATCH/DELETE `/users/{id}` · DELETE `/users/{id}/mfa` | comptes L · M |
 | GET | `/user-groups` · POST/PUT/DELETE `/user-groups/{id}` | comptes L · admin |
@@ -1069,9 +1124,11 @@ Fichier `<data_dir>/homeostat.db` (mode WAL, clés étrangères actives). Migrat
 | `contacts` | contacts de notification : moyen et réglages (secrets compris), événements, dernier envoi, dernière erreur |
 | `integrations` | par service : activé, jeton chiffré, dernier contact, dernière erreur, attente demandée |
 | `github_projects` | projets suivis : paquets, dernière version, ETag, prochaine vérification, version ignorée, version annoncée |
+| `portainers` | adresse, clé chiffrée, empreinte acceptée, host et environnement, dernier contact, dernière erreur |
+| `portainer_stacks`, `portainer_images` | stacks : état, raison de ne pas y toucher, automatique, ordre ; dernière empreinte de chaque image dans son registre |
 | `host_bans` | bannissements par host : motif, note, auteur, date |
 | `policies` | politiques (`scope` = global/group/host, `scope_id`), dont `blocked` (catégories bannies) et `autoremove` |
-| `jobs` | file + historique : type (`scan`, `upgrade`, `containers`, `reboot`, `repair`), paramètres JSON, déclencheur, statut, horodatages, échéance `not_after`, sortie, erreur, MAJ appliquées, paquets supprimés, étapes horodatées (`steps`) |
+| `jobs` | file + historique : type (`scan`, `upgrade`, `containers`, `reboot`, `repair`), paramètres JSON, déclencheur, statut, horodatages, échéance `not_after`, sortie, erreur, MAJ appliquées, paquets supprimés, étapes horodatées (`steps`) ; pour Portainer, avancement du redéploiement |
 | `alerts` | alertes ouvertes et résolues : host, type, gravité, message, job, dates, auteur de la résolution |
 | `fleet_daily` | un relevé par jour : hosts, MAJ en attente, dont sécurité (courbe du dashboard) |
 | `audit_log` | piste d'audit |
@@ -1401,6 +1458,7 @@ Limites actuelles :
 * Pas de pré/post-scripts (ex. vider un nœud de cluster avant patch).
 * Pas de fenêtre de maintenance avec heure de fin ni de déploiement par vagues (canary).
 * Conteneurs : Docker Compose sous Debian seulement (ni Swarm, ni Podman, ni Docker Desktop sous Windows).
+* Portainer : stacks Docker Compose déployées depuis Git seulement.
 * LDAP/OIDC configurés par fichier (pas encore depuis l'UI).
 * Pas d'export de rapports (CSV/PDF) ni de métriques Prometheus.
 

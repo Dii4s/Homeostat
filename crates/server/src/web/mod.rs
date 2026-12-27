@@ -8,7 +8,7 @@ pub mod mfa;
 mod tests;
 pub mod users;
 
-use crate::integrations::{self, github};
+use crate::integrations::{self, github, portainer};
 use crate::state::Shared;
 use crate::{addresses, backup, contacts, monitoring, scripts};
 use axum::http::{header, HeaderValue, StatusCode, Uri};
@@ -101,6 +101,23 @@ pub fn router(st: Shared) -> Router {
             post(github::ignore),
         )
         .route("/releases", get(github::releases))
+        .route("/integrations/portainer", post(portainer::create))
+        .route("/integrations/portainer/test", post(portainer::test))
+        .route(
+            "/integrations/portainer/{id}",
+            put(portainer::update).delete(portainer::delete),
+        )
+        .route(
+            "/integrations/portainer/{id}/enable",
+            post(portainer::enable),
+        )
+        .route("/hosts/{id}/portainer", get(portainer::for_host))
+        .route("/portainer/{id}/check", post(portainer::check_now))
+        .route("/portainer/{id}/update", post(portainer::update_stacks))
+        .route(
+            "/portainer/{id}/stacks/{stack}",
+            axum::routing::patch(portainer::update_stack),
+        )
         .route("/monitoring", get(monitoring::status))
         .route(
             "/monitoring/token",

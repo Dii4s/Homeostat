@@ -239,7 +239,7 @@ async fn hosts_for(st: &AppState, u: &CurrentUser) -> sqlx::Result<Vec<HostRow>>
 }
 
 /// Host, si le compte a ce droit dessus.
-async fn host_for(
+pub async fn host_for(
     st: &AppState,
     u: &CurrentUser,
     id: &str,
@@ -1304,8 +1304,8 @@ pub async fn get_job(
     .fetch_optional(&st.db)
     .await?;
     let r = r.ok_or_else(ApiError::not_found)?;
-    let (not_after, removed, os, steps, agent_version): (Option<String>, String, String, String, Option<String>) =
-        sqlx::query_as("SELECT j.not_after, j.removed, h.os, j.steps, h.agent_version FROM jobs j JOIN hosts h ON h.id = j.host_id WHERE j.id = ?")
+    let (not_after, removed, os, steps, agent_version, portainer): (Option<String>, String, String, String, Option<String>, bool) =
+        sqlx::query_as("SELECT j.not_after, j.removed, h.os, j.steps, h.agent_version, j.portainer_id IS NOT NULL FROM jobs j JOIN hosts h ON h.id = j.host_id WHERE j.id = ?")
             .bind(id)
             .fetch_one(&st.db)
             .await?;
@@ -1330,7 +1330,7 @@ pub async fn get_job(
         "trigger": r.5, "requested_by": r.6, "status": r.7, "created_at": r.8, "started_at": r.9, "finished_at": r.10,
         "applied": serde_json::from_str::<Value>(&r.11).unwrap_or(Value::Null), "output": r.12, "error": r.13,
         "not_after": not_after, "removed": serde_json::from_str::<Value>(&removed).unwrap_or(Value::Null), "host_os": os,
-        "steps": serde_json::from_str::<Value>(&steps).unwrap_or(Value::Null), "reboot": reboot, "agent_version": agent_version
+        "steps": serde_json::from_str::<Value>(&steps).unwrap_or(Value::Null), "reboot": reboot, "portainer": portainer, "agent_version": agent_version
     })))
 }
 
@@ -1340,6 +1340,18 @@ pub async fn cancel_job(
     Path(id): Path<i64>,
 ) -> ApiResult<StatusCode> {
     check_job(&st, &u, id, Right::Write).await?;
+    let mine: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM jobs WHERE id = ? AND portainer_id IS NOT NULL AND status = 'running')",
+    )
+    .bind(id)
+    .fetch_one(&st.db)
+    .await?;
+    if mine {
+        // Le serveur mène lui-même ce job à son terme, retour en arrière compris.
+        return Err(ApiError::conflict(
+            "ce redéploiement se termine seul : l'interrompre laisserait la stack à moitié déployée",
+        ));
+    }
     match policy::abandon_job(&st.db, id, &u.username)
         .await?
         .as_deref()

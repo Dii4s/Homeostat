@@ -352,18 +352,19 @@ async fn poll(
             }));
         }
         crate::policy::expire_windows(&st.db, Some(&host.id), chrono::Utc::now()).await?;
-        let rows: Vec<(i64, String, Option<String>)> =
-            sqlx::query_as("SELECT id, params, not_after FROM jobs WHERE host_id = ? AND status = 'queued' ORDER BY id")
-                .bind(&host.id)
-                .fetch_all(&st.db)
-                .await?;
+        let rows: Vec<(i64, String, Option<String>)> = sqlx::query_as(QUEUED)
+            .bind(&host.id)
+            .fetch_all(&st.db)
+            .await?;
         if !rows.is_empty() && !slot.superseded(generation) {
             let mut jobs = Vec::new();
             for (id, params, not_after) in rows {
                 match serde_json::from_str::<JobKind>(&params) {
                     Ok(kind) => {
                         let r = sqlx::query(
-                            "UPDATE jobs SET status = 'sent', sent_at = ? WHERE id = ? AND status = 'queued'",
+                            "UPDATE jobs SET status = 'sent', sent_at = ?1 WHERE id = ?2 AND status = 'queued'
+                               AND (kind = 'scan' OR NOT EXISTS (SELECT 1 FROM jobs p WHERE p.host_id = jobs.host_id
+                                      AND p.portainer_id IS NOT NULL AND p.status = 'running'))",
                         )
                         .bind(db::now())
                         .bind(id)
@@ -549,13 +550,21 @@ pub async fn save_inventory(
     tx.commit().await
 }
 
+/// Jobs à remettre à l'agent. Un redéploiement par Portainer passe à son tour : les jobs
+/// demandés après lui attendent, sauf les scans.
+pub(crate) const QUEUED: &str = "SELECT id, params, not_after FROM jobs j
+     WHERE host_id = ? AND status = 'queued' AND portainer_id IS NULL
+       AND (kind = 'scan' OR NOT EXISTS (SELECT 1 FROM jobs p WHERE p.host_id = j.host_id
+              AND p.portainer_id IS NOT NULL AND (p.status = 'running' OR (p.status = 'queued' AND p.id < j.id))))
+     ORDER BY id";
+
 async fn job_start(
     State(st): State<Shared>,
     host: AgentHost,
     Path(id): Path<i64>,
 ) -> ApiResult<StatusCode> {
     crate::policy::expire_windows(&st.db, Some(&host.id), chrono::Utc::now()).await?;
-    let r = sqlx::query("UPDATE jobs SET status = 'running', started_at = ? WHERE id = ? AND host_id = ? AND status IN ('sent','queued')")
+    let r = sqlx::query("UPDATE jobs SET status = 'running', started_at = ? WHERE id = ? AND host_id = ? AND portainer_id IS NULL AND status IN ('sent','queued')")
         .bind(db::now())
         .bind(id)
         .bind(&host.id)

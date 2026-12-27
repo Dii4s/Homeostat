@@ -451,6 +451,7 @@ async fn run(cfg: Config, cfg_path: PathBuf) -> anyhow::Result<bool> {
     bootstrap_admin(&st).await?;
     scheduler::spawn(st.clone());
     integrations::github::spawn(st.clone());
+    integrations::portainer::spawn(st.clone());
 
     let agent_listener = TcpListener::bind(&cfg.server.agent_listen)
         .await

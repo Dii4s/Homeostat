@@ -2,6 +2,7 @@
 //! désactivé par défaut, réservé aux administrateurs, et une panne n'arrête rien d'autre.
 
 pub mod github;
+pub mod portainer;
 
 use crate::access::{Area, Right};
 use crate::db;
@@ -59,6 +60,7 @@ pub async fn list(State(st): State<Shared>, u: CurrentUser) -> ApiResult<Json<Va
     let last_read = *st.monitoring_read.lock().unwrap();
     Ok(Json(json!({
         "github": github::describe(&st, u.access.admin).await?,
+        "portainer": if u.access.admin { portainer::describe(&st).await? } else { vec![] },
         "zabbix": {
             "enabled": crate::monitoring::enabled(&st).await?,
             "url": format!("{}/api/monitoring", st.cfg.web_url()),

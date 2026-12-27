@@ -3,6 +3,7 @@
 
 use crate::containers;
 use crate::db;
+use crate::integrations::portainer;
 use crate::policy;
 use crate::state::Shared;
 use chrono::{Duration, Utc};
@@ -62,7 +63,7 @@ async fn expire_jobs(st: &Shared) -> anyhow::Result<()> {
     }
     let timeout = db::fmt(now - Duration::minutes(st.cfg.agents.job_timeout_minutes));
     let late: Vec<policy::LostJob> = sqlx::query_as(
-        "SELECT id, host_id, kind FROM jobs WHERE status = 'running' AND started_at < ?",
+        "SELECT id, host_id, kind FROM jobs WHERE status = 'running' AND portainer_id IS NULL AND started_at < ?",
     )
     .bind(&timeout)
     .fetch_all(&st.db)
@@ -107,6 +108,7 @@ async fn evaluate_policies(st: &Shared) -> anyhow::Result<()> {
         match p.mode.as_str() {
             "instant" => {
                 containers::instant(st, &h.id, &h.name, &p).await?;
+                portainer::instant(st, &h.id, &h.name, &p).await?;
                 let pending = policy::relevant_pending(&st.db, &h.id, &p).await?;
                 if pending == 0 {
                     continue;
@@ -174,6 +176,7 @@ async fn evaluate_policies(st: &Shared) -> anyhow::Result<()> {
                 let not_after = now + Duration::minutes(p.window_minutes);
                 // Conteneurs d'abord : le patch du système peut finir par un redémarrage.
                 containers::scheduled(st, &h.id, &h.name, &p, &slot, not_after).await?;
+                portainer::scheduled(st, &h.id, &h.name, &p, not_after).await?;
                 match policy::create_job_until(
                     st,
                     &h.id,

@@ -12,10 +12,10 @@ use sqlx::{Sqlite, Transaction};
 use std::collections::HashMap;
 
 /// Mise à jour disponible et autorisée.
-pub const PENDING: &str = "state = 'available' AND banned IS NULL";
+pub const PENDING: &str = "state = 'available' AND banned IS NULL AND portainer_id IS NULL";
 /// Même chose, sans les versions qui n'ont pas démarré : celles-là attendent un clic.
 const AUTOMATIC: &str =
-    "state = 'available' AND banned IS NULL AND (rejected IS NULL OR rejected <> latest)";
+    "state = 'available' AND banned IS NULL AND portainer_id IS NULL AND (rejected IS NULL OR rejected <> latest)";
 
 /// Ce qui manque, en une phrase (alerte, notification).
 pub fn issue_text(issue: DockerIssue) -> &'static str {
@@ -50,18 +50,19 @@ pub async fn save(db: &Db, host_id: &str, r: &DockerReport) -> sqlx::Result<()> 
     .await?
     .into_iter()
     .collect();
-    sqlx::query("DELETE FROM containers WHERE host_id = ?")
+    sqlx::query("DELETE FROM containers WHERE host_id = ? AND portainer_id IS NULL")
         .bind(host_id)
         .execute(&mut *tx)
         .await?;
     for c in &r.containers {
+        // Un conteneur relevé par Portainer garde ce relevé : l'agent ne peut pas s'en charger.
         // Le refus tombe quand le conteneur est à jour ou qu'une autre version sort.
         let rejected = rejected.get(&c.name).filter(|d| match &c.latest {
             Some(l) => l == *d && c.state != ContainerState::UpToDate,
             None => true,
         });
         sqlx::query(
-            "INSERT OR REPLACE INTO containers (host_id, name, image, project, service, running, version, state, current, latest, note, rejected, fault)
+            "INSERT OR IGNORE INTO containers (host_id, name, image, project, service, running, version, state, current, latest, note, rejected, fault)
              VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
         )
         .bind(host_id)
@@ -127,13 +128,13 @@ pub async fn set_enabled(db: &Db, host_id: &str, on: bool) -> sqlx::Result<bool>
     .rows_affected()
         > 0;
     if changed && !on {
-        sqlx::query("DELETE FROM containers WHERE host_id = ?")
+        sqlx::query("DELETE FROM containers WHERE host_id = ? AND portainer_id IS NULL")
             .bind(host_id)
             .execute(&mut *tx)
             .await?;
         sqlx::query(
             "UPDATE jobs SET status = 'cancelled', finished_at = ?, error = 'gestion des conteneurs désactivée'
-             WHERE host_id = ? AND kind = 'containers' AND status = 'queued'",
+             WHERE host_id = ? AND kind = 'containers' AND portainer_id IS NULL AND status = 'queued'",
         )
         .bind(db::now())
         .bind(host_id)
@@ -260,7 +261,7 @@ async fn idle(db: &Db, host_id: &str, retry_minutes: i64) -> sqlx::Result<bool> 
     let busy: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM jobs WHERE host_id = ?1 AND kind <> 'scan' AND status IN ('queued','sent','running'))
              OR EXISTS (SELECT 1 FROM jobs j JOIN hosts h ON h.id = j.host_id
-                        WHERE j.id = (SELECT MAX(id) FROM jobs WHERE host_id = ?1 AND kind = 'containers'
+                        WHERE j.id = (SELECT MAX(id) FROM jobs WHERE host_id = ?1 AND kind = 'containers' AND portainer_id IS NULL
                                                                AND status IN ('success','failed'))
                           AND (h.last_inventory_at IS NULL OR j.finished_at > h.last_inventory_at
                                OR (j.status = 'failed' AND j.finished_at > ?2)))

@@ -3,6 +3,16 @@
 Ce fichier alimente la description des Releases GitHub : une section par version, la plus récente en haut.
 La CI refuse une version sans section.
 
+## À venir (Portainer)
+
+- **Portainer** : relié depuis la page Intégrations, il fait apparaître ses stacks dans l'onglet Conteneurs du host, avec les nouvelles versions d'images. « Mettre à jour » demande à Portainer de redéployer depuis Git. Si la nouvelle version ne démarre pas, l'ancienne image est remise.
+- Manuel par défaut, même si la politique du host est automatique. L'automatique s'active stack par stack, et l'ordre de passage se choisit.
+- Jamais démarrée ni redéployée : une stack arrêtée, celle d'Homeostat, Portainer lui-même.
+- Un conteneur qui passe par le réseau d'un autre (VPN) est redéployé après lui.
+- La clé API est chiffrée et n'est envoyée qu'à un certificat reconnu ou accepté. Les variables des stacks ne sont ni enregistrées ni affichées.
+
+**Mise à niveau** : le serveur suffit. Ouvrir le pare-feu du serveur vers Portainer (9443 en général). Un redéploiement recrée tous les conteneurs de la stack, même ceux déjà à jour.
+
 ## À venir
 
 - Nouvelle page **Intégrations** (menu Système), réservée aux administrateurs pour les réglages. Tout y est désactivé par défaut. Zabbix y est déplacé depuis Paramètres ; son jeton continue de fonctionner.

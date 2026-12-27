@@ -1,5 +1,7 @@
 //! Essais des vraies routes : qui voit quoi, qui peut faire quoi, double authentification.
 
+mod portainer;
+
 use super::{auth, mfa};
 use crate::config::Config;
 use crate::state::{AppState, Shared};
@@ -136,6 +138,8 @@ impl App {
                (2,'b','upgrade','{}','manual','failed','2026-01-01T00:00:00Z',strftime('%Y-%m-%dT%H:%M:%SZ','now')),
                (3,'a','containers','{}','manual','failed','2026-01-01T00:00:00Z',strftime('%Y-%m-%dT%H:%M:%SZ','now')),
                (4,'b','upgrade','{}','manual','queued','2026-01-01T00:00:00Z',NULL);
+             INSERT INTO portainers (id, name, url, secret, host_id, env_id) VALUES (1,'secret-b','https://192.0.2.1','','b',1);
+             INSERT INTO portainer_stacks (portainer_id, stack_id, name, status) VALUES (1,1,'secret-b',1);
              INSERT INTO alerts (id, host_id, kind, severity, key, message, opened_at) VALUES
                (1,'a','offline','warning','k','A','2026-01-01T00:00:00Z'), (2,'b','offline','critical','k','B','2026-01-01T00:00:00Z');",
         )
@@ -213,6 +217,15 @@ const ROUTES: &[(&str, &str)] = &[
     ("POST", "/monitoring/token"),
     ("DELETE", "/monitoring/token"),
     ("GET", "/integrations"),
+    ("POST", "/integrations/portainer"),
+    ("POST", "/integrations/portainer/test"),
+    ("PUT", "/integrations/portainer/1"),
+    ("DELETE", "/integrations/portainer/1"),
+    ("POST", "/integrations/portainer/1/enable"),
+    ("GET", "/hosts/b/portainer"),
+    ("POST", "/portainer/1/check"),
+    ("POST", "/portainer/1/update"),
+    ("PATCH", "/portainer/1/stacks/1"),
     ("PUT", "/integrations/github"),
     ("POST", "/integrations/github/test"),
     ("POST", "/integrations/github/check"),
@@ -277,6 +290,12 @@ fn body(method: &str, path: &str) -> Value {
         ("POST" | "PUT", "/integrations/github/projects" | "/integrations/github/projects/1") => {
             json!({"repo": "a/b", "packages": ["b"]})
         }
+        ("POST" | "PUT", "/integrations/portainer" | "/integrations/portainer/1") => {
+            json!({"name": "x", "url": "https://192.0.2.1", "key": "x", "host_id": "b", "env_id": 1})
+        }
+        ("POST", "/integrations/portainer/test") => json!({"url": "https://192.0.2.1", "key": "x"}),
+        ("POST", "/integrations/portainer/1/enable") => json!({"enabled": true}),
+        ("POST", "/portainer/1/update") => json!({"stacks": [1]}),
         ("POST", "/backups/open") => json!({"password": "x"}),
         ("POST", "/backups/restore") => json!({"id": "x"}),
         _ => json!({}),
@@ -374,6 +393,9 @@ async fn rights_stop_at_the_group() {
                 "/jobs/4/cancel",
                 "/jobs/2/live",
                 "/alerts/2/resolve",
+                "/portainer/1/check",
+                "/portainer/1/update",
+                "/portainer/1/stacks/1",
             ]
             .contains(p)
     }) {

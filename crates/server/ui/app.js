@@ -844,7 +844,7 @@ async function pageHost(id) {
       <dl class="panel strip facts"><div><dt>Système</dt><dd>${h.os_name ? esc(h.os_name) : `${osFamily(h.os)}, inventaire non reçu`}</dd></div><div><dt>En marche depuis</dt><dd>${h.state === 'offline' ? 'hors ligne' : uptime(h.boot_time)}</dd></div>
         <div><dt>Adresse IP</dt><dd>${esc(ips.find((x) => !x.includes(':')) || ips[0] || '—')}</dd></div><div><dt>Groupe</dt><dd>${h.group_id ? `<a href="#/groups/${h.group_id}">${esc(h.group_name)}</a>` : 'aucun'}</dd></div><div><dt>Dernier contact</dt><dd>${ago(h.last_seen)}</dd></div></dl>
       ${hostProblems(h)}${releaseNotes(releases)}
-      <div class="tabs">${tabBtn('updates', 'package', 'Mises à jour', h.pending_updates)}${tabBtn('containers', 'container', 'Conteneurs', h.docker && !h.docker_issue ? h.container_count : '')}${tabBtn('system', 'cpu', 'Système')}${tabBtn('network', 'network', 'Réseau')}${tabBtn('packages', 'hard-drive', 'Applications', h.package_count)}${tabBtn('jobs', 'history', 'Patchs')}${tabBtn('policy', 'calendar-clock', 'Politique')}</div>
+      <div class="tabs">${tabBtn('updates', 'package', 'Mises à jour', h.pending_updates)}${tabBtn('containers', 'container', 'Conteneurs', (h.docker && !h.docker_issue) || h.container_count ? h.container_count : '')}${tabBtn('system', 'cpu', 'Système')}${tabBtn('network', 'network', 'Réseau')}${tabBtn('packages', 'hard-drive', 'Applications', h.package_count)}${tabBtn('jobs', 'history', 'Patchs')}${tabBtn('policy', 'calendar-clock', 'Politique')}</div>
       <div id="tab" data-tab="${tab}">${kept}</div>`;
     $('.tabs').scrollLeft = scroll;
     $$('.tabs button').forEach((b) => {
@@ -998,7 +998,69 @@ compose],
   }[h.docker_issue] || ['Mettez le serveur Homeostat à jour : l\'agent signale une cause qu\'il ne connaît pas encore.', []];
 }
 
+// Les stacks de Portainer d'abord, puis ce que l'agent gère.
 async function containersTab(el, h, policy, render, shown) {
+  const pt = await api('GET', `/hosts/${h.id}/portainer`);
+  if (!shown()) return;
+  if (!pt) return agentContainers(el, h, policy, render, shown);
+  el.innerHTML = '<div class="stack"><div id="pt-stacks"></div><div id="ct-agent"></div></div>';
+  portainerStacks($('#pt-stacks', el), h, pt, policy, render);
+  // Sans la gestion Docker de l'agent, Portainer suffit : pas de panneau vide.
+  if (h.docker || !pt.stacks.length) await agentContainers($('#ct-agent', el), h, policy, render, shown, pt);
+}
+
+const ST_STATUS = { 2: 'arrêtée', 3: 'déploiement en cours', 4: 'dernier déploiement en échec' };
+function portainerStacks(el, h, pt, policy, render) {
+  const op = canOn(h, 'containers'), rule = canOn(h, 'policies');
+  const ready = pt.stacks.filter((s) => s.ready);
+  const one = (c, s) => {
+    // La raison d'une stack entière est déjà sous son nom.
+    const own = c.note && s.why && c.note.startsWith(s.why) ? c.note.slice(s.why.length).replace(/^\. /, '') : c.note;
+    const note = c.fault || c.banned || own;
+    return `<div class="pt-c"><div><b>${esc(c.name)}</b>${c.running ? '' : ' <span class="pill small">à l\'arrêt</span>'}<div class="small muted"><span class="mono">${esc(c.image)}</span>${c.version ? `, version ${esc(c.version)}` : ''}</div>${note ? `<div class="small muted">${esc(note)}</div>` : ''}</div><div>${containerState(c)}</div></div>`;
+  };
+  const lead = pt.last_error ? `<div class="alert error" style="margin:0 18px 12px">${esc(pt.last_error)}, ${ago(pt.error_at)}. L'état affiché date d'avant.</div>` : '';
+  el.innerHTML = `<section class="panel flush"><div class="panel-head"><div><h2>Stacks Portainer</h2><span class="small muted">${esc(pt.name)}, registres interrogés ${ago(pt.registries_at)}</span></div>
+      ${op ? `<div class="actions"><button class="btn small" id="pt-check">${ico('refresh-cw', 's')}Vérifier maintenant</button>${ready.length ? '<button class="btn small primary" id="pt-go">Tout mettre à jour</button>' : ''}</div>` : ''}</div>${lead}
+    ${pt.stacks.length ? `<div class="table-wrap"><table><thead><tr>${op ? '<th class="check"></th>' : ''}<th>Stack</th><th>Conteneurs</th><th title="La plus petite passe en premier">Ordre</th><th>Automatique</th></tr></thead><tbody>
+      ${pt.stacks.map((s) => `<tr>${op ? `<td class="check">${s.ready ? `<input type="checkbox" class="pt-sel" value="${s.id}" aria-label="Sélectionner ${esc(s.name)}">` : ''}</td>` : ''}
+        <td><b>${esc(s.name)}</b>${ST_STATUS[s.status] ? ` <span class="pill small">${ST_STATUS[s.status]}</span>` : ''}${s.why && s.why !== 'à jour' ? `<div class="small muted pt-why">${esc(s.why)}</div>` : ''}</td>
+        <td>${s.containers.map((c) => one(c, s)).join('') || '<span class="muted">aucun</span>'}</td>
+        <td>${rule ? `<input type="number" min="1" max="99" value="${s.rank}" data-rank="${s.id}" aria-label="Ordre de ${esc(s.name)}" style="width:70px">` : s.rank}</td>
+        <td>${rule ? `<input type="checkbox" data-auto="${s.id}" aria-label="Mise à jour automatique de ${esc(s.name)}" ${s.auto ? 'checked' : ''}>` : s.auto ? 'oui' : 'non'}</td></tr>`).join('')}</tbody></table></div>`
+    : '<div class="empty">Aucune stack relevée.</div>'}
+    ${pt.others.length ? `<div class="pt-others">${pt.others.map((c) => one(c, {})).join('')}</div>` : ''}
+    <p class="small muted" style="margin:0;padding:12px 18px">Automatique : ${!policy || policy.mode === 'manual' ? 'sans effet, la politique de ce host est manuelle' : !policy.containers ? 'sans effet, la politique de ce host ne met pas les conteneurs à jour' : policy.mode === 'instant' ? 'dès qu\'une nouvelle version est trouvée' : 'au créneau planifié de ce host'}. Ordre : de 1 à 99, le plus grand passe en dernier.</p></section>`;
+  const patch = async (id, body, msg) => { try { await run(() => api('PATCH', `/portainer/${pt.id}/stacks/${id}`, body), msg); } finally { render(); } };
+  $$('[data-rank]', el).forEach((i) => (i.onchange = () => patch(i.dataset.rank, { rank: +i.value }, 'Ordre enregistré')));
+  $$('[data-auto]', el).forEach((i) => (i.onchange = () => patch(i.dataset.auto, { auto: i.checked }, i.checked ? 'Mise à jour automatique activée' : 'Mise à jour manuelle')));
+  if ($('#pt-check', el)) $('#pt-check', el).onclick = async (e) => {
+    e.target.disabled = true;
+    try { const r = await api('POST', `/portainer/${pt.id}/check`); toast(r.error || 'Portainer relu, registres interrogés', r.error ? 'err' : 'ok'); } catch (x) { toast(x.message, 'err'); }
+    render();
+  };
+  const go = $('#pt-go', el);
+  if (!go) return;
+  const picked = () => { const ids = $$('.pt-sel:checked', el).map((c) => +c.value); return ids.length ? ready.filter((s) => ids.includes(s.id)) : ready; };
+  $$('.pt-sel', el).forEach((c) => (c.onchange = () => { const n = $$('.pt-sel:checked', el).length; go.textContent = n ? `Mettre à jour la sélection (${n})` : 'Tout mettre à jour'; }));
+  go.onclick = async () => {
+    const list = picked();
+    const m = modal(`Mettre à jour ${plural(list.length, 'stack')}`, `<p style="margin-top:0">Portainer redéploie chaque stack, dans cet ordre. <b>Tous leurs conteneurs sont recréés</b>, même ceux déjà à jour.</p>
+      <ul class="pt-list">${list.map((s) => `<li><b>${esc(s.name)}</b><div class="small muted">${s.containers.map((c) => esc(c.name) + (c.state === 'available' ? ' (nouvelle version)' : '')).join(', ')}</div></li>`).join('')}</ul>
+      <p>Portainer relit aussi le dépôt Git : une modification du fichier Compose pas encore déployée le sera en même temps.</p>
+      <p style="margin-bottom:0">Si une nouvelle version ne démarre pas, l'ancienne image est remise. Les données déjà converties par une base de données, elles, ne reviennent pas en arrière.</p>`,
+    { foot: '<button class="btn" data-close>Annuler</button><button class="btn primary" id="pt-ok">Mettre à jour</button>' });
+    $('#pt-ok', m.root).onclick = async () => {
+      const r = await run(() => api('POST', `/portainer/${pt.id}/update`, { stacks: list.map((s) => s.id) }), 'Mise à jour demandée');
+      m.close(); location.hash = `#/jobs/${r.job_id}`;
+    };
+  };
+}
+
+const containerState = (c) => (c.fault ? pill('err', 'circle-x', 'À recréer') : c.banned ? pill('', 'ban', 'Banni') : c.rejected ? pill('err', 'circle-x', 'Refusée', 'La nouvelle version n\'a pas démarré, l\'ancienne a été remise. Elle n\'est plus installée automatiquement, mais vous pouvez la relancer.')
+  : { up_to_date: pill('ok', 'circle-check', 'À jour'), available: pill('warn', 'download', 'Nouvelle version'), unknown: pill('', 'triangle-alert', 'Non vérifié') }[c.state] || pill('', '', 'Non géré'));
+
+async function agentContainers(el, h, policy, render, shown, pt) {
   const op = canOn(h, 'containers'), rule = canOn(h, 'policies');
   const toggle = async (on) => { await run(() => api('PATCH', `/hosts/${h.id}`, { docker: on }), on ? 'Recherche de Docker demandée' : 'Gestion Docker désactivée'); render(); };
   const scan = async () => { await run(() => api('POST', `/hosts/${h.id}/actions`, { action: 'scan' }), 'Recherche demandée'); render(); };
@@ -1030,12 +1092,12 @@ async function containersTab(el, h, policy, render, shown) {
         ${op ? `<div class="actions"><button class="btn primary" id="dk-scan">${ico('refresh-cw', 's')}Relancer la recherche</button>${off}</div>` : ''}</section></div>`;
     return wire();
   }
-  const [list, bans] = await Promise.all([api('GET', `/hosts/${h.id}/containers`), api('GET', `/hosts/${h.id}/bans`)]);
+  const [found, bans] = await Promise.all([api('GET', `/hosts/${h.id}/containers`), api('GET', `/hosts/${h.id}/bans`)]);
+  const theirs = new Set(pt ? [...pt.others, ...pt.stacks.flatMap((s) => s.containers)].map((c) => c.name) : []);
+  const list = found.filter((c) => !theirs.has(c.name));
   if (!shown()) return;
   const banOf = (c) => bans.find((b) => b.pattern.toLowerCase() === `docker:${c.name}`.toLowerCase());
   const todoList = list.filter((c) => c.state === 'available' && !c.banned);
-  const state = (c) => (c.fault ? pill('err', 'circle-x', 'À recréer') : c.banned ? pill('', 'ban', 'Banni') : c.rejected ? pill('err', 'circle-x', 'Refusée', 'La nouvelle version n\'a pas démarré, l\'ancienne a été remise. Elle n\'est plus installée automatiquement, mais vous pouvez la relancer.')
-    : { up_to_date: pill('ok', 'circle-check', 'À jour'), available: pill('warn', 'download', 'Nouvelle version'), unknown: pill('', 'triangle-alert', 'Non vérifié') }[c.state] || pill('', '', 'Non géré'));
   const auto = policy && policy.mode !== 'manual' && policy.containers;
   el.innerHTML = `<div class="grid wide"><div class="stack">
     ${list.length ? `<section class="panel flush">${op && todoList.length ? `<div class="panel-head" style="margin-bottom:10px"><span class="small muted">${plural(todoList.length, 'conteneur')} à mettre à jour. Chaque service est remplacé l'un après l'autre.</span><button class="btn small primary" id="c-go">Tout mettre à jour</button></div>` : ''}
@@ -1043,9 +1105,9 @@ async function containersTab(el, h, policy, render, shown) {
       ${list.map((c) => { const own = banOf(c); return `<tr class="${c.banned ? 'banned' : ''}">${op ? `<td class="check">${todoList.includes(c) ? `<input type="checkbox" class="u-sel" value="${esc(c.name)}" aria-label="Sélectionner ${esc(c.name)}">` : ''}</td>` : ''}
         <td style="overflow-wrap:anywhere"><b>${esc(c.name)}</b>${c.running ? '' : ` <span class="pill small">à l'arrêt</span>`}<div class="small muted"><span class="mono">${esc(c.image)}</span>${c.version ? `, version ${esc(c.version)}` : ''}</div>
           ${c.fault ? `<div class="small">${esc(c.fault)}</div>` : ''}${c.banned || c.note ? `<div class="small muted">${esc(c.banned || c.note)}</div>` : ''}</td>
-        <td class="muted">${esc(c.project || '')}</td><td>${state(c)}</td>
+        <td class="muted">${esc(c.project || '')}</td><td>${containerState(c)}</td>
         ${rule ? `<td class="num">${own ? `<button class="btn small" data-unban="${own.id}">Autoriser</button>` : c.banned || c.state === 'unmanaged' ? '' : `<button class="btn small" data-cban="${esc(c.name)}">Bannir</button>`}</td>` : ''}</tr>`; }).join('')}
-      </tbody></table></div></section>` : '<div class="panel empty">Docker répond, mais aucun conteneur n\'est présent</div>'}</div>
+      </tbody></table></div></section>` : `<div class="panel empty">${pt ? 'Aucun autre conteneur sur cette machine' : 'Docker répond, mais aucun conteneur n\'est présent'}</div>`}</div>
     <div class="stack"><section class="panel"><h2>Docker</h2>${checks}<p class="small muted">${rep.checked_at ? `Registres interrogés ${ago(rep.checked_at)}. « Scanner » les interroge tout de suite.` : 'Registres pas encore interrogés.'}</p>${op ? off : ''}</section>
       <section class="panel"><div class="panel-head" style="margin-bottom:8px"><h2>Mise à jour des conteneurs</h2>${rule ? '<button class="btn small" data-go="policy">Régler</button>' : ''}</div><p class="muted" style="margin:0">${auto
         ? policy.mode === 'instant' ? 'Automatique, dès qu\'une nouvelle version est trouvée. Les registres sont interrogés au plus une fois par heure : ils limitent les demandes.' : 'Automatique, au créneau planifié, avant le patch du système.'
@@ -1458,9 +1520,9 @@ async function pageJob(id) {
   main().innerHTML = `
     <div class="page-head"><div><a class="back" href="#/hosts/${esc(j.host_id)}">${ico('arrow-left', 's')}${esc(j.host_name)}</a>
       <h1>${j.kind === 'containers' ? 'Mise à jour de conteneurs' : KIND[j.kind]} #${j.id} sur ${esc(j.host_name)}</h1><div class="sub muted">${by} ${ago(j.created_at)}</div>
-      <div class="pills">${active && j.status !== 'running' ? pill('', 'clock', 'En attente de l\'agent') : active ? '' : jobPill(j.status)}</div></div>
+      <div class="pills">${active && j.status !== 'running' ? pill('', 'clock', j.portainer ? 'En attente de la fin des autres opérations' : 'En attente de l\'agent') : active ? '' : jobPill(j.status)}</div></div>
       <div class="actions">${op && ['queued', 'sent'].includes(j.status) ? '<button class="btn danger" id="cancel">Annuler</button>' : ''}
-        ${op && j.status === 'running' ? '<button class="btn danger" id="abandon">Abandonner</button>' : ''}
+        ${op && j.status === 'running' && !j.portainer ? '<button class="btn danger" id="abandon">Abandonner</button>' : ''}
         ${op && j.kind === 'repair' && !p.apply && j.status === 'success' ? '<button class="btn primary" id="repair-apply">Appliquer cette réparation</button>' : ''}</div></div>
     ${j.error ? `<section class="panel flush">${todo(j.status === 'failed', `<b class="strong">${j.status === 'failed' ? 'Échec' : 'Annulé'}</b>`, esc(j.error))}</section>` : ''}
     <div id="steps"></div>
@@ -1878,13 +1940,14 @@ async function contactsPanel(el) {
 // ---------------------------------------------------------------------------
 async function pageIntegrations() {
   main().innerHTML = `<div class="page-head"><div><h1>Intégrations</h1><div class="sub muted">Services reliés à ce serveur. Une intégration désactivée ne contacte rien.</div></div></div>
-    <div class="grid half"><div class="panel" id="github"></div><div class="panel" id="zabbix"></div></div><div id="gh-projects"></div>`;
+    <div class="grid half"><div class="panel" id="github"></div><div class="panel" id="zabbix"></div></div><div class="panel flush" id="portainer"></div><div id="gh-projects"></div>`;
   const load = async () => {
     const d = await api('GET', '/integrations');
     if (!$('#github')) return;
     githubCard($('#github'), d.github, load);
     githubProjects($('#gh-projects'), d.github, load);
     zabbixCard($('#zabbix'), d.zabbix, load);
+    portainerCard($('#portainer'), d.portainer, load);
   };
   await load();
   autoRefresh(load, 30000);
@@ -2003,6 +2066,86 @@ function zabbixCard(el, z, again) {
   if ($('#mon-del', el)) $('#mon-del', el).onclick = async () => {
     if (!(await confirmBox('Désactiver Zabbix', 'Le jeton est révoqué : la supervision ne pourra plus lire l\'état du parc.'))) return;
     await run(() => api('DELETE', '/monitoring/token'), 'Jeton révoqué'); again();
+  };
+}
+
+function portainerCard(el, list, again) {
+  if (!isAdmin()) { el.remove(); return; }
+  const row = (p) => `<tr><td><b>${esc(p.name)}</b><div class="small muted mono">${esc(p.url)}</div></td><td>${p.host ? `<a href="#/hosts/${p.host_id}">${esc(p.host)}</a>` : '<span class="muted">host supprimé</span>'}</td>
+      <td>${!p.enabled ? pill('', '', 'Désactivé') : p.last_error ? pill('err', 'circle-x', 'En erreur') : pill('ok', 'circle-check', 'Activé')}${p.enabled && p.last_error ? `<div class="small muted">${esc(p.last_error)}</div>` : ''}</td>
+      <td class="nowrap">${p.version ? `${esc(p.version)}<div class="small muted">${plural(p.stacks, 'stack')}</div>` : '—'}</td><td class="small muted nowrap">${ago(p.last_ok)}</td>
+      <td class="num nowrap"><button class="btn small" data-pc="${p.id}">Configurer</button> <button class="btn small" data-pt="${p.id}">Tester</button> <button class="btn small ${p.enabled ? 'danger' : ''}" data-po="${p.id}">${p.enabled ? 'Désactiver' : 'Activer'}</button></td></tr>`;
+  el.innerHTML = `<div class="panel-head"><div><h2>Portainer</h2><span class="small muted">Voit les nouvelles images des stacks déployées depuis Git, et demande à Portainer de les redéployer</span></div><button class="btn small" id="po-add">${ico('plus', 's')}Ajouter</button></div>
+    ${list.length ? `<div class="table-wrap"><table><thead><tr><th>Portainer</th><th>Host</th><th>État</th><th>Version</th><th>Dernier contact</th><th></th></tr></thead><tbody>${list.map(row).join('')}</tbody></table></div>` : '<div class="empty">Aucun Portainer relié.</div>'}`;
+  const of = (id) => list.find((p) => p.id === +id);
+  $('#po-add', el).onclick = () => portainerForm(null, again);
+  $$('[data-pc]', el).forEach((b) => (b.onclick = () => portainerForm(of(b.dataset.pc), again)));
+  $$('[data-pt]', el).forEach((b) => (b.onclick = async () => {
+    const p = of(b.dataset.pt);
+    b.disabled = true;
+    try {
+      const r = await api('POST', '/integrations/portainer/test', { id: p.id, url: p.url, fingerprint: p.pinned });
+      if (r.untrusted) toast(r.changed ? 'Le certificat a changé : ouvrez « Configurer » pour le vérifier' : 'Certificat non reconnu : ouvrez « Configurer » pour l\'accepter', 'err');
+      else toast(`Portainer ${r.version} répond, clé acceptée`, 'ok');
+    } catch (e) { toast(e.message, 'err'); }
+    b.disabled = false;
+  }));
+  $$('[data-po]', el).forEach((b) => (b.onclick = async () => {
+    const p = of(b.dataset.po);
+    if (p.enabled && !(await confirmBox('Désactiver ce Portainer', `Homeostat ne contacte plus <b>${esc(p.name)}</b> et ne suit plus ses stacks. La clé et les réglages sont gardés.`, false))) return;
+    const r = await run(() => api('POST', `/integrations/portainer/${p.id}/enable`, { enabled: !p.enabled }), p.enabled ? 'Portainer désactivé' : 'Portainer activé');
+    if (r.error) toast(r.error, 'err');
+    again();
+  }));
+}
+
+async function portainerForm(p, again) {
+  const hosts = (await api('GET', '/hosts')).filter((h) => h.os === 'debian' && h.status === 'active');
+  const m = modal(p ? `Configurer ${p.name}` : 'Ajouter un Portainer', `<form id="po-form">
+      <label>Nom<input name="name" required maxlength="60" value="${esc(p?.name || '')}"></label>
+      <label>Host où il tourne<select name="host" required>${hosts.map((h) => `<option value="${h.id}" ${p?.host_id === h.id ? 'selected' : ''}>${esc(h.name)}</option>`).join('')}</select></label>
+      <label>Adresse<input name="url" required placeholder="https://portainer.exemple.lan:9443" value="${esc(p?.url || '')}"></label>
+      <label>Clé API<input name="key" type="password" autocomplete="new-password" placeholder="${p ? 'inchangée si vide' : ''}" ${p ? '' : 'required'}>
+        <span class="muted small" style="font-weight:400">Dans Portainer : Mon compte, Jetons d'accès. Elle est chiffrée ici et n'est plus jamais affichée.</span></label>
+      <div class="hidden" id="po-env"></div><div class="hidden" id="po-res" role="status" style="margin:14px 0 0"></div></form>`,
+  { foot: `${p ? '<button class="btn danger" id="po-del" style="margin-right:auto">Supprimer</button>' : ''}<button class="btn" id="po-test">Tester</button><button class="btn primary" type="submit" form="po-form">Enregistrer</button>` });
+  const f = $('#po-form', m.root), res = $('#po-res', f), envs = $('#po-env', f);
+  // Rien n'est enregistré sans un essai réussi avec cette adresse, cette clé et ce certificat.
+  let pin = p?.pinned || null, env = p?.env_id || 0, tested = null;
+  const now = () => JSON.stringify([f.url.value.trim(), f.key.value, pin]);
+  const show = (kind, html) => { res.className = `alert ${kind}`; res.innerHTML = html; };
+  const test = async () => {
+    if (!f.reportValidity()) return false;
+    show('', 'Essai en cours…');
+    try {
+      const r = await api('POST', '/integrations/portainer/test', { id: p?.id, url: f.url.value.trim(), key: f.key.value, fingerprint: pin });
+      if (r.untrusted) {
+        show('warn', `<b>${r.changed ? 'Le certificat de ce Portainer a changé' : 'Certificat non reconnu'}</b><p>${r.changed ? 'Soit il a été renouvelé, soit quelqu\'un se fait passer pour lui.' : 'Portainer utilise par défaut un certificat auto-signé.'} La clé n'a pas été envoyée. Comparez cette empreinte SHA-256 avec celle que votre navigateur affiche pour la même adresse :</p><p class="mono small" style="overflow-wrap:anywhere">${esc(r.untrusted.replace('sha256:', ''))}</p><button type="button" class="btn small" id="po-pin">C'est la bonne, accepter ce certificat</button>`);
+        $('#po-pin', res).onclick = () => { pin = r.untrusted; test(); };
+        return false;
+      }
+      if (!r.environments.length) { show('error', 'Cette clé ne donne accès à aucun environnement Docker.'); return false; }
+      if (!r.environments.some((e) => e.id === env)) env = r.environments[0].id;
+      envs.className = r.environments.length > 1 ? '' : 'hidden';
+      envs.innerHTML = `<label>Environnement de ce host<select>${r.environments.map((e) => `<option value="${e.id}" ${e.id === env ? 'selected' : ''}>${esc(e.name)}</option>`).join('')}</select></label>`;
+      $('select', envs).onchange = (e) => (env = +e.target.value);
+      show('ok', `Portainer ${esc(r.version)} répond, clé acceptée.${r.admin ? '<br>C\'est la clé d\'un administrateur : elle donne tous les droits sur ce Portainer, donc sur la machine. Homeostat ne s\'en sert que pour lire les conteneurs et redéployer les stacks choisies.' : '<br>Ce n\'est pas la clé d\'un administrateur : Homeostat ne verra que les stacks de ce compte.'}${/^http:/i.test(f.url.value.trim()) ? '<br><b>Adresse en http : la clé circule en clair sur le réseau.</b>' : ''}`);
+      tested = now();
+      return true;
+    } catch (e) { show('error', esc(e.message)); return false; }
+  };
+  $('#po-test', m.root).onclick = test;
+  f.onsubmit = async (e) => {
+    e.preventDefault();
+    if (tested !== now() && !(await test())) return;
+    const body = { name: f.name.value, url: f.url.value.trim(), key: f.key.value, fingerprint: pin, host_id: f.host.value, env_id: env };
+    const r = await run(() => (p ? api('PUT', `/integrations/portainer/${p.id}`, body) : api('POST', '/integrations/portainer', body)), 'Portainer enregistré');
+    if (r.error) toast(r.error, 'err');
+    m.close(); again();
+  };
+  if ($('#po-del', m.root)) $('#po-del', m.root).onclick = async () => {
+    if (!(await confirmBox('Supprimer ce Portainer', `Sa clé et les réglages de ses stacks sont effacés d'Homeostat. Rien ne change dans <b>${esc(p.name)}</b> ni sur la machine.`))) return;
+    await run(() => api('DELETE', `/integrations/portainer/${p.id}`), 'Portainer supprimé'); again();
   };
 }
 

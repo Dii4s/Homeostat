@@ -470,7 +470,7 @@ pub async fn create_job_until(
 ) -> ApiResult<i64> {
     let kind_str = kind.as_str();
     let active: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM jobs WHERE host_id = ? AND kind = ? AND status IN ('queued','sent','running')",
+        "SELECT COUNT(*) FROM jobs WHERE host_id = ? AND kind = ? AND portainer_id IS NULL AND status IN ('queued','sent','running')",
     )
     .bind(host_id)
     .bind(kind_str)
@@ -546,7 +546,7 @@ pub async fn lost_jobs(
     now: DateTime<Utc>,
 ) -> sqlx::Result<Vec<LostJob>> {
     let mut v: Vec<LostJob> = sqlx::query_as(
-        "SELECT id, host_id, kind FROM jobs WHERE host_id = ? AND status = 'running' AND started_at < ?",
+        "SELECT id, host_id, kind FROM jobs WHERE host_id = ? AND status = 'running' AND portainer_id IS NULL AND started_at < ?",
     )
     .bind(host_id)
     .bind(db::fmt(now - Duration::minutes(1)))

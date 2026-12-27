@@ -19,6 +19,7 @@ Gestion centralisée des mises à jour pour parcs **Debian 13** et **Windows**, 
 - Journaux fichiers à rotation, audit complet, sortie de chaque patch
 - **Notifications** : e-mail, Discord, Telegram, ntfy, Gotify, webhook
 - Modèles **Zabbix** 7.0 LTS et 8.0, serveur natif ou en conteneur
+- **Portainer** : met à jour les stacks qu'il a déployées depuis Git, avec retour à l'ancienne image en cas d'échec
 - **GitHub** : signale les versions publiées et pas encore dans apt, sans rien installer
 
 📘 **Toute la documentation technique : [`docs/TECHNIQUE.md`](docs/TECHNIQUE.md)** · **Nouveautés par version : [`CHANGELOG.md`](CHANGELOG.md)**
@@ -124,7 +125,7 @@ Réglages associés : sécurité seulement ou tout, redémarrage (jamais / si re
 ### 5. Être prévenu et superviser
 
 - **Paramètres → Contacts** : e-mail, Discord, Telegram, ntfy, Gotify ou webhook, avec choix des événements et bouton d'essai.
-- **Intégrations** : Zabbix (modèle 7.0 LTS ou 8.0 à importer, jeton à créer) et GitHub (projets à suivre).
+- **Intégrations** : Zabbix (modèle 7.0 LTS ou 8.0 à importer, jeton à créer) GitHub (projets à suivre) et Portainer (adresse et clé API ; ses stacks apparaissent ensuite dans l'onglet **Conteneurs** du host).
 
 ### 6. Vérifier
 
