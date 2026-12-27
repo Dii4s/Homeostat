@@ -1,0 +1,130 @@
+#!/usr/bin/env bash
+# =============================================================================
+#  Essai réel de l'agent et de install-agent.sh sous Linux avec systemd, en root.
+#  Lancé par la CI en amd64 et en arm64 ; MACHINE JETABLE UNIQUEMENT : installe et
+#  désinstalle le service homeostat-agent, et ajoute un dépôt apt.
+#    agent-linux.sh <dossier des agents> <serveur compilé pour cette machine>
+# =============================================================================
+set -euo pipefail
+AGENTS="$(realpath "$1")" SERVER="$(realpath "$2")"
+ARCH="$(dpkg --print-architecture)"
+PKG=homeostat-essai
+[ "$(id -u)" = 0 ] || { echo "exécuter en root" >&2; exit 2; }
+[ ! -e /usr/bin/homeostat-agent ] || { echo "un agent est déjà installé ici : essai refusé" >&2; exit 2; }
+
+W="$(mktemp -d)"; chmod 755 "$W"
+step() { printf '\n== %s\n' "$*"; }
+ok() { echo "  ok  $*"; }
+fail() { echo "ÉCHEC : $*" >&2; exit 1; }
+# is <attendu> <obtenu> <quoi>
+is() { [ "$1" = "$2" ] && ok "$3 : $2" || fail "$3 : $2 au lieu de $1"; }
+
+SRV_PID=
+finish() {
+  local code=$?
+  if [ $code -ne 0 ]; then
+    tail -n 25 "$W/server.txt" || true
+    journalctl -u homeostat-agent -n 40 --no-pager || true
+  fi
+  [ -z "$SRV_PID" ] || kill "$SRV_PID" 2>/dev/null || true
+  apt-get purge -y -q homeostat-agent "$PKG" >/dev/null 2>&1 || true
+  rm -rf "$W" "/etc/apt/sources.list.d/$PKG.list"
+  exit $code
+}
+trap finish EXIT
+
+# --- Serveur local ------------------------------------------------------------
+mkdir "$W/data" "$W/log" "$W/agents"
+HOMEOSTAT_CONFIG="$W/absent.toml" HOMEOSTAT_SERVER__DATA_DIR="$W/data" HOMEOSTAT_SERVER__DOWNLOADS_DIR="$W/agents" \
+  HOMEOSTAT_SERVER__PUBLIC_HOST=localhost HOMEOSTAT_SERVER__WEB_LISTEN=127.0.0.1:7272 HOMEOSTAT_WEB__TLS=off \
+  HOMEOSTAT_LOG__DIR="$W/log" "$SERVER" run >"$W/server.txt" 2>&1 &
+SRV_PID=$!
+API=http://127.0.0.1:7272/api CSRF=
+api() { # méthode chemin [corps]
+  curl -fsS -b "$W/jar" -c "$W/jar" -H "x-csrf-token: $CSRF" -H 'content-type: application/json' -X "$1" "$API$2" ${3:+-d "$3"}
+}
+login() { CSRF= ; CSRF="$(api POST /auth/login "$(jq -n --arg p "$1" '{username:"admin",password:$p}')" | jq -r .csrf)"; }
+host() { api GET "/hosts/$ID" | jq -r ".host | $1"; }
+# Attend que <commande> réponde <attendu>, jusqu'à <secondes>.
+wait_for() { # attendu secondes quoi commande…
+  local want="$1" n="$2" what="$3" got=; shift 3
+  for _ in $(seq "$n"); do got="$("$@" 2>/dev/null || true)"; [ "$got" = "$want" ] && { ok "$what : $got"; return; }; sleep 1; done
+  fail "$what : $got au lieu de $want après $n s"
+}
+finished() { api GET "/jobs/$1" | jq -r .status; }
+job() { # corps → identifiant
+  api POST "/hosts/$ID/actions" "$1" | jq -r .job_id
+}
+seen_since() { [ "$(date -d "$(host .last_seen)" +%s)" -gt "$SINCE" ] && echo oui || echo non; }
+install_agent() { set +e; OUT="$(bash -c "${CMD/sudo bash/bash}" 2>&1)"; CODE=$?; set -e; echo "$OUT" | sed 's/^/  | /'; }
+
+for _ in $(seq 60); do curl -fsS http://127.0.0.1:7272/healthz >/dev/null 2>&1 && break; sleep 1; done
+FIRST="$(cat "$W/data/initial-admin-password")"
+login "$FIRST"
+api POST /me/password "$(jq -n --arg c "$FIRST" '{current:$c,new:"Essai-linux-42-ok"}')" >/dev/null
+login Essai-linux-42-ok
+R="$(api POST /hosts '{"name":"essai-linux","os":"debian"}')"
+ID="$(jq -r .host.id <<<"$R")" CMD="$(jq -r '.enroll.commands[0].debian' <<<"$R")"
+
+step "Serveur sans agent pour $ARCH"
+cp "$AGENTS/homeostat-agent_amd64.deb" "$W/agents/homeostat-agent_autre.deb"
+install_agent
+[ $CODE -ne 0 ] || fail "l'installation aurait dû échouer"
+grep -q "pas d'agent pour $ARCH sur ce serveur (il a : autre)" <<<"$OUT" || fail "message peu clair"
+[ ! -e /usr/bin/homeostat-agent ] && ok "message clair, rien n'est installé"
+rm "$W/agents/homeostat-agent_autre.deb"
+
+step "Installation par la commande de l'interface ($ARCH)"
+cp "$AGENTS/homeostat-agent_$ARCH.deb" "$AGENTS/homeostat-agent-linux-$ARCH" "$W/agents/"
+install_agent
+is 0 $CODE "code de l'installation"
+is active "$(systemctl is-active homeostat-agent)" "service"
+VERSION="$(homeostat-agent --version | cut -d' ' -f2)"
+wait_for "$VERSION" 60 "version vue par le serveur" host .agent_version
+wait_for true 180 "inventaire reçu" host '.last_inventory_at != null'
+is "$(uname -m)" "$(host .arch)" "architecture"
+is "$(uname -r)" "$(host .kernel)" "noyau"
+[ "$(host .package_count)" -gt 100 ] && ok "$(host .package_count) paquets"
+echo "  redémarrage requis : $(host .reboot_required) ; services en échec : $(host .failed_units)"
+
+step "Scan, puis patch d'un paquet"
+mkdir "$W/repo"
+build() {
+  mkdir -p "$W/$1/DEBIAN"; chmod -R 755 "$W/$1"
+  printf 'Package: %s\nVersion: %s\nArchitecture: all\nMaintainer: essai <essai@localhost>\nDescription: essai\n' "$PKG" "$1" > "$W/$1/DEBIAN/control"
+  dpkg-deb -b "$W/$1" "$W/repo/${PKG}_$1_all.deb" >/dev/null
+}
+index() { (cd "$W/repo" && dpkg-scanpackages -m . 2>/dev/null > Packages); }
+build 1.0; index
+echo "deb [trusted=yes] file:$W/repo ./" > "/etc/apt/sources.list.d/$PKG.list"
+dpkg -i "$W/repo/${PKG}_1.0_all.deb" >/dev/null
+build 1.1; index
+J="$(job '{"action":"scan"}')"
+wait_for success 240 "scan" finished "$J"
+is 1.1 "$(api GET "/hosts/$ID/updates" | jq -r --arg p "$PKG" '.[] | select(.name==$p) | .new_version')" "mise à jour trouvée"
+J="$(job "$(jq -n --arg p "$PKG" '{action:"upgrade",only:[$p],reboot:"never"}')")"
+wait_for success 300 "patch" finished "$J"
+is 1.1 "$(dpkg-query -W -f '${Version}' "$PKG")" "version installée"
+
+step "Redémarrage du service"
+SINCE="$(date +%s)"; systemctl restart homeostat-agent
+wait_for oui 60 "contact après le redémarrage" seen_since
+
+step "Même commande relancée par-dessus"
+SINCE="$(date +%s)"; install_agent
+is 0 $CODE "code de l'installation"
+is active "$(systemctl is-active homeostat-agent)" "service"
+wait_for oui 60 "contact après la réinstallation" seen_since
+
+step "Binaire seul, sans paquet"
+apt-get purge -y -q homeostat-agent >/dev/null
+rm "$W/agents/homeostat-agent_$ARCH.deb"
+CMD="$(api POST "/hosts/$ID/token" | jq -r '.commands[0].debian')"
+SINCE="$(date +%s)"; install_agent
+is 0 $CODE "code de l'installation"
+wait_for oui 60 "contact" seen_since
+systemctl disable --now homeostat-agent >/dev/null 2>&1
+rm -f /etc/systemd/system/homeostat-agent.service /usr/bin/homeostat-agent
+rm -rf /var/lib/homeostat-agent /var/log/homeostat-agent
+
+printf '\nTout est bon.\n'

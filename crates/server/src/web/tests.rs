@@ -1,5 +1,6 @@
 //! Essais des vraies routes : qui voit quoi, qui peut faire quoi, double authentification.
 
+mod fleet;
 mod portainer;
 
 use super::{auth, mfa};
@@ -178,6 +179,8 @@ const ROUTES: &[(&str, &str)] = &[
     ("GET", "/hosts"),
     ("POST", "/hosts"),
     ("POST", "/hosts/bulk"),
+    ("POST", "/hosts/group"),
+    ("POST", "/hosts/b/units"),
     ("GET", "/hosts/b"),
     ("PATCH", "/hosts/b"),
     ("DELETE", "/hosts/b"),
@@ -267,6 +270,8 @@ fn body(method: &str, path: &str) -> Value {
     match (method, path) {
         ("POST", "/hosts") => json!({"name": "neuf", "os": "debian", "group_id": 2}),
         ("POST", "/hosts/bulk") => json!({"action": "scan", "host_ids": ["b"]}),
+        ("POST", "/hosts/group") => json!({"host_ids": ["b"], "group_id": 2}),
+        ("POST", "/hosts/b/units") => json!({"unit": "x.service", "ignored": true}),
         ("PATCH", "/hosts/b") => json!({"notes": "x"}),
         ("POST", "/hosts/b/actions") => json!({"action": "scan"}),
         ("POST", "/hosts/b/bans") => json!({"pattern": "nginx"}),

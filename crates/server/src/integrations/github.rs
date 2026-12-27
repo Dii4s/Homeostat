@@ -21,6 +21,11 @@ const KIND: &str = "github";
 const SECRET: &str = "integration:github";
 /// Une vérification par jour et par projet, à une heure qui varie.
 const EVERY_HOURS: i64 = 24;
+/// Homeostat lui-même. Dépôt privé : GitHub ne répond qu'avec un jeton qui y a accès.
+const OWN_REPO: &str = "Dii4s/Homeostat";
+const OWN_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Sans réponse de GitHub depuis ce délai, « à jour » ne se dit plus.
+const OWN_STALE_DAYS: i64 = 3;
 
 // ---------------------------------------------------------------------------
 // Projets et versions
@@ -330,15 +335,17 @@ async fn get(
 async fn latest(
     st: &AppState,
     token: Option<&str>,
-    p: &Project,
+    repo: &str,
+    prereleases: bool,
+    etag: Option<&str>,
 ) -> Result<Option<(Release, Option<String>)>, Failure> {
-    let base = format!("/repos/{}", p.repo);
-    let path = if p.prereleases {
+    let base = format!("/repos/{repo}");
+    let path = if prereleases {
         format!("{base}/releases?per_page=20")
     } else {
         format!("{base}/releases/latest")
     };
-    let r = get(st, token, &path, p.etag.as_deref()).await?;
+    let r = get(st, token, &path, etag).await?;
     let status = r.status().as_u16();
     let none = || Failure::Project("aucune version publiée sur GitHub".into());
     match status {
@@ -355,11 +362,11 @@ async fn latest(
     }
     let etag = header(&r, "etag").map(String::from);
     let unreadable = |_| Failure::Unreachable("réponse de GitHub illisible".into());
-    let release = if p.prereleases {
+    let release = if prereleases {
         // Triées par date : une correction d'une ancienne branche peut arriver en tête.
         let list: Vec<Release> = r.json().await.map_err(unreadable)?;
         let list: Vec<Release> = list.into_iter().filter(|r| !r.draft).collect();
-        let num = |r: &Release| numbers(tag_version(&p.repo, &r.tag_name));
+        let num = |r: &Release| numbers(tag_version(repo, &r.tag_name));
         let mut best: Option<Release> = None;
         for r in list {
             let better = match &best {
@@ -386,6 +393,125 @@ fn token(st: &AppState, sealed: Option<&str>) -> anyhow::Result<Option<String>> 
     Ok(Some(String::from_utf8(st.vault.open(s, SECRET)?)?))
 }
 
+/// Page d'une version, jamais ailleurs que sur GitHub.
+fn page(repo: &str, url: String) -> String {
+    Some(url)
+        .filter(|u| u.starts_with("https://github.com/"))
+        .unwrap_or_else(|| format!("https://github.com/{repo}/releases"))
+}
+
+async fn pause(st: &AppState, until: DateTime<Utc>, e: &str) -> sqlx::Result<()> {
+    record(st, KIND, Err(e)).await?;
+    sqlx::query("UPDATE integrations SET retry_after = ? WHERE kind = ?")
+        .bind(db::fmt(until))
+        .bind(KIND)
+        .execute(&st.db)
+        .await?;
+    Ok(())
+}
+
+/// Dernière version d'Homeostat publiée, pour le dire à côté du logo.
+async fn check_own(
+    st: &AppState,
+    token: Option<&str>,
+    force: bool,
+) -> anyhow::Result<Option<String>> {
+    let (etag, next): (Option<String>, Option<String>) =
+        sqlx::query_as("SELECT etag, next_check FROM homeostat_release")
+            .fetch_one(&st.db)
+            .await?;
+    let now = Utc::now();
+    if !force && next.as_deref().and_then(db::parse) > Some(now) {
+        return Ok(None);
+    }
+    let jitter = rand::thread_rng().gen_range(0..120);
+    let day = db::fmt(now + Duration::hours(EVERY_HOURS) + Duration::minutes(jitter));
+    match latest(st, token, OWN_REPO, false, etag.as_deref()).await {
+        Ok(found) => {
+            if let Some((r, etag)) = found {
+                sqlx::query(
+                    "UPDATE homeostat_release SET tag = ?, url = ?, published_at = ?, etag = ?",
+                )
+                .bind(r.tag_name.chars().take(200).collect::<String>())
+                .bind(page(OWN_REPO, r.html_url))
+                .bind(r.published_at)
+                .bind(etag)
+                .execute(&st.db)
+                .await?;
+            }
+            sqlx::query(
+                "UPDATE homeostat_release SET checked_at = ?, next_check = ?, error = NULL",
+            )
+            .bind(db::fmt(now))
+            .bind(day)
+            .execute(&st.db)
+            .await?;
+            record(st, KIND, Ok(())).await?;
+            Ok(None)
+        }
+        Err(Failure::Project(e)) => {
+            sqlx::query("UPDATE homeostat_release SET error = ?, next_check = ?, etag = NULL")
+                .bind(e)
+                .bind(day)
+                .execute(&st.db)
+                .await?;
+            record(st, KIND, Ok(())).await?;
+            Ok(None)
+        }
+        Err(Failure::Pause(until, e)) => {
+            pause(st, until, &e).await?;
+            Ok(Some(e))
+        }
+        Err(Failure::Unreachable(e)) => {
+            record(st, KIND, Err(&e)).await?;
+            sqlx::query("UPDATE homeostat_release SET next_check = ?")
+                .bind(db::fmt(now + Duration::minutes(60 + jitter / 4)))
+                .execute(&st.db)
+                .await?;
+            Ok(Some(e))
+        }
+    }
+}
+
+/// Version de ce serveur, et ce qu'on sait de la dernière publiée. `state` : `current`,
+/// `behind`, `off` (intégration désactivée), `denied` (dépôt inaccessible) ou `unknown`.
+pub async fn own_release(st: &AppState) -> sqlx::Result<Value> {
+    type Row = (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
+    let (tag, url, checked, error): Row =
+        sqlx::query_as("SELECT tag, url, checked_at, error FROM homeostat_release")
+            .fetch_one(&st.db)
+            .await?;
+    let latest = tag.as_deref().map(|t| tag_version(OWN_REPO, t));
+    let behind = latest
+        .and_then(numbers)
+        .zip(numbers(OWN_VERSION))
+        .and_then(|(l, v)| compare(&l, &v))
+        .map(|o| o.is_gt());
+    let fresh =
+        checked.as_deref().and_then(db::parse) > Some(Utc::now() - Duration::days(OWN_STALE_DAYS));
+    let state = if !load(st, KIND).await?.enabled {
+        "off"
+    } else if behind == Some(true) {
+        "behind"
+    } else if error.is_some() {
+        "denied"
+    } else if behind == Some(false) && fresh {
+        "current"
+    } else {
+        "unknown"
+    };
+    let known = state == "behind" || state == "current";
+    Ok(json!({
+        "version": OWN_VERSION, "state": state, "checked_at": checked,
+        "latest": latest.filter(|_| known), "url": url.filter(|_| known),
+    }))
+}
+
 /// Interroge GitHub pour un projet. `Err` : inutile de continuer avec les suivants.
 async fn check(
     st: &AppState,
@@ -395,12 +521,11 @@ async fn check(
     let now = Utc::now();
     let jitter = rand::thread_rng().gen_range(0..120);
     let next = db::fmt(now + Duration::hours(EVERY_HOURS) + Duration::minutes(jitter));
-    let failure = match latest(st, token, p).await {
+    let found = latest(st, token, &p.repo, p.prereleases, p.etag.as_deref()).await;
+    let failure = match found {
         Ok(found) => {
             if let Some((r, etag)) = found {
-                let url = Some(r.html_url)
-                    .filter(|u| u.starts_with("https://github.com/"))
-                    .unwrap_or_else(|| format!("https://github.com/{}/releases", p.repo));
+                let url = page(&p.repo, r.html_url);
                 sqlx::query("UPDATE github_projects SET tag = ?, url = ?, published_at = ?, etag = ? WHERE id = ?")
                     .bind(r.tag_name.chars().take(200).collect::<String>())
                     .bind(url)
@@ -438,12 +563,7 @@ async fn check(
             Ok(Ok(()))
         }
         Failure::Pause(until, e) => {
-            record(st, KIND, Err(&e)).await?;
-            sqlx::query("UPDATE integrations SET retry_after = ? WHERE kind = ?")
-                .bind(db::fmt(until))
-                .bind(KIND)
-                .execute(&st.db)
-                .await?;
+            pause(st, until, &e).await?;
             Ok(Err(e))
         }
         Failure::Unreachable(e) => {
@@ -513,7 +633,7 @@ async fn round(st: &AppState, which: Which) -> anyhow::Result<Option<String>> {
         return Ok(s.last_error);
     }
     let token = token(st, s.secret.as_deref())?;
-    let ids: Vec<i64> = match which {
+    let ids: Vec<i64> = match &which {
         Which::Due => {
             sqlx::query_scalar(
                 "SELECT id FROM github_projects WHERE next_check IS NULL OR next_check <= ? ORDER BY next_check",
@@ -522,7 +642,7 @@ async fn round(st: &AppState, which: Which) -> anyhow::Result<Option<String>> {
             .fetch_all(&st.db)
             .await?
         }
-        Which::One(id) => vec![id],
+        Which::One(id) => vec![*id],
         Which::All => projects(st).await?.into_iter().map(|p| p.id).collect(),
     };
     for id in ids {
@@ -534,7 +654,10 @@ async fn round(st: &AppState, which: Which) -> anyhow::Result<Option<String>> {
             return Ok(Some(e));
         }
     }
-    Ok(None)
+    match which {
+        Which::One(_) => Ok(None),
+        _ => check_own(st, token.as_deref(), matches!(which, Which::All)).await,
+    }
 }
 
 enum Which {
@@ -572,7 +695,7 @@ async fn suggestions(st: &AppState, followed: &[Project]) -> sqlx::Result<Vec<Va
     .await?;
     let mut found: BTreeMap<String, (Vec<String>, String, i64)> = BTreeMap::new();
     for (name, homepage, origin, hosts) in rows {
-        let distro = ["debian", "proxmox", "ubuntu"];
+        let distro = ["debian", "proxmox", "ubuntu", "raspberry pi", "raspbian"];
         let o = origin.to_ascii_lowercase();
         let Some(repo) = parse_repo(&homepage) else {
             continue;
@@ -600,6 +723,7 @@ pub async fn describe(st: &AppState, admin: bool) -> ApiResult<Value> {
     let s = load(st, KIND).await?;
     let mut v = serde_json::to_value(&s).unwrap_or_default();
     v["has_token"] = json!(s.secret.is_some());
+    v["homeostat"] = own_release(st).await?;
     if !admin {
         return Ok(v);
     }
@@ -679,6 +803,9 @@ pub async fn configure(
     .await?;
     if fresh {
         sqlx::query("UPDATE github_projects SET next_check = NULL, etag = NULL")
+            .execute(&st.db)
+            .await?;
+        sqlx::query("UPDATE homeostat_release SET next_check = NULL, etag = NULL")
             .execute(&st.db)
             .await?;
     }

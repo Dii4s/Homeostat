@@ -37,9 +37,11 @@ pub async fn summary(State(st): State<Shared>, u: CurrentUser) -> ApiResult<Json
     .bind(alerts)
     .fetch_one(&st.db)
     .await?;
-    Ok(Json(
-        json!({ "hosts": hosts, "groups": groups, "running": running, "alerts": alerts, "critical": critical }),
-    ))
+    let release = crate::integrations::github::own_release(&st).await?;
+    Ok(Json(json!({
+        "hosts": hosts, "groups": groups, "running": running, "alerts": alerts, "critical": critical,
+        "release": release,
+    })))
 }
 
 #[derive(Deserialize)]

@@ -58,6 +58,30 @@ pub fn list_downloads(st: &AppState) -> Vec<DownloadEntry> {
     v
 }
 
+/// Architectures dont ce serveur a l'agent, par système.
+pub fn agent_archs(st: &AppState) -> serde_json::Value {
+    let files = list_downloads(st);
+    let archs = |patterns: &[(&str, &str)]| -> Vec<String> {
+        let mut v: Vec<String> = files
+            .iter()
+            .filter_map(|f| {
+                patterns
+                    .iter()
+                    .find_map(|(a, b)| f.name.strip_prefix(a)?.strip_suffix(b))
+                    .filter(|a| a.chars().all(|c| c.is_ascii_alphanumeric()))
+                    .map(String::from)
+            })
+            .collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    };
+    serde_json::json!({
+        "debian": archs(&[("homeostat-agent_", ".deb"), ("homeostat-agent-linux-", "")]),
+        "windows": archs(&[("homeostat-agent-windows-", ".exe")]),
+    })
+}
+
 async fn list(State(st): State<Shared>) -> Json<Vec<DownloadEntry>> {
     Json(list_downloads(&st))
 }

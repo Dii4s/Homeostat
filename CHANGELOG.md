@@ -3,6 +3,18 @@
 Ce fichier alimente la description des Releases GitHub : une section par version, la plus récente en haut.
 La CI refuse une version sans section.
 
+## À venir
+
+- **Agent arm64** : Raspberry Pi et autres Debian 64 bits. La commande d'installation choisit toute seule entre amd64 et arm64, et « Ajouter un host » montre les architectures disponibles. Si le serveur n'a pas l'agent de la machine, l'installation le dit clairement.
+- Raspberry Pi : les noyaux de Raspberry Pi OS sont reconnus par la catégorie bannie « Noyau Linux » et par « Redémarrage requis ». Ses dépôts ne sont pas proposés dans le suivi GitHub.
+- Les paquets de l'agent publiés ici s'installent aussi sur Debian 12 ; ils demandaient jusque-là Debian 13.
+- **Version à côté du logo**, avec « à jour » ou la nouvelle version disponible. Il faut l'intégration GitHub activée et un jeton qui peut lire ce dépôt privé ; sinon elle indique « non vérifiée ».
+- **Couleur des groupes** : gris, bleu, vert, orange, rouge ou violet, partout où le nom du groupe apparaît. Aucune par défaut.
+- **Changer de groupe** plusieurs hosts d'un coup depuis la liste, et « Ajouter des hosts » depuis la page d'un groupe. Un avertissement s'affiche si le groupe d'arrivée a sa propre politique. Une ligne d'audit par host.
+- Windows : `MapsBroker` ne déclenche plus l'alerte « Services ». Tout autre service peut être ignoré host par host depuis sa fiche.
+
+**Mise à niveau** : mettre à jour le serveur. Rien à faire sur les agents déjà installés. En Docker, le premier build est plus long (agent arm64 en plus). Pour un Raspberry Pi, ouvrir le port 7171 vers le serveur, puis « Ajouter un host ».
+
 ## 0.3.8
 
 - Nouvelle page **Intégrations** (menu Système), réservée aux administrateurs pour les réglages. Tout y est désactivé par défaut. Zabbix y est déplacé depuis Paramètres ; son jeton continue de fonctionner.

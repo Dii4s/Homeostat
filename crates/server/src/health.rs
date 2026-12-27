@@ -162,6 +162,25 @@ pub async fn check_presence(st: &AppState) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Services Windows en échec par nature : `MapsBroker` (cartes hors connexion), à démarrage
+/// automatique différé, s'arrête sur « non pris en charge » dès qu'il n'a rien à faire.
+const HARMLESS_UNITS: [&str; 1] = ["MapsBroker"];
+
+/// Services en échec à signaler : ni anodins, ni ignorés sur ce host.
+pub fn reported_units(units: &[String], ignored: &[String]) -> Vec<String> {
+    units
+        .iter()
+        .filter(|u| {
+            !HARMLESS_UNITS
+                .iter()
+                .copied()
+                .chain(ignored.iter().map(String::as_str))
+                .any(|i| i.eq_ignore_ascii_case(u))
+        })
+        .cloned()
+        .collect()
+}
+
 /// `reboot_late_notified` : rien encore, scan de contrôle demandé, alerte envoyée.
 const LATE_NONE: i64 = 0;
 const LATE_SCAN: i64 = 1;
@@ -202,7 +221,14 @@ pub struct RebootReturn {
     pub was_late: bool,
 }
 
-type PendingReboot = (Option<String>, Option<String>, Option<i64>, String, i64);
+type PendingReboot = (
+    Option<String>,
+    Option<String>,
+    Option<i64>,
+    String,
+    i64,
+    String,
+);
 
 /// Si la machine était attendue et qu'elle a bien redémarré (heure de démarrage
 /// différente, comparée à la précédente donc insensible à l'écart d'horloge avec le
@@ -216,8 +242,8 @@ pub async fn record_return(
     let Some(boot) = inv.boot_time else {
         return Ok(None);
     };
-    let (since, prev, job_id, prev_failed, late): PendingReboot = sqlx::query_as(
-        "SELECT reboot_pending_since, reboot_prev_boot, reboot_job_id, reboot_prev_failed, reboot_late_notified
+    let (since, prev, job_id, prev_failed, late, ignored): PendingReboot = sqlx::query_as(
+        "SELECT reboot_pending_since, reboot_prev_boot, reboot_job_id, reboot_prev_failed, reboot_late_notified, ignored_units
          FROM hosts WHERE id = ?",
     )
     .bind(host_id)
@@ -234,16 +260,19 @@ pub async fn record_return(
         return Ok(None);
     }
     let before: Vec<String> = serde_json::from_str(&prev_failed).unwrap_or_default();
+    let failed = reported_units(
+        &inv.failed_units,
+        &serde_json::from_str::<Vec<String>>(&ignored).unwrap_or_default(),
+    );
     let r = RebootReturn {
         job_id,
         minutes: (now - since).num_minutes().max(0),
-        failed: inv.failed_units.clone(),
-        new_failed: inv
-            .failed_units
+        new_failed: failed
             .iter()
             .filter(|u| !before.contains(u))
             .cloned()
             .collect(),
+        failed,
         was_late: late == LATE_ALERTED,
     };
     let check = json!({

@@ -1,28 +1,24 @@
 # syntax=docker/dockerfile:1.7
 # =============================================================================
 #  Homeostat — image serveur
-#  Contient le serveur + les agents (Debian .deb amd64 et Windows .exe) servis
+#  Contient le serveur + les agents (Debian amd64 et arm64, Windows) servis
 #  aux machines lors de l'enrôlement.
 # =============================================================================
 # Même version que rust-toolchain.toml (vérifié par la CI).
 FROM rust:1.100.1-bookworm AS build
 # Celle de l'image suffit : pas de clippy ni rustfmt à télécharger.
 ENV RUSTUP_TOOLCHAIN=1.100.1
-RUN apt-get update && apt-get install -y --no-install-recommends mingw-w64 dpkg-dev && rm -rf /var/lib/apt/lists/* \
- && rustup target add x86_64-pc-windows-gnu \
+RUN apt-get update && apt-get install -y --no-install-recommends mingw-w64 dpkg-dev gcc-aarch64-linux-gnu libc6-dev-arm64-cross \
+ && rm -rf /var/lib/apt/lists/* \
+ && rustup target add x86_64-pc-windows-gnu aarch64-unknown-linux-gnu \
  && cargo install cargo-deb --locked --version ^2
 WORKDIR /src
 COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
-    cargo build --release -p homeostat-server -p homeostat-agent \
- && cargo build --release -p homeostat-agent --target x86_64-pc-windows-gnu \
- && cargo deb -p homeostat-agent --no-build --no-strip -o /out/ \
- && mkdir -p /out/agents /out/bin \
- && cp target/release/homeostat-server /out/bin/ \
- && cp target/release/homeostat-agent /out/agents/homeostat-agent-linux-amd64 \
- && cp target/x86_64-pc-windows-gnu/release/homeostat-agent.exe /out/agents/homeostat-agent-windows-amd64.exe \
- && cp /out/homeostat-agent_*.deb /out/agents/homeostat-agent_amd64.deb
+    bash packaging/build-agents.sh /out/agents /out/debs \
+ && cargo build --release --locked -p homeostat-server \
+ && mkdir -p /out/bin && cp target/release/homeostat-server /out/bin/
 
 FROM debian:trixie-slim
 LABEL org.opencontainers.image.title="homeostat" \

@@ -38,6 +38,7 @@ pub fn router(st: Shared) -> Router {
         .route("/dashboard", get(api::dashboard))
         .route("/hosts", get(api::list_hosts).post(api::create_host))
         .route("/hosts/bulk", post(api::bulk_action))
+        .route("/hosts/group", post(api::move_hosts))
         .route(
             "/hosts/{id}",
             get(api::get_host)
@@ -45,6 +46,7 @@ pub fn router(st: Shared) -> Router {
                 .delete(api::delete_host),
         )
         .route("/hosts/{id}/token", post(api::regen_token))
+        .route("/hosts/{id}/units", post(api::ignore_unit))
         .route("/hosts/{id}/packages", get(api::host_packages))
         .route("/hosts/{id}/updates", get(api::host_updates))
         .route("/hosts/{id}/containers", get(api::host_containers))

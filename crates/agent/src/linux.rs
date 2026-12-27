@@ -1009,6 +1009,52 @@ pub fn reboot_marker() -> bool {
         || std::path::Path::new("/var/run/reboot-required").exists()
 }
 
+/// Variante d'un noyau, sans son numéro : `6.12.94+deb13-amd64` → `-amd64`,
+/// `6.12.34+rpt-rpi-v8` → `-rpi-v8`, `6.1.0-28-cloud-amd64` → `-cloud-amd64`.
+fn kernel_flavour(release: &str) -> &str {
+    let mut r = release.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.');
+    loop {
+        // Morceaux du numéro : `+deb13`, `-28`, `-rc3`.
+        let end = r
+            .char_indices()
+            .skip(1)
+            .find(|(_, c)| "-+".contains(*c))
+            .map_or(r.len(), |(i, _)| i);
+        let part = &r[..end];
+        let digits = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit());
+        let number = part.strip_prefix('-').is_some_and(|p| {
+            // `-2712` à la fin est un modèle de processeur, pas un numéro.
+            (digits(p) && end < r.len()) || p.strip_prefix("rc").is_some_and(digits)
+        });
+        if !number && !(part.len() > 1 && part.starts_with('+')) {
+            return r;
+        }
+        r = &r[end..];
+    }
+}
+
+/// Un noyau installé attend-il un redémarrage ? `boot` : versions des `vmlinuz-*` ;
+/// `modules` : contenu de `/lib/modules`.
+fn kernel_waiting(running: &str, boot: &[String], modules: &[String]) -> bool {
+    if running.is_empty() {
+        return false;
+    }
+    let same = |v: &&String| kernel_flavour(v) == kernel_flavour(running);
+    // Raspberry Pi OS installe côte à côte un noyau par modèle (`-v8`, `-2712`) : seuls ceux de
+    // la variante en marche comptent. S'il n'y en a aucun, la variante a été remplacée.
+    let newest = boot
+        .iter()
+        .filter(same)
+        .max_by(|a, b| natural_cmp(a, b))
+        .or_else(|| boot.iter().max_by(|a, b| natural_cmp(a, b)));
+    if let Some(n) = newest {
+        return n != running;
+    }
+    // Sans `vmlinuz` (paquet `raspberrypi-kernel`) : ses modules ont été remplacés par ceux du
+    // nouveau noyau.
+    !modules.iter().any(|m| m == running) && modules.iter().any(|m| same(&m))
+}
+
 pub async fn reboot_required() -> bool {
     if reboot_marker() {
         return true;
@@ -1016,22 +1062,19 @@ pub async fn reboot_required() -> bool {
     let running = std::fs::read_to_string("/proc/sys/kernel/osrelease")
         .map(|s| s.trim().to_string())
         .unwrap_or_default();
-    // Noyau plus récent installé dans /boot ?
-    if let Ok(rd) = std::fs::read_dir("/boot") {
-        let newest = rd
-            .filter_map(|e| e.ok())
-            .filter_map(|e| {
-                e.file_name()
-                    .to_string_lossy()
-                    .strip_prefix("vmlinuz-")
-                    .map(String::from)
-            })
-            .max_by(|a, b| natural_cmp(a, b));
-        if let Some(n) = newest {
-            if !running.is_empty() && n != running {
-                return true;
-            }
-        }
+    let list = |dir: &str| -> Vec<String> {
+        std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .filter_map(|e| Some(e.ok()?.file_name().to_string_lossy().into_owned()))
+            .collect()
+    };
+    let boot: Vec<String> = list("/boot")
+        .iter()
+        .filter_map(|f| f.strip_prefix("vmlinuz-").map(String::from))
+        .collect();
+    if kernel_waiting(&running, &boot, &list("/lib/modules")) {
+        return true;
     }
     // Même ABI mais paquet noyau mis à jour depuis le démarrage.
     let proc_version = std::fs::read_to_string("/proc/version").unwrap_or_default();
@@ -1706,10 +1749,62 @@ a-la-main:
 
     /// Bug 1 : la première occurrence de « Debian » est celle de gcc, pas du noyau.
     #[test]
+    fn kernel_waiting_for_a_reboot() {
+        for (v, f) in [
+            ("6.12.94+deb13-amd64", "-amd64"),
+            ("6.1.0-28-cloud-amd64", "-cloud-amd64"),
+            ("6.12.9+bpo-rt-amd64", "-rt-amd64"),
+            ("6.8.12-4-pve", "-pve"),
+            ("6.13-rc6-amd64", "-amd64"),
+            ("6.12.34+rpt-rpi-v8", "-rpi-v8"),
+            ("6.12.34+rpt-rpi-2712", "-rpi-2712"),
+            ("6.1.21-v8+", "-v8+"),
+            ("6.18.44", ""),
+        ] {
+            assert_eq!(kernel_flavour(v), f, "{v}");
+        }
+        let w = |run: &str, boot: &[&str], modules: &[&str]| {
+            let s = |l: &[&str]| l.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+            kernel_waiting(run, &s(boot), &s(modules))
+        };
+        let (old, new) = ("6.12.90+deb13-amd64", "6.12.94+deb13-amd64");
+        assert!(w(old, &[old, new], &[]));
+        assert!(!w(new, &[old, new], &[]));
+        // Raspberry Pi OS : le noyau de l'autre modèle n'attend rien.
+        let (v8, pi5) = ("6.12.34+rpt-rpi-v8", "6.12.34+rpt-rpi-2712");
+        assert!(!w(v8, &[v8, pi5], &[v8, pi5]));
+        assert!(!w(pi5, &[v8, pi5], &[v8, pi5]));
+        assert!(w(
+            v8,
+            &[v8, pi5, "6.12.47+rpt-rpi-v8", "6.12.47+rpt-rpi-2712"],
+            &[]
+        ));
+        // Ancien paquet `raspberrypi-kernel` : pas de `vmlinuz`.
+        assert!(!w(
+            "6.1.21-v8+",
+            &[],
+            &["6.1.21-v8+", "6.1.21-v7l+", "6.1.21+"]
+        ));
+        assert!(w("6.1.21-v8+", &[], &["6.6.20-v8+", "6.6.20-v7l+"]));
+        // Changement de variante.
+        assert!(w(
+            "6.12.94+deb13-amd64",
+            &["6.12.94+deb13-cloud-amd64"],
+            &[]
+        ));
+        // Conteneur : noyau de l'hyperviseur, rien d'installé.
+        assert!(!w("6.8.12-4-pve", &[], &[]));
+        assert!(!w("", &[new], &[]));
+    }
+
+    #[test]
     fn kernel_version_from_proc_version() {
         let line = "Linux version 6.12.94+deb13-amd64 (debian-kernel@lists.debian.org) (x86_64-linux-gnu-gcc-14 (Debian 14.2.0-19) 14.2.0, \
                     GNU ld (GNU Binutils for Debian) 2.44) #1 SMP PREEMPT_DYNAMIC Debian 6.12.94-1 (2026-06-20)";
         assert_eq!(kernel_build_version(line), Some("6.12.94-1"));
+        let pi = "Linux version 6.12.34+rpt-rpi-v8 (serge@raspberrypi.com) (aarch64-linux-gnu-gcc-12 (Debian 12.2.0-14+deb12u1) 12.2.0, \
+                  GNU ld (GNU Binutils for Debian) 2.40) #1 SMP PREEMPT Debian 1:6.12.34-1+rpt1~bookworm (2025-06-26)";
+        assert_eq!(kernel_build_version(pi), Some("1:6.12.34-1+rpt1~bookworm"));
         // Noyau non Debian : pas de version exploitable.
         assert_eq!(
             kernel_build_version("Linux version 6.8.0 (gcc (GCC) 13.2.0) #1 SMP"),

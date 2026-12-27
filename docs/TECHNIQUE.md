@@ -33,7 +33,7 @@
 ## 1. Objectif et périmètre
 
 Homeostat centralise l'**inventaire logiciel** et l'**application des mises à jour** d'un parc
-**Debian 13** et **Windows** (10/11/Server 2016+).
+**Debian 13** (amd64 et arm64, dont Raspberry Pi) et **Windows** (10/11/Server 2016+).
 
 | Fonction | Détail |
 |---|---|
@@ -162,8 +162,9 @@ homeostat/
 │   ├── server.toml.example       # configuration commentée (installée en /etc/homeostat/server.toml)
 │   ├── debian/                   # unités systemd + scripts mainteneur (postinst…)
 │   ├── scripts/                  # install-agent.sh / install-agent.ps1 (servis par le serveur)
-│   ├── tests/                    # essai réel de l'agent sous Windows (CI)
+│   ├── tests/                    # essais réels de l'agent sous Windows et sous Linux (CI)
 │   ├── zabbix/                   # modèles 7.0 et 8.0, produits par generate.py
+│   ├── build-agents.sh           # agents de toutes les architectures (aussi pour le Dockerfile)
 │   └── build-release.sh          # construit dist/ (debs + agents)
 ├── Dockerfile, docker-compose.yml
 ├── rust-toolchain.toml          # version de Rust fixée
@@ -182,7 +183,7 @@ homeostat/
 | **7171/tcp** | agent → serveur | HTTPS **mTLS** (CA interne) | Enrôlement, long-poll, inventaire, résultats + scripts/binaires d'installation |
 | sortant agents | agent → Internet/WSUS | selon OS | dépôts Debian, Windows Update / WSUS, sources winget, registres d'images Docker |
 | sortant serveur (optionnel) | serveur → IdP / annuaire / contacts | HTTPS / LDAP(S) / SMTP | OIDC, LDAP, notifications |
-| sortant serveur (optionnel) | serveur → `api.github.com` | HTTPS | intégration GitHub, une demande par projet et par jour |
+| sortant serveur (optionnel) | serveur → `api.github.com` | HTTPS | intégration GitHub, une demande par projet et par jour, et une pour Homeostat |
 | sortant serveur (optionnel) | serveur → Portainer | HTTPS (9443 par défaut) | intégration Portainer : relevé toutes les 5 min, redéploiements |
 | supervision (optionnel) | Zabbix → serveur | HTTPS sur 7272 | `GET /api/monitoring` |
 
@@ -445,7 +446,7 @@ résultat est réessayé 30 fois (backoff jusqu'à 5 min). Un job « envoyé » 
 | Clé / certificats | `/var/lib/homeostat-agent/` (0700, clé 0600) | `C:\ProgramData\Homeostat\` (ACL SYSTEM + Administrateurs) |
 | Journaux | `/var/log/homeostat-agent/*.log` (14 j) + `journalctl -u homeostat-agent` | `C:\ProgramData\Homeostat\logs\` (14 j) |
 
-### 7.2 Debian (13 « Trixie », fonctionne aussi sur 12 et dérivées)
+### 7.2 Debian (13 « Trixie » et 12, amd64 et arm64)
 
 * **Inventaire** : `dpkg-query -W` (paquets `ii` et `hi`, version, architecture, mainteneur, page du projet
   si elle est sur GitHub, avec alors son dépôt d'après `apt-cache policy`), `/etc/os-release`,
@@ -507,7 +508,9 @@ résultat est réessayé 30 fois (backoff jusqu'à 5 min). Un job « envoyé » 
 * **Message d'erreur** d'apt affiché dans le job et sur le host : les lignes `dpkg: error processing …`
   suivies de leur ligne de détail (elles **nomment le paquet** en cause), puis les lignes `E:` ;
   à défaut, les 3 dernières lignes de la sortie.
-* **Redémarrage requis** : `/run/reboot-required`, ou noyau plus récent dans `/boot`, ou paquet
+* **Redémarrage requis** : `/run/reboot-required`, ou noyau plus récent **de la même variante** dans `/boot`
+  (`-amd64`, `-rpi-v8`, `-rpi-2712`… : Raspberry Pi OS installe un noyau par modèle), ou modules du noyau en
+  cours remplacés par d'autres (`raspberrypi-kernel`, sans `vmlinuz`), ou paquet
   `linux-image-$(uname -r)` d'une autre version que celle du noyau en cours. Cette dernière est la
   **dernière** occurrence de `Debian <version>` dans `/proc/version` (la première est celle de gcc).
 * **Décision de redémarrage** après un patch (`reboot_decision`) :
@@ -685,7 +688,7 @@ des modes automatique/planifié) et par l'agent (au moment d'installer, sur la l
 | `windows_preview` | WU : titre « Preview » / « Préversion », ou MAJ facultative non sécurité (`BrowseOnly`) |
 | `drivers` | WU : `Type = 2` (pilote). Bannie par défaut |
 | `major` | premier composant numérique de la version qui augmente (époque Debian ignorée ; versions-dates ≥ 1990 ignorées). WU : mises à niveau de fonctionnalité |
-| `kernel` | APT : `linux-image-*`, `linux-headers-*`, `linux-modules-*`, `linux-kbuild-*`, `linux-signed-*` |
+| `kernel` | APT : `linux-image-*`, `linux-headers-*`, `linux-modules-*`, `linux-kbuild-*`, `linux-signed-*` ; Raspberry Pi : `raspberrypi-kernel*`, `raspberrypi-bootloader`, `raspi-firmware` |
 | `backports` | APT : `~bpo` dans la version, ou origine `backports` / `testing` / `unstable` / `experimental` / `sid` |
 
    Une MAJ peut porter plusieurs catégories (ex. `140.0b3` : bêta + majeure) ; la première bannie
@@ -755,6 +758,9 @@ demande ; agent ≥ 0.1.3) :
 * L'inventaire porte l'heure de démarrage (`boot_time`) et les services en échec (`failed_units`) :
   `systemctl list-units --state=failed` sous Debian ; sous Windows, services automatiques arrêtés
   avec un code d'erreur (hors 1077, « jamais démarré »).
+* **Jamais signalé** : `MapsBroker` (cartes hors connexion), qui s'arrête sur une erreur dès qu'il n'a rien à faire. Un
+  autre service s'ignore host par host depuis la fiche (*Ignorer sur ce host*) : plus d'alerte ni de message après un
+  redémarrage. La liste est dans l'onglet *Système*, pour le signaler de nouveau.
 * Le redémarrage est prouvé par le **changement** de l'heure de démarrage, donc sans dépendre de
   l'écart d'horloge entre l'agent et le serveur.
 * L'agent attend la fin du démarrage avant de relever les services (Debian :
@@ -835,7 +841,7 @@ Signale qu'un projet a publié une version que le dépôt du paquet ne propose p
 paquet pris sur GitHub ne passe pas par la signature du dépôt. Le host garde son état « à jour » et son compteur.
 
 * **Projets suivis** : un projet (`propriétaire/projet`) et les paquets installés à comparer. Homeostat propose les
-  paquets venus d'un autre dépôt que Debian, Ubuntu ou Proxmox et dont la page est sur GitHub (agent ≥ 0.3.8) ; un projet
+  paquets venus d'un autre dépôt que Debian, Ubuntu, Proxmox ou Raspberry Pi et dont la page est sur GitHub (agent ≥ 0.3.8) ; un projet
   s'ajoute aussi à la main, avec n'importe quel agent.
 * **Vérification** : une fois par jour et par projet, à une heure qui varie, ou « Vérifier maintenant ».
   `releases/latest`, ou la version la plus haute parmi les 20 dernières si les préversions sont incluses.
@@ -846,6 +852,10 @@ paquet pris sur GitHub ne passe pas par la signature du dépôt. Le host garde s
   donc `1.2.3`. Une étiquette sans numéro (`nightly`, une date) est affichée sans conclusion. Rien n'est annoncé si apt
   propose déjà cette version ou une plus récente.
 * **Ignorer cette version** la masque sur tous les hosts jusqu'à la suivante.
+* **Homeostat lui-même** : sa version s'affiche à côté du logo, suivie de « à jour », de « … disponible » (lien vers la
+  Release) ou de « non vérifiée ». Le serveur demande une fois par jour la dernière Release de `Dii4s/Homeostat`. Ce dépôt
+  est privé : il faut un jeton « fine-grained » limité à ce dépôt, avec *Contents* en lecture. « Non vérifiée » : intégration
+  désactivée, jeton absent ou sans accès, ou aucune réponse depuis trois jours. Rien ne se met à jour tout seul.
 * **Contacts** : `release.available`, une seule fois par version.
 
 ### Portainer
@@ -926,8 +936,8 @@ fichiers, embarqués dans le serveur.
 | Menu | Contenu |
 |---|---|
 | **Dashboard** | Hosts en ligne, MAJ en attente (dont sécurité), redémarrages requis, patchs réussis sur 30 jours ; répartition des hosts par état et par système ; courbe des MAJ en attente sur 30 jours (un relevé par jour, à partir de l'installation de la 0.2.0) ; derniers patchs ; alertes ouvertes. Chaque chiffre mène à la liste filtrée. |
-| **Hosts** | Liste filtrable (nom/IP, état, besoin : MAJ, sécurité ou redémarrage, OS, groupe), sélection multiple et actions groupées. **Ajouter un host** : commande d'installation, puis suivi en direct (agent connecté, inventaire reçu, prêt). Fiche host : état, problèmes à traiter, onglets **Mises à jour** (installation ciblée, **Bannir** / **Autoriser**, disques, réglage automatique), **Conteneurs** (si Docker est géré), **Système** (noyau, démarrage, groupe, notes), **Réseau**, **Applications**, **Patchs**, **Politique**. Actions : Scanner, Redémarrer, Réparer, Réenrôler, Supprimer, Patcher. |
-| **Groupes** | CRUD, membres, politique de groupe, *Scanner tout* / *Patcher tout* |
+| **Hosts** | Liste filtrable (nom/IP, état, besoin : MAJ, sécurité ou redémarrage, OS, groupe), sélection multiple et actions groupées, dont **Changer de groupe**. **Ajouter un host** : architectures disponibles, commande d'installation, puis suivi en direct (agent connecté, inventaire reçu, prêt). Fiche host : état, problèmes à traiter, onglets **Mises à jour** (installation ciblée, **Bannir** / **Autoriser**, disques, réglage automatique), **Conteneurs** (si Docker est géré), **Système** (noyau, démarrage, groupe, notes), **Réseau**, **Applications**, **Patchs**, **Politique**. Actions : Scanner, Redémarrer, Réparer, Réenrôler, Supprimer, Patcher. |
+| **Groupes** | CRUD, couleur (six au choix, ou aucune), membres (*Ajouter des hosts*), politique de groupe, *Scanner tout* / *Patcher tout*. Déplacer des hosts vers un groupe qui a sa propre politique affiche un avertissement |
 | **Planification** | Politique globale + tableau des politiques spécifiques avec prochaine exécution |
 | **Logiciels** | Inventaire transverse : un logiciel/paquet → versions présentes → hosts concernés |
 | **Patchs** | Historique filtrable des patchs, scans, redémarrages et réparations. Détail : étapes, avancement et **journal en direct**, MAJ appliquées, annulation ou abandon |
@@ -960,23 +970,25 @@ Droits : rubrique et niveau (5.5), « L » lecture, « M » modification, sur le
 | POST | `/auth/logout` · GET `/auth/me` (droits compris) | connecté |
 | POST | `/me/password` `{current,new}` | connecté (local) |
 | GET | `/me/mfa` · POST `/me/mfa/setup` `{password}` · `/enable` `{code}` · `/disable` `{password,code}` · `/codes` `{code}` | connecté (local, LDAP) |
-| GET | `/dashboard` · `/summary` (compteurs du menu) · `/search?q=` | connecté, filtré selon ses droits |
+| GET | `/dashboard` · `/summary` (compteurs du menu, version et dernière Release) · `/search?q=` | connecté, filtré selon ses droits |
 | GET | `/alerts?resolved&limit` · POST `/alerts/{id}/resolve` | alertes L · M |
 | GET/POST | `/hosts` (`?search&os&group&state`) / `{name, os, group_id, notes}` | hosts L · M |
 | POST | `/hosts/bulk` `{host_ids[] \| group_id, action, scope?, reboot?}` (hosts hors droits ignorés) | patchs ou conteneurs M |
+| POST | `/hosts/group` `{host_ids[], group_id \| null}` → `{moved, skipped}`, une ligne d'audit par host | hosts M (host et groupe d'arrivée) |
 | GET/PATCH/DELETE | `/hosts/{id}` | hosts L · M |
+| POST | `/hosts/{id}/units` `{unit, ignored}` (service à ne plus signaler) | alertes M |
 | POST | `/hosts/{id}/token` (nouveau jeton + commandes) | hosts M |
 | GET | `/hosts/{id}/packages?search&source` · `/hosts/{id}/updates` · `/hosts/{id}/containers` | hosts · patchs · conteneurs L |
 | POST | `/hosts/{id}/actions` `{action: scan\|upgrade\|containers\|reboot\|repair, scope?, reboot?, only?[], apply?, from_job?}` | patchs ou conteneurs M |
 | GET/POST/DELETE | `/hosts/{id}/bans` / `{pattern, note?}` / `/hosts/{id}/bans/{ban_id}` | planification M (lecture : patchs, conteneurs ou planification L) |
-| GET/POST | `/groups` · PUT/DELETE `/groups/{id}` | hosts L · M (création et suppression : tout le parc) |
+| GET/POST | `/groups` `{name, description, color?}` · PUT/DELETE `/groups/{id}` (`color` : `gray`, `blue`, `green`, `orange`, `red`, `violet` ou vide ; absente : inchangée) | hosts L · M (création et suppression : tout le parc) |
 | GET | `/policies` · GET/PUT/DELETE `/policies/{global\|group\|host}/{id}` | planification L · M |
 | GET | `/jobs?host&status&kind&limit` · `/jobs/{id}` · `/jobs/{id}/live?rev&from` | patchs ou conteneurs L |
 | POST | `/jobs/{id}/cancel` (en attente : annulé ; en cours : abandonné → échec, sauf redéploiement par Portainer) | patchs ou conteneurs M |
 | GET | `/software?q=` · `/software?name=&source=` | hosts L |
 | GET | `/audit?q&limit` | audit L |
 | GET | `/logs?limit` | admin |
-| GET | `/settings` (sans le droit : version et fuseaux seulement) | paramètres L |
+| GET | `/settings` (sans le droit : version, fuseaux et architectures des agents seulement) | paramètres L |
 | PUT | `/settings/addresses` `{fallbacks: null \| [..]}` | paramètres M |
 | PUT | `/settings/mfa` `{required: none\|write\|all}` | admin |
 | GET/POST | `/contacts` · PUT/DELETE `/contacts/{id}` · POST `/contacts/test` | paramètres L · M |
@@ -1116,14 +1128,15 @@ Fichier `<data_dir>/homeostat.db` (mode WAL, clés étrangères actives). Migrat
 | `user_groups`, `user_group_members`, `user_group_hosts` | groupes d'utilisateurs : droits par rubrique, membres, groupes de hosts concernés |
 | `sessions` | hash du jeton, CSRF, expiration |
 | `oidc_states` | state/nonce/verifier transitoires (15 min) |
-| `groups` | groupes de hosts |
-| `hosts` | id (UUID = CN du certificat), nom, OS déclaré, groupe, statut, jeton d'enrôlement (hash), empreinte du certificat, infos système, dernier contact, dernier créneau planifié, erreur de rafraîchissement des MAJ (et depuis quand), espace disque (`disks`, JSON), alertes déjà envoyées (`disk_low_notified`, `offline_notified`), adresse par laquelle l'agent joint le serveur (`via`) |
+| `groups` | groupes de hosts, avec leur couleur |
+| `hosts` | id (UUID = CN du certificat), nom, OS déclaré, groupe, statut, jeton d'enrôlement (hash), empreinte du certificat, infos système, dernier contact, dernier créneau planifié, erreur de rafraîchissement des MAJ (et depuis quand), espace disque (`disks`, JSON), alertes déjà envoyées (`disk_low_notified`, `offline_notified`), adresse par laquelle l'agent joint le serveur (`via`), services ignorés (`ignored_units`) |
 | `packages` | inventaire installé (remplacé à chaque inventaire), `user_name` = compte pour une application Windows par utilisateur, page GitHub (`homepage`) et dépôt apt (`origin`) |
 | `updates` | MAJ disponibles (remplacées à chaque inventaire), origine APT/winget, catégorie WU, `banned` = raison ou NULL, `held` = retenue par `apt-mark hold` |
 | `containers` | conteneurs relevés : image, projet et service Compose, état, `banned`, `rejected` = version refusée |
 | `contacts` | contacts de notification : moyen et réglages (secrets compris), événements, dernier envoi, dernière erreur |
 | `integrations` | par service : activé, jeton chiffré, dernier contact, dernière erreur, attente demandée |
 | `github_projects` | projets suivis : paquets, dernière version, ETag, prochaine vérification, version ignorée, version annoncée |
+| `homeostat_release` | dernière version d'Homeostat publiée (une ligne) |
 | `portainers` | adresse, clé chiffrée, empreinte acceptée, host et environnement, dernier contact, dernière erreur |
 | `portainer_stacks`, `portainer_images` | stacks : état, raison de ne pas y toucher, automatique, ordre ; dernière empreinte de chaque image dans son registre |
 | `host_bans` | bannissements par host : motif, note, auteur, date |
@@ -1212,8 +1225,8 @@ Le `postinst` :
 5. affiche l'URL et le **fichier** où lire le mot de passe admin initial (jamais le mot de passe : apt garde cette
    sortie dans ses journaux).
 
-Le paquet serveur **embarque les agents** (`/usr/share/homeostat/agents/` : `.deb` agent,
-binaire Linux, `.exe` Windows, `install-agent.ps1`) : les commandes « Ajouter un host » fonctionnent
+Le paquet serveur **embarque les agents** (`/usr/share/homeostat/agents/` : `.deb` et
+binaire Linux en amd64 et arm64, `.exe` Windows, `install-agent.ps1`) : les commandes « Ajouter un host » fonctionnent
 sans accès Internet.
 
 Désinstallation : `apt remove homeostat-server` (données conservées) ;
@@ -1229,7 +1242,7 @@ docker compose up -d --build
 docker compose exec homeostat cat /data/initial-admin-password
 ```
 
-* Image multi-étapes : compilation (serveur + agent Linux + agent Windows cross + `.deb` agent)
+* Image multi-étapes : compilation (serveur, agents Linux amd64 et arm64, agent Windows, `.deb`)
   puis runtime `debian:trixie-slim`, utilisateur non-root `homeostat` (uid 7272).
 * Volume `/data` : base, PKI, journaux (`/data/logs`). **À sauvegarder** (§ 19).
 * Ports publiés : `7272` (UI) et `7171` (agents).
@@ -1254,7 +1267,9 @@ docker compose exec homeostat cat /data/initial-admin-password
 **Hosts → Ajouter un host** → nom, **Debian** ou **Windows**, groupe → copier la commande.
 
 * Debian : exécuter en root/sudo. Le script installe le `.deb` (ou le binaire seul en repli),
-  enrôle et démarre `homeostat-agent`. Prérequis : `curl`.
+  enrôle et démarre `homeostat-agent`. Prérequis : `curl`. L'architecture est détectée (amd64 ou arm64) ; si le
+  serveur n'a pas l'agent correspondant, le script le dit et n'installe rien.
+* Raspberry Pi : système **64 bits** (`dpkg --print-architecture` → `arm64`). En 32 bits (`armhf`), pas d'agent.
 * Windows : coller dans **Windows PowerShell 5.1 en administrateur**. Installe dans
   `C:\Program Files\Homeostat`, verrouille `C:\ProgramData\Homeostat`, enrôle, crée et
   démarre le service `HomeostatAgent`.
@@ -1263,7 +1278,7 @@ docker compose exec homeostat cat /data/initial-admin-password
 
 ```bash
 # Debian
-apt install ./homeostat-agent_<version>-1_amd64.deb
+apt install ./homeostat-agent_<version>-1_amd64.deb     # ou _arm64.deb
 homeostat-agent enroll --server https://patch.corp.lan:7171 --token <JETON> --ca-fingerprint sha256:<…>
 systemctl enable --now homeostat-agent
 ```
@@ -1288,8 +1303,8 @@ lancer `enroll` sur chaque machine.
 
 ## 18. Build, CI et releases
 
-Prérequis : `rustup`, `mingw-w64`, `cargo install cargo-deb`. La version de Rust est **fixée** par
-`rust-toolchain.toml` (`rustup` l'installe tout seul, cible Windows comprise) et répétée dans le
+Prérequis : `rustup`, `mingw-w64`, `gcc-aarch64-linux-gnu`, `libc6-dev-arm64-cross`, `cargo install cargo-deb`. La version de Rust est **fixée** par
+`rust-toolchain.toml` (`rustup` l'installe tout seul, cibles Windows et arm64 comprises) et répétée dans le
 `Dockerfile` ; la CI refuse deux versions différentes. Elle ne change que par un commit : la 0.3.6,
 compilée par un Rust 1.101.0 arrivé entre deux Releases, a donné un agent Windows qui plante au
 démarrage.
@@ -1302,6 +1317,9 @@ cargo build -p homeostat-agent --target x86_64-pc-windows-gnu
 bash packaging/build-release.sh            # → dist/*.deb, dist/agents/*, SHA256SUMS
 ```
 
+La Release et l'image Docker se compilent sous **Debian 12** : un agent lié à une glibc plus récente ne démarre pas
+sur Debian 12. `build-agents.sh` refuse un agent qui demande plus que la glibc 2.36.
+
 GitHub Actions :
 
 * **ci.yml** (push/PR) : tests, clippy `-D warnings` (Linux et cible Windows), contrôle syntaxique des
@@ -1312,9 +1330,12 @@ GitHub Actions :
   commande d'installation de l'interface, mise à jour depuis une version publiée, et quatre échecs
   provoqués (exe illisible, exe qui plante, service qui ne démarre pas, jeton refusé) après lesquels
   l'ancien agent doit tourner. Ce script installe et désinstalle le service : machine jetable uniquement.
+  **Essai réel sous Linux** (`packaging/tests/agent-linux.sh`, runners amd64 et **arm64** avec systemd) : serveur sans
+  agent pour l'architecture, commande d'installation de l'interface, inventaire, scan, patch, redémarrage du service,
+  réinstallation, binaire seul. Machine jetable uniquement, là aussi.
 * **release.yml** : après une CI verte sur `main`, si la version de `Cargo.toml` n'a pas encore de tag
-  (ou sur un tag `v*` poussé à la main) : `build-release.sh`, puis l'exe obtenu est lancé sous Windows,
-  puis seulement tag `v<version>` et publication d'une **GitHub Release** (debs,
+  (ou sur un tag `v*` poussé à la main) : `build-release.sh`, puis l'exe obtenu est lancé sous Windows et les agents
+  Linux sont installés sur Debian 12 et 13, en amd64 et arm64, puis seulement tag `v<version>` et publication d'une **GitHub Release** (debs,
   exe Windows, binaire Linux, `install-agent.ps1`, sommes SHA-256). Visibilité de la Release =
   celle du dépôt (privé). **Aucune image n'est publiée sur un registre** : l'image Docker est
   construite localement (`docker compose up -d --build`, tag `homeostat:local`).
@@ -1408,7 +1429,7 @@ bloquée, et garde le fichier en place.
 * **0.3.1** : les corrections de conteneurs, d'apt et de Windows Update sont dans l'agent, le mettre à jour aussi.
 * **0.3.2** : un job perdu n'est détecté qu'avec un serveur et un agent 0.3.2.
 * **0.3.4** : l'adresse de secours (IP) demande un agent 0.3.4.
-* **0.3.5** et suivantes : rien à faire sur les agents 0.3.4, sauf mention dans `CHANGELOG.md`.
+* **0.3.5** à 0.3.8 : rien à faire sur les agents 0.3.4, sauf mention dans `CHANGELOG.md`.
 
 ### Dépannage
 
@@ -1429,6 +1450,8 @@ bloquée, et garde le fichier en place.
 | Windows : erreur WUA `0x8024402C` / `0x80072EE2` | Accès Windows Update/WSUS (proxy, GPO) |
 | Patch planifié non déclenché | Vérifier fuseau horaire, jours, la fenêtre de 59 min, et que le host est `active` |
 | Conteneur « Non vérifié » | Registre injoignable, limite de demandes atteinte ou image privée : `sudo docker login <registre>` sur la machine |
+| Installation : « pas d'agent pour … sur ce serveur » | Serveur antérieur à l'arm64 : le mettre à jour. `armhf` : système 32 bits, non pris en charge |
+| Version « non vérifiée » à côté du logo | Intégration GitHub désactivée, ou jeton sans accès au dépôt privé `Dii4s/Homeostat` |
 | Intégration GitHub : « injoignable » | Le serveur doit joindre `api.github.com` en HTTPS |
 | Zabbix : `401` sur `homeostat.status` | Jeton remplacé ou révoqué : remettre le nouveau dans `{$HOMEOSTAT.TOKEN}` |
 | Mot de passe admin perdu | `homeostat-server reset-password admin` |
@@ -1453,7 +1476,7 @@ Limites actuelles :
 * Double authentification par application seulement (pas de clé de sécurité FIDO2/WebAuthn).
 * La CA interne n'a pas de rotation automatique (validité 20 ans) ; la révocation reste par
   suppression du host (pas de CRL/OCSP, inutile avec la liste blanche d'empreintes).
-* Agents **amd64** uniquement dans les artefacts (le code compile pour arm64 : ajouter la cible au build).
+* Agents Linux **amd64** et **arm64** seulement (pas de Raspberry Pi en 32 bits), agent Windows et serveur en amd64.
 * Pas d'auto-mise à jour des agents (redéployer le `.deb` / relancer la commande Windows).
 * Pas de pré/post-scripts (ex. vider un nœud de cluster avant patch).
 * Pas de fenêtre de maintenance avec heure de fin ni de déploiement par vagues (canary).
@@ -1470,5 +1493,5 @@ Suggestions d'évolution (par priorité) :
 4. **Fenêtres de maintenance** (début/fin) et report automatique.
 5. **Corrélation CVE** (Debian Security Tracker / MSRC) et score de risque par host.
 6. Export **CSV/PDF** de conformité, endpoint **/metrics** Prometheus.
-7. Agents **arm64**, support **Ubuntu** et **RHEL/dnf**, paquet **MSI** signé pour GPO/Intune.
+7. Support **Ubuntu** et **RHEL/dnf**, paquet **MSI** signé pour GPO/Intune.
 8. Haute disponibilité : PostgreSQL en option.

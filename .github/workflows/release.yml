@@ -4,8 +4,8 @@ name: Release
 # - automatiquement après une CI verte sur main, si la version de Cargo.toml n'a pas
 #   encore de tag ;
 # - ou par un tag v* poussé à la main.
-# Ordre : construction, essai de l'exe sous Windows, puis seulement tag et Release.
-# Un exe qui ne démarre pas ne laisse donc ni tag ni Release.
+# Ordre : construction, essai des agents (Windows, Debian 12 et 13, amd64 et arm64), puis
+# seulement tag et Release. Un agent qui ne démarre pas ne laisse donc ni tag ni Release.
 # La description vient de CHANGELOG.md. Le job « notes » la remet aussi à jour sur les
 # Releases déjà publiées : corriger CHANGELOG.md suffit.
 on:
@@ -49,6 +49,11 @@ jobs:
     # Tag poussé à la main ou lancement manuel : le job « version » est sauté.
     if: always() && needs.version.result != 'failure' && (github.event_name != 'workflow_run' || needs.version.outputs.tag != '')
     runs-on: ubuntu-24.04
+    # Debian 12 : compilés sur plus récent, les agents n'y démarreraient pas.
+    container: rust:1.100.1-bookworm
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
         with:
@@ -58,15 +63,15 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Outils
         run: |
-          sudo apt-get update && sudo apt-get install -y mingw-w64
+          apt-get update && apt-get install -y --no-install-recommends mingw-w64 dpkg-dev gcc-aarch64-linux-gnu libc6-dev-arm64-cross
           cargo install cargo-deb --locked --version ^2
       - name: Build
         run: bash packaging/build-release.sh
       - name: SHA256SUMS vérifie les fichiers tels qu'ils se téléchargent
         run: |
           mkdir "$RUNNER_TEMP/dl"
-          cp dist/*.deb dist/agents/homeostat-agent-*-amd64* dist/agents/install-agent.ps1 dist/SHA256SUMS "$RUNNER_TEMP/dl"
-          cd "$RUNNER_TEMP/dl" && sha256sum -c SHA256SUMS && [ "$(wc -l < SHA256SUMS)" = 5 ]
+          cp dist/*.deb dist/agents/homeostat-agent-*-{amd64,arm64}* dist/agents/install-agent.ps1 dist/SHA256SUMS "$RUNNER_TEMP/dl"
+          cd "$RUNNER_TEMP/dl" && sha256sum -c SHA256SUMS && [ "$(wc -l < SHA256SUMS)" = 7 ]
       - uses: actions/upload-artifact@v4
         with:
           name: homeostat-dist
@@ -96,9 +101,38 @@ jobs:
           & $exe status
           if ($LASTEXITCODE -ne 0) { exit 1 }
 
+  # Les paquets publiés eux-mêmes, sur les Debian prises en charge.
+  debian:
+    needs: packages
+    if: always() && needs.packages.result == 'success'
+    strategy:
+      matrix:
+        include:
+          - { arch: amd64, os: ubuntu-24.04 }
+          - { arch: arm64, os: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: homeostat-dist
+          path: dist
+      - name: L'agent s'installe et lit la machine
+        run: |
+          for v in 12 13; do
+            echo "== Debian $v ${{ matrix.arch }}"
+            docker run --rm -v "$PWD/dist:/dist:ro" debian:$v bash -euc '
+              apt-get update -qq
+              apt-get install -y -qq /dist/homeostat-agent_*_${{ matrix.arch }}.deb >/dev/null
+              homeostat-agent --version
+              homeostat-agent inventory > /tmp/i.json
+              grep -q "\"name\": *\"libc6\"" /tmp/i.json
+              install -m 755 /dist/agents/homeostat-agent-linux-${{ matrix.arch }} /tmp/seul && /tmp/seul --version'
+          done
+
   publish:
-    needs: [version, packages, windows]
-    if: always() && needs.windows.result == 'success' && (needs.version.outputs.tag != '' || startsWith(github.ref, 'refs/tags/v'))
+    needs: [version, packages, windows, debian]
+    if: always() && needs.windows.result == 'success' && needs.debian.result == 'success' && (needs.version.outputs.tag != '' || startsWith(github.ref, 'refs/tags/v'))
     runs-on: ubuntu-24.04
     env:
       TAG: ${{ needs.version.outputs.tag || github.ref_name }}
@@ -128,6 +162,7 @@ jobs:
             dist/*.deb
             dist/agents/homeostat-agent-windows-amd64.exe
             dist/agents/homeostat-agent-linux-amd64
+            dist/agents/homeostat-agent-linux-arm64
             dist/agents/install-agent.ps1
             dist/SHA256SUMS
 

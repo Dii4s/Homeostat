@@ -28,6 +28,7 @@ pub struct HostRow {
     pub os: String,
     pub group_id: Option<i64>,
     pub group_name: Option<String>,
+    pub group_color: Option<String>,
     pub status: String,
     pub notes: String,
     pub hostname: Option<String>,
@@ -43,8 +44,10 @@ pub struct HostRow {
     pub update_error_since: Option<String>,
     /// JSON `[{mount, total_bytes, free_bytes}]`.
     pub disks: String,
-    /// JSON : services en échec au dernier inventaire.
+    /// JSON : services en échec au dernier inventaire, sans ceux à ne pas signaler.
     pub failed_units: String,
+    /// JSON : services dont l'échec n'est plus signalé.
+    pub ignored_units: String,
     pub reboot_pending_since: Option<String>,
     pub reboot_job_id: Option<i64>,
     /// JSON : bilan du dernier redémarrage lancé par Homeostat.
@@ -140,9 +143,9 @@ impl HostRow {
 }
 
 const HOST_SELECT: &str = "
-SELECT h.id, h.name, h.os, h.group_id, g.name AS group_name, h.status, h.notes, h.hostname, h.os_name, h.os_version,
+SELECT h.id, h.name, h.os, h.group_id, g.name AS group_name, g.color AS group_color, h.status, h.notes, h.hostname, h.os_name, h.os_version,
        h.kernel, h.arch, h.ip_addresses, h.agent_version, h.reboot_required, h.warnings, h.update_error, h.update_error_since,
-       h.disks, h.failed_units, h.reboot_pending_since, h.reboot_job_id, h.reboot_check, h.reboot_late_notified, h.offline_notified, h.last_seen, h.last_inventory_at,
+       h.disks, h.failed_units, h.ignored_units, h.reboot_pending_since, h.reboot_job_id, h.reboot_check, h.reboot_late_notified, h.offline_notified, h.last_seen, h.last_inventory_at,
        h.boot_time, h.enrolled_at, h.cert_expires_at, h.via,
        h.created_at, h.enroll_expires_at,
        (SELECT COUNT(*) FROM updates u WHERE u.host_id = h.id AND u.banned IS NULL) AS pending_updates,
@@ -177,6 +180,12 @@ fn compute_state(st: &AppState, h: &mut HostRow) {
     let disks: Vec<homeostat_common::DiskUsage> =
         serde_json::from_str(&h.disks).unwrap_or_default();
     h.disk_alerts = crate::health::disk_alerts(&st.cfg.agents, &h.os, &disks);
+    let list = |s: &str| serde_json::from_str::<Vec<String>>(s).unwrap_or_default();
+    h.failed_units = json!(crate::health::reported_units(
+        &list(&h.failed_units),
+        &list(&h.ignored_units)
+    ))
+    .to_string();
     h.reboot_late =
         h.reboot_pending_since.is_some() && h.reboot_late_notified == crate::health::LATE_ALERTED;
     h.docker_issue = h
@@ -490,6 +499,112 @@ pub async fn update_host(
         .seen_by(&u)
         .map(Json)
         .ok_or_else(ApiError::not_found)
+}
+
+#[derive(Deserialize)]
+pub struct MoveReq {
+    host_ids: Vec<String>,
+    /// Absent ou `null` : sans groupe.
+    group_id: Option<i64>,
+}
+
+/// Range plusieurs hosts dans un groupe. Mêmes droits, host par host, que depuis leur fiche.
+pub async fn move_hosts(
+    State(st): State<Shared>,
+    u: CurrentUser,
+    Json(m): Json<MoveReq>,
+) -> ApiResult<Json<Value>> {
+    enough_for_group(&u, m.group_id)?;
+    let to: Option<String> = match m.group_id {
+        None => None,
+        Some(g) => Some(
+            sqlx::query_scalar("SELECT name FROM groups WHERE id = ?")
+                .bind(g)
+                .fetch_optional(&st.db)
+                .await?
+                .ok_or_else(ApiError::not_found)?,
+        ),
+    };
+    let (mut moved, mut skipped) = (vec![], vec![]);
+    for h in hosts_for(&st, &u).await? {
+        if !m.host_ids.contains(&h.id) || h.group_id == m.group_id {
+            continue;
+        }
+        if u.access.on(Area::Hosts, h.group_id) < Right::Write {
+            skipped.push(json!({"host": h.name, "reason": "hors de vos droits"}));
+            continue;
+        }
+        sqlx::query("UPDATE hosts SET group_id = ? WHERE id = ?")
+            .bind(m.group_id)
+            .bind(&h.id)
+            .execute(&st.db)
+            .await?;
+        // Changement de groupe = autre politique héritée.
+        policy::refresh_banned(&st.db, &h.id, m.group_id).await?;
+        crate::alerts::check_host(&st, &h.id).await;
+        db::audit(
+            &st.db,
+            &u.username,
+            "host.moved",
+            &h.name,
+            format!(
+                "{} → {}",
+                h.group_name.as_deref().unwrap_or("sans groupe"),
+                to.as_deref().unwrap_or("sans groupe")
+            ),
+        )
+        .await;
+        moved.push(h.name);
+    }
+    Ok(Json(json!({ "moved": moved, "skipped": skipped })))
+}
+
+#[derive(Deserialize)]
+pub struct UnitReq {
+    unit: String,
+    ignored: bool,
+}
+
+/// Ne plus signaler l'échec d'un service sur ce host, ou le signaler de nouveau.
+pub async fn ignore_unit(
+    State(st): State<Shared>,
+    u: CurrentUser,
+    Path(id): Path<String>,
+    Json(r): Json<UnitReq>,
+) -> ApiResult<StatusCode> {
+    let h = host_for(&st, &u, &id, Area::Alerts, Right::Write).await?;
+    let unit = r.unit.trim();
+    if unit.is_empty() || unit.len() > 256 {
+        return Err(ApiError::bad("service invalide"));
+    }
+    let mut list: Vec<String> = serde_json::from_str(&h.ignored_units).unwrap_or_default();
+    list.retain(|x| !x.eq_ignore_ascii_case(unit));
+    if r.ignored {
+        list.push(unit.into());
+        list.sort_unstable();
+    }
+    if list.len() > 100 {
+        return Err(ApiError::bad("100 services ignorés au plus"));
+    }
+    sqlx::query("UPDATE hosts SET ignored_units = ? WHERE id = ?")
+        .bind(json!(list).to_string())
+        .bind(&id)
+        .execute(&st.db)
+        .await?;
+    db::audit(
+        &st.db,
+        &u.username,
+        if r.ignored {
+            "host.unit_ignored"
+        } else {
+            "host.unit_watched"
+        },
+        &h.name,
+        unit,
+    )
+    .await;
+    crate::alerts::check_host(&st, &id).await;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub async fn delete_host(
@@ -919,6 +1034,11 @@ pub async fn bulk_action(
         .collect();
     let mut created = vec![];
     let mut skipped = vec![];
+    for h in hosts.iter().filter(|h| h.status != "active") {
+        if b.host_ids.contains(&h.id) {
+            skipped.push(json!({"host": h.name, "reason": "agent pas encore enrôlé"}));
+        }
+    }
     if b.action.action == "repair" {
         return Err(ApiError::bad(
             "la réparation se lance host par host, après aperçu",
@@ -1076,22 +1196,23 @@ pub async fn list_policies(State(st): State<Shared>, u: CurrentUser) -> ApiResul
             Err(e) if [StatusCode::FORBIDDEN, StatusCode::NOT_FOUND].contains(&e.0) => continue,
             r => r?,
         }
-        let label: Option<String> = match p.scope.as_str() {
+        let label: Option<(String, String)> = match p.scope.as_str() {
             "group" => {
-                sqlx::query_scalar("SELECT name FROM groups WHERE id = ?")
+                sqlx::query_as("SELECT name, color FROM groups WHERE id = ?")
                     .bind(&p.scope_id)
                     .fetch_optional(&st.db)
                     .await?
             }
             "host" => {
-                sqlx::query_scalar("SELECT name FROM hosts WHERE id = ?")
+                sqlx::query_as("SELECT name, '' FROM hosts WHERE id = ?")
                     .bind(&p.scope_id)
                     .fetch_optional(&st.db)
                     .await?
             }
-            _ => Some("Globale".into()),
+            _ => Some(("Globale".into(), String::new())),
         };
-        out.push(json!({ "policy": p, "label": label, "next_run": p.next_run(now).map(db::fmt) }));
+        let (label, color) = label.unzip();
+        out.push(json!({ "policy": p, "label": label, "color": color, "next_run": p.next_run(now).map(db::fmt) }));
     }
     Ok(Json(json!(out)))
 }
@@ -1101,8 +1222,8 @@ pub async fn list_policies(State(st): State<Shared>, u: CurrentUser) -> ApiResul
 // ---------------------------------------------------------------------------
 
 pub async fn list_groups(State(st): State<Shared>, u: CurrentUser) -> ApiResult<Json<Value>> {
-    let rows: Vec<(i64, String, String, i64, Option<String>)> = sqlx::query_as(
-        "SELECT g.id, g.name, g.description, (SELECT COUNT(*) FROM hosts h WHERE h.group_id = g.id),
+    let rows: Vec<(i64, String, String, String, i64, Option<String>)> = sqlx::query_as(
+        "SELECT g.id, g.name, g.description, g.color, (SELECT COUNT(*) FROM hosts h WHERE h.group_id = g.id),
                 (SELECT p.mode FROM policies p WHERE p.scope = 'group' AND p.scope_id = CAST(g.id AS TEXT))
          FROM groups g ORDER BY g.name",
     )
@@ -1111,18 +1232,50 @@ pub async fn list_groups(State(st): State<Shared>, u: CurrentUser) -> ApiResult<
     Ok(Json(json!(rows
         .into_iter()
         .filter(|g| u.access.on(Area::Hosts, Some(g.0)) >= Right::Read)
-        .map(|(id, name, desc, n, mode)| {
+        .map(|(id, name, desc, color, n, mode)| {
             let mode = mode.filter(|_| u.access.on(Area::Policies, Some(id)) >= Right::Read);
-            json!({"id": id, "name": name, "description": desc, "host_count": n, "policy_mode": mode, "rights": u.access.rights_on(Some(id))})
+            json!({"id": id, "name": name, "description": desc, "color": color, "host_count": n, "policy_mode": mode, "rights": u.access.rights_on(Some(id))})
         })
         .collect::<Vec<_>>())))
 }
+
+/// Couleurs proposées pour un groupe. Fixes : chacune reste lisible en clair et en sombre
+/// (`style.css`, `.group-…`).
+const GROUP_COLORS: [(&str, &str); 6] = [
+    ("gray", "gris"),
+    ("blue", "bleu"),
+    ("green", "vert"),
+    ("orange", "orange"),
+    ("red", "rouge"),
+    ("violet", "violet"),
+];
 
 #[derive(Deserialize)]
 pub struct GroupReq {
     name: String,
     #[serde(default)]
     description: String,
+    /// Absente : inchangée. Vide : aucune.
+    color: Option<String>,
+}
+
+impl GroupReq {
+    /// Nom, et détail pour l'audit si une couleur est donnée.
+    fn check(&self) -> ApiResult<(&str, String)> {
+        let name = self.name.trim();
+        if name.is_empty() {
+            return Err(ApiError::bad("nom requis"));
+        }
+        let details = match self.color.as_deref() {
+            None => String::new(),
+            Some("") => "sans couleur".into(),
+            Some(c) => match GROUP_COLORS.iter().find(|(k, _)| *k == c) {
+                Some((_, label)) => format!("couleur : {label}"),
+                None => return Err(ApiError::bad("couleur inconnue")),
+            },
+        };
+        Ok((name, details))
+    }
 }
 
 pub async fn create_group(
@@ -1131,17 +1284,16 @@ pub async fn create_group(
     Json(g): Json<GroupReq>,
 ) -> ApiResult<Json<Value>> {
     u.need_everywhere(Area::Hosts, Right::Write)?;
-    let name = g.name.trim();
-    if name.is_empty() {
-        return Err(ApiError::bad("nom requis"));
-    }
-    let id: i64 =
-        sqlx::query_scalar("INSERT INTO groups (name, description) VALUES (?, ?) RETURNING id")
-            .bind(name)
-            .bind(&g.description)
-            .fetch_one(&st.db)
-            .await?;
-    db::audit(&st.db, &u.username, "group.created", name, "").await;
+    let (name, details) = g.check()?;
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO groups (name, description, color) VALUES (?, ?, ?) RETURNING id",
+    )
+    .bind(name)
+    .bind(&g.description)
+    .bind(g.color.as_deref().unwrap_or_default())
+    .fetch_one(&st.db)
+    .await?;
+    db::audit(&st.db, &u.username, "group.created", name, details).await;
     Ok(Json(json!({ "id": id })))
 }
 
@@ -1152,16 +1304,20 @@ pub async fn update_group(
     Json(g): Json<GroupReq>,
 ) -> ApiResult<StatusCode> {
     u.need_on(Area::Hosts, Right::Write, Some(id))?;
-    let r = sqlx::query("UPDATE groups SET name = ?, description = ? WHERE id = ?")
-        .bind(g.name.trim())
-        .bind(&g.description)
-        .bind(id)
-        .execute(&st.db)
-        .await?;
+    let (name, details) = g.check()?;
+    let r = sqlx::query(
+        "UPDATE groups SET name = ?, description = ?, color = COALESCE(?, color) WHERE id = ?",
+    )
+    .bind(name)
+    .bind(&g.description)
+    .bind(&g.color)
+    .bind(id)
+    .execute(&st.db)
+    .await?;
     if r.rows_affected() == 0 {
         return Err(ApiError::not_found());
     }
-    db::audit(&st.db, &u.username, "group.updated", g.name.trim(), "").await;
+    db::audit(&st.db, &u.username, "group.updated", name, details).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1629,9 +1785,11 @@ pub async fn settings(State(st): State<Shared>, u: CurrentUser) -> ApiResult<Jso
     let timezones: Vec<&str> = chrono_tz::TZ_VARIANTS.iter().map(|t| t.name()).collect();
     // Version et fuseaux servent à toute l'interface.
     if u.access.anywhere(Area::Settings) < Right::Read {
-        return Ok(Json(
-            json!({ "version": env!("CARGO_PKG_VERSION"), "timezones": timezones }),
-        ));
+        return Ok(Json(json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "timezones": timezones,
+            "agent_archs": scripts::agent_archs(&st),
+        })));
     }
     let a = &st.cfg.auth;
     let mut v = json!({
@@ -1640,6 +1798,7 @@ pub async fn settings(State(st): State<Shared>, u: CurrentUser) -> ApiResult<Jso
         "agent_url": st.cfg.agent_url(),
         "ca_fingerprint": st.pki.ca_fingerprint,
         "server_cert_sha256": st.pki.server_cert_sha256,
+        "agent_archs": scripts::agent_archs(&st),
         "downloads": scripts::list_downloads(&st),
         "auth": {
             "local": a.local.enabled,

@@ -37,14 +37,24 @@ fi
 
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 
+# 0 : téléchargé ; 1 : absent de ce serveur ; autre problème : arrêt.
+fetch() {
+  local code
+  code="$("${CURL[@]}" -w '%{http_code}' -o "$TMP/$1" "$SERVER/downloads/$2" 2>"$TMP/err")" && return 0
+  [ "$code" = 404 ] && return 1
+  die "téléchargement de $2 impossible : $(tail -n1 "$TMP/err")"
+}
+
 log "téléchargement de l'agent ($ARCH) depuis $SERVER"
-if "${CURL[@]}" -o "$TMP/homeostat-agent.deb" "$SERVER/downloads/homeostat-agent_${ARCH}.deb"; then
+if fetch homeostat-agent.deb "homeostat-agent_${ARCH}.deb"; then
   log "installation du paquet"
   DEBIAN_FRONTEND=noninteractive apt-get install -y -q "$TMP/homeostat-agent.deb" >/dev/null
 else
+  if ! fetch homeostat-agent "homeostat-agent-linux-${ARCH}"; then
+    KNOWN="$("${CURL[@]}" "$SERVER/api/v1/downloads" 2>/dev/null | grep -o 'homeostat-agent_[a-z0-9]*\.deb' | sed 's/.*_//; s/\.deb//' | sort -u | paste -sd' ' || true)"
+    die "pas d'agent pour $ARCH sur ce serveur (il a : ${KNOWN:-aucun agent Linux}). Mettre le serveur Homeostat à jour, ou voir docs/TECHNIQUE.md, section 17."
+  fi
   log "paquet .deb indisponible, installation du binaire seul"
-  "${CURL[@]}" -o "$TMP/homeostat-agent" "$SERVER/downloads/homeostat-agent-linux-${ARCH}" \
-    || die "aucun binaire agent disponible sur le serveur (voir docs/TECHNIQUE.md, section téléchargements)"
   install -m 0755 "$TMP/homeostat-agent" /usr/bin/homeostat-agent
   install -d -m 0755 /etc/homeostat
   install -d -m 0700 /var/lib/homeostat-agent /var/log/homeostat-agent

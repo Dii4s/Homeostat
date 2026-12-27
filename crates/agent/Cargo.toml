@@ -46,7 +46,9 @@ maintainer = "Homeostat <admin@localhost>"
 copyright = "2026, Homeostat"
 section = "admin"
 priority = "optional"
-depends = "$auto, apt"
+# En clair : « $auto » ne sait pas lire les dépendances du binaire arm64 depuis une machine amd64.
+# La glibc est celle de Debian 12, vérifiée par packaging/build-agents.sh.
+depends = "libc6 (>= 2.36), libgcc-s1, apt"
 extended-description = """\
 Agent Homeostat : remonte l'inventaire des paquets et les mises a jour disponibles \
 au serveur central et applique les patchs selon la politique definie."""

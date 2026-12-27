@@ -19,6 +19,7 @@ jobs:
         run: |
           V=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
           [ -n "$V" ] && grep -q "^FROM rust:$V-" Dockerfile && grep -q "^ENV RUSTUP_TOOLCHAIN=$V$" Dockerfile
+          for f in ci release; do grep -q "container: rust:$V-bookworm" .github/workflows/$f.yml; done
       - uses: Swatinem/rust-cache@v2
       - name: mingw-w64
         run: sudo apt-get update && sudo apt-get install -y mingw-w64
@@ -36,7 +37,7 @@ jobs:
       - name: Version décrite dans CHANGELOG.md
         run: sh packaging/release-notes.sh "$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
       - name: Scripts shell
-        run: bash -n packaging/scripts/install-agent.sh && for f in packaging/debian/*/*; do sh -n "$f"; done
+        run: bash -n packaging/scripts/install-agent.sh && bash -n packaging/tests/agent-linux.sh && for f in packaging/debian/*/*; do sh -n "$f"; done
 
   # L'agent Windows est compilé sous Linux : rien ne prouve qu'il démarre tant qu'il n'a pas
   # été lancé sous Windows (la 0.3.6 plantait dès « --version »).
@@ -79,3 +80,54 @@ jobs:
       - name: Installation, mise à jour, retour en arrière
         shell: powershell
         run: .\packaging\tests\agent-windows.ps1 -Agent essai\homeostat-agent.exe -ServerExe essai\homeostat-server.exe -Previous publiee\homeostat-agent-windows-amd64.exe
+
+  # Compilé comme dans la Release (Debian 12), puis essayé sur de vraies machines : l'arm64
+  # n'est sinon lancé nulle part avant d'arriver sur un Raspberry Pi.
+  linux-build:
+    runs-on: ubuntu-24.04
+    container: rust:1.100.1-bookworm
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install && rustc -V
+      - uses: Swatinem/rust-cache@v2
+      - name: Outils
+        run: |
+          apt-get update && apt-get install -y --no-install-recommends mingw-w64 dpkg-dev gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+          cargo install cargo-deb --locked --version ^2
+      - name: Agents comme dans la Release, serveurs pour l'essai
+        run: |
+          bash packaging/build-agents.sh essai/agents debs
+          for t in x86_64-unknown-linux-gnu:amd64 aarch64-unknown-linux-gnu:arm64; do
+            cargo build --locked -p homeostat-server --target "${t%:*}"
+            cp "target/${t%:*}/debug/homeostat-server" "essai/homeostat-server-${t#*:}"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: essai-linux
+          path: essai/
+          retention-days: 3
+
+  linux:
+    needs: linux-build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: amd64, os: ubuntu-24.04 }
+          - { arch: arm64, os: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: essai-linux
+          path: essai
+      - name: Installation, scan, patch, redémarrage, réinstallation
+        run: |
+          sudo systemctl stop apt-daily.service apt-daily-upgrade.service unattended-upgrades.service 2>/dev/null || true
+          chmod +x essai/homeostat-server-*
+          sudo bash packaging/tests/agent-linux.sh essai/agents essai/homeostat-server-${{ matrix.arch }}

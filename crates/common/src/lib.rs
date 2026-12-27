@@ -696,6 +696,10 @@ pub fn update_categories(u: &AvailableUpdate) -> Vec<BlockCategory> {
             "linux-modules-",
             "linux-kbuild-",
             "linux-signed-",
+            // Raspberry Pi OS : noyau, et micrologiciel de démarrage livré avec lui.
+            "raspberrypi-kernel",
+            "raspberrypi-bootloader",
+            "raspi-firmware",
         ]
         .iter()
         .any(|p| n.starts_with(p))
@@ -895,6 +899,18 @@ mod tests {
             )),
             vec![Kernel]
         );
+        for n in [
+            "linux-image-rpi-v8",
+            "linux-image-6.12.47+rpt-rpi-2712",
+            "raspberrypi-kernel-headers",
+            "raspi-firmware",
+        ] {
+            assert_eq!(
+                cats(&upd(n, "1:6.12.34-1", "1:6.12.47-1", PackageSource::Apt)),
+                vec![Kernel],
+                "{n}"
+            );
+        }
         let mut b = upd("nginx", "1.26.3-3", "1.28.0-1~bpo13+1", PackageSource::Apt);
         assert_eq!(cats(&b), vec![Backports]);
         b.new_version = Some("1.26.4-1".into());

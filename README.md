@@ -1,6 +1,6 @@
 # Homeostat
 
-Gestion centralisée des mises à jour pour parcs **Debian 13** et **Windows**, écrite en **Rust**.
+Gestion centralisée des mises à jour pour parcs **Debian 13** (amd64 et Raspberry Pi arm64) et **Windows**, écrite en **Rust**.
 
 ![Dashboard Homeostat (parc de test)](docs/images/dashboard.png)
 
@@ -50,7 +50,7 @@ gh repo clone Dii4s/Homeostat && cd Homeostat
 ```
 
 2. Dans `docker-compose.yml`, remplacer `HOMEOSTAT_SERVER__PUBLIC_HOST: "patch.example.lan"` par votre nom/IP.
-3. Construire et démarrer (premier build ≈ 10 min : il compile aussi les agents Debian et Windows) :
+3. Construire et démarrer (premier build ≈ 15 min : il compile aussi les agents Debian amd64 et arm64, et Windows) :
 
 ```bash
 docker compose up -d --build
@@ -101,7 +101,7 @@ L'installation crée l'utilisateur système, les répertoires et le service `hom
 
 | Système | Où lancer la commande |
 |---|---|
-| Debian 13 | Terminal sur la machine, avec un compte `sudo` (la commande appelle `sudo bash`) |
+| Debian 12 ou 13, Raspberry Pi OS 64 bits | Terminal sur la machine, avec un compte `sudo` (la commande appelle `sudo bash`) |
 | Windows | **PowerShell en tant qu'administrateur** |
 
 La commande vérifie l'empreinte du serveur, installe l'agent en service (`homeostat-agent` sous Debian, `HomeostatAgent` sous Windows) et l'enrôle. Le host passe **En ligne** en moins d'une minute, avec son inventaire : paquets, applications, MAJ disponibles.
@@ -118,6 +118,8 @@ La commande vérifie l'empreinte du serveur, installe l'agent en service (`homeo
 
 Réglages associés : sécurité seulement ou tout, redémarrage (jamais / si requis / toujours), sources (apt, Windows Update, winget), exclusions (`linux-image-*`, `Mozilla.Firefox`…).
 
+**Groupes** : une couleur au choix, *Ajouter des hosts* depuis le groupe, ou *Changer de groupe* sur une sélection de hosts. Un host suit la politique de son groupe : l'interface prévient si elle change.
+
 **Bannir des mises à jour** — dans la même politique (donc héritée global > groupe > host), cochez les catégories à ne jamais installer : bêta / pré-versions, préversions Windows, pilotes (coché par défaut), versions majeures, noyau Linux, backports / testing. Pour une MAJ précise sur un seul host : onglet **Mises à jour** → **Bannir** (réversible avec **Autoriser**). Les MAJ bannies restent affichées avec la raison, ne sont jamais installées (même sélectionnées) et ne comptent pas dans « MAJ en attente ».
 
 **Conteneurs** : cocher **Cette machine a Docker** en ajoutant le host (ou plus tard, onglet **Conteneurs**). Si Docker ou Compose manque, l'onglet dit ce qui a été cherché et comment corriger. Pour les mettre à jour sans intervention, cocher **Mettre aussi à jour les conteneurs** dans la politique.
@@ -125,7 +127,7 @@ Réglages associés : sécurité seulement ou tout, redémarrage (jamais / si re
 ### 5. Être prévenu et superviser
 
 - **Paramètres → Contacts** : e-mail, Discord, Telegram, ntfy, Gotify ou webhook, avec choix des événements et bouton d'essai.
-- **Intégrations** : Zabbix (modèle 7.0 LTS ou 8.0 à importer, jeton à créer) GitHub (projets à suivre) et Portainer (adresse et clé API ; ses stacks apparaissent ensuite dans l'onglet **Conteneurs** du host).
+- **Intégrations** : Zabbix (modèle 7.0 LTS ou 8.0 à importer, jeton à créer), GitHub (projets à suivre, et version d'Homeostat à côté du logo : jeton en lecture sur ce dépôt privé) et Portainer (adresse et clé API ; ses stacks apparaissent ensuite dans l'onglet **Conteneurs** du host).
 
 ### 6. Vérifier
 

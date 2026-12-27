@@ -121,6 +121,9 @@ function copyBtn(text) {
 const V = (document.currentScript?.src.split('?')[1]) || '';
 const ico = (name, cls = '') => `<svg class="i ${cls}" aria-hidden="true"><use href="icons.svg?${V}#${name}"/></svg>`;
 const pill = (kind, icon, text, title = '') => `<span class="pill ${kind}"${title ? ` title="${esc(title)}"` : ''}>${icon ? ico(icon, 's') : ''}${text}</span>`;
+// Nom d'un groupe, dans sa couleur s'il en a une.
+const GROUP_COLOR = { gray: 'Gris', blue: 'Bleu', green: 'Vert', orange: 'Orange', red: 'Rouge', violet: 'Violet' };
+const groupTag = (name, color) => (GROUP_COLOR[color] ? `<span class="pill group-${color}">${esc(name)}</span>` : esc(name));
 const plural = (n, one, many = one + 's') => `${n} ${n > 1 ? many : one}`;
 
 const osName = (h) => esc(h.os_name || (h.os === 'windows' ? 'Windows' : 'Debian'));
@@ -147,7 +150,7 @@ const BLOCK = [
   ['windows_preview', 'Préversions Windows', 'mises à jour cumulatives « Preview » et MAJ facultatives', 'windows'],
   ['drivers', 'Pilotes', 'pilotes distribués par Windows Update', 'windows'],
   ['major', 'Versions majeures', 'changement du premier numéro de version (ex. 7.x → 8.0)', null],
-  ['kernel', 'Noyau Linux', 'linux-image, linux-headers, linux-modules…', 'debian'],
+  ['kernel', 'Noyau Linux', 'linux-image, linux-headers, raspberrypi-kernel, raspi-firmware…', 'debian'],
   ['backports', 'Backports / testing', 'paquets issus de backports, testing, unstable, sid', 'debian'],
 ];
 const BLOCK_LABEL = Object.fromEntries(BLOCK.map(([k, l]) => [k, l]));
@@ -307,6 +310,19 @@ async function refreshCounts() {
   set('groups', c.groups || '');
   set('running', c.running ? `${c.running} en cours` : '');
   set('alerts', c.alerts || '', c.critical ? 'bad' : c.alerts ? 'mid' : '');
+  $('#version').innerHTML = versionText(c.release);
+}
+
+// Version du serveur, et si c'est la dernière publiée. GitHub n'est interrogé que si l'intégration est activée.
+const RELEASE_WHY = {
+  off: 'Intégration GitHub désactivée : la dernière version publiée n\'est pas connue',
+  denied: 'Le dépôt d\'Homeostat est privé : il faut, dans Intégrations > GitHub, un jeton qui peut le lire',
+  unknown: 'GitHub n\'a pas encore répondu, ou plus depuis quelques jours',
+};
+function versionText(v) {
+  if (v.state === 'behind') return `${esc(v.version)}, <a href="${esc(v.url)}" target="_blank" rel="noopener noreferrer" title="Voir ce qui change">${esc(v.latest)} disponible</a>`;
+  if (v.state === 'current') return `<span title="Dernière version publiée, vérifiée ${ago(v.checked_at)}">${esc(v.version)}, à jour ${ico('circle-check')}</span>`;
+  return `<span title="${esc(RELEASE_WHY[v.state] || '')}">${esc(v.version)}, ${isAdmin() ? '<a href="#/integrations">non vérifiée</a>' : 'non vérifiée'}</span>`;
 }
 
 // ---------------------------------------------------------------------------
@@ -429,6 +445,7 @@ const main = () => $('#main');
 // ---------------------------------------------------------------------------
 // Un problème : icône, titre, détail, date.
 const todo = (critical, title, text, when = '') => `<div class="todo">${ico(critical ? 'circle-x' : 'triangle-alert', critical ? 'crit' : 'warn')}<div>${title}<p>${text}</p></div>${when ? `<span>${when}</span>` : ''}</div>`;
+const canPick = () => canScan() || can('hosts');
 const canScan = () => can('patches') || can('containers');
 const hostLink = (id, name) => `<a class="lk" href="#/hosts/${esc(id)}">${esc(name)}</a>`;
 
@@ -589,9 +606,10 @@ async function pageHosts() {
       <select id="f-group" aria-label="Groupe">${groupOptions('', 'Tous les groupes')}</select>
     </div>
     <div id="bulk" class="bulkbar hidden"><b id="bulk-n"></b>
-      <button class="btn small" data-bulk="scan">Scanner</button>${can('patches') ? '<button class="btn small primary" data-bulk="upgrade">Patcher</button>' : ''}
+      ${canScan() ? '<button class="btn small" data-bulk="scan">Scanner</button>' : ''}${can('patches') ? '<button class="btn small primary" data-bulk="upgrade">Patcher</button>' : ''}
       ${can('containers') ? '<button class="btn small" data-bulk="containers">Mettre à jour les conteneurs</button>' : ''}
-      ${can('patches') ? '<button class="btn small danger" data-bulk="reboot">Redémarrer</button>' : ''}</div>
+      ${can('patches') ? '<button class="btn small danger" data-bulk="reboot">Redémarrer</button>' : ''}
+      ${can('hosts') ? '<button class="btn small" id="bulk-group">Changer de groupe</button>' : ''}</div>
     <div class="panel flush"><div class="table-wrap" id="hosts-table"></div></div>`;
   if (params.get('filter')) $('#f-need').value = params.get('filter');
   if (params.get('state')) $('#f-state').value = params.get('state');
@@ -607,7 +625,7 @@ async function pageHosts() {
     $('#hosts-sub').textContent = `${plural(hosts.length, 'host')}${filtered ? ' avec ces filtres' : ''}`;
     const top = $('#hosts-table').scrollTop;
     $('#hosts-table').innerHTML = hosts.length ? `<table><thead><tr>
-      ${canScan() ? '<th class="check"><input type="checkbox" id="sel-all" aria-label="Tout sélectionner"></th>' : ''}
+      ${canPick() ? '<th class="check"><input type="checkbox" id="sel-all" aria-label="Tout sélectionner"></th>' : ''}
       <th>Host</th><th>Système</th><th>Groupe</th><th>État</th><th>Mises à jour</th><th>À surveiller</th><th>Dernier contact</th><th>Agent</th></tr></thead><tbody>
       ${hosts.map((h) => { const known = h.status === 'active' && h.last_inventory_at; const watch = [
         h.reboot_required && pill('warn', 'rotate-cw', 'Redémarrage requis'),
@@ -618,10 +636,10 @@ async function pageHosts() {
         h.container_faults && pill('err', 'container', 'Conteneurs', h.container_faults),
         !h.container_faults && h.last_containers_status === 'failed' && pill(h.broken_containers ? 'err' : 'warn', 'container', 'Conteneurs', h.last_containers_error || ''),
       ].filter(Boolean); return `<tr class="clickable" data-href="#/hosts/${h.id}">
-        ${canScan() ? `<td class="check"><input type="checkbox" class="sel" value="${h.id}" aria-label="Sélectionner ${esc(h.name)}" ${sel.has(h.id) ? 'checked' : ''} ${h.status !== 'active' || !(canOn(h, 'patches') || canOn(h, 'containers')) ? 'disabled' : ''}></td>` : ''}
+        ${canPick() ? `<td class="check"><input type="checkbox" class="sel" value="${h.id}" aria-label="Sélectionner ${esc(h.name)}" ${sel.has(h.id) ? 'checked' : ''} ${canOn(h, 'hosts') || (h.status === 'active' && (canOn(h, 'patches') || canOn(h, 'containers'))) ? '' : 'disabled'}></td>` : ''}
         <td>${hostLink(h.id, h.name)}<div class="small muted">${esc(JSON.parse(h.ip_addresses || '[]').slice(0, 1).join('') || h.hostname || '')}</div></td>
         <td>${osName(h)}</td>
-        <td class="muted">${esc(h.group_name || '')}</td>
+        <td class="muted">${groupTag(h.group_name || '', h.group_color)}</td>
         <td>${h.active_jobs ? '<span class="live">Au travail</span>' : statePill(h.state)}</td>
         <td class="nowrap">${!known || !canOn(h, 'patches', 'read') ? '' : h.pending_updates ? `${h.pending_updates}${h.security_updates ? ` ${pill('err', 'shield-alert', h.security_updates, 'dont sécurité')}` : ''}` : h.pending_containers ? '' : '<span class="muted">à jour</span>'}${known && h.pending_containers ? ` ${pill('', 'container', h.pending_containers, `${plural(h.pending_containers, 'conteneur')} à mettre à jour`)}` : ''}</td>
         <td><span class="pills" style="margin:0">${watch.join('')}</span></td>
@@ -646,10 +664,52 @@ async function pageHosts() {
     toast(`${plural(r.created.length, 'opération')} en file${r.skipped.length ? `, ${plural(r.skipped.length, 'host')} ${action === 'containers' ? 'sans conteneur à mettre à jour, ' : ''}déjà au travail, injoignable${r.skipped.length > 1 ? 's' : ''} ou hors de vos droits` : ''}`, 'ok');
     sel.clear(); render();
   }));
+  if ($('#bulk-group')) $('#bulk-group').onclick = () => moveModal([...sel], () => { sel.clear(); render(); });
   if ($('#add-host')) $('#add-host').onclick = () => addHostModal(render);
   await render();
   if (params.get('add') && can('hosts')) addHostModal(render);
   autoRefresh(render, 20000);
+}
+
+// Ce que le changement de groupe entraîne : le mode de mise à jour suit le groupe.
+async function policyNote(el, id) {
+  const say = (cls, html) => { if (el.isConnected) { el.className = `alert ${cls}`; el.innerHTML = html; } };
+  const g = S.groups.find((x) => String(x.id) === String(id));
+  if (!g) return say('', 'Sans groupe, ces hosts suivent la politique <b>globale</b>.');
+  if (!canOn(g, 'policies', 'read')) return say('warn', 'Le mode de mise à jour de ces hosts peut changer : il suit la politique du groupe.');
+  if (!g.policy_mode) return say('', `<b>${esc(g.name)}</b> n'a pas de politique propre : ces hosts suivent la politique <b>globale</b>.`);
+  say('warn', `<b>${esc(g.name)}</b> a sa propre politique : <b>${MODE[g.policy_mode]}</b>. Ces hosts vont la suivre, sauf ceux réglés sur leur fiche.`);
+  const p = await api('GET', `/policies/group/${g.id}`).catch(() => null);
+  if (p) say('warn', `<b>${esc(g.name)}</b> a sa propre politique : <b>${esc(policySummary(p))}</b>. Ces hosts vont la suivre, sauf ceux réglés sur leur fiche.`);
+}
+async function moveHosts(host_ids, group_id) {
+  const r = await run(() => api('POST', '/hosts/group', { host_ids, group_id }));
+  toast(`${r.moved.length ? `${plural(r.moved.length, 'host')} déplacé${r.moved.length > 1 ? 's' : ''}` : 'Aucun host déplacé'}${r.skipped.length ? `, ${r.skipped.length} hors de vos droits` : ''}`, r.moved.length || !r.skipped.length ? 'ok' : 'err');
+  refreshCounts();
+}
+async function moveModal(ids, done) {
+  await loadGroups();
+  const m = modal(`Changer le groupe de ${plural(ids.length, 'host')}`, `<label>Nouveau groupe<select id="mv-g">${groupChoices('')}</select></label><div id="mv-note" class="alert"></div>`,
+    { foot: '<button class="btn" data-close>Annuler</button><button class="btn primary" id="mv-ok">Déplacer</button>' });
+  const s = $('#mv-g', m.root);
+  const note = () => policyNote($('#mv-note', m.root), s.value);
+  s.onchange = note;
+  note();
+  $('#mv-ok', m.root).onclick = async () => { await moveHosts(ids, s.value ? +s.value : null); m.close(); done(); };
+}
+async function addMembersModal(g, done) {
+  const hosts = (await api('GET', '/hosts')).filter((h) => h.group_id !== g.id && canOn(h, 'hosts'));
+  const m = modal(`Ajouter des hosts à ${g.name}`, hosts.length ? `<div id="am-note" class="alert"></div>
+      ${hosts.length > 8 ? '<input type="search" id="am-q" placeholder="Filtrer par nom" aria-label="Filtrer">' : ''}
+      <div class="pick-list">${hosts.map((h) => `<label data-name="${esc(h.name.toLowerCase())}"><input type="checkbox" value="${esc(h.id)}"><b class="strong">${esc(h.name)}</b>${h.group_name ? (h.group_color ? groupTag(h.group_name, h.group_color) : `<span class="muted small">${esc(h.group_name)}</span>`) : '<span class="muted small">sans groupe</span>'}</label>`).join('')}</div>`
+    : '<div class="empty">Tous les hosts que vous pouvez déplacer sont déjà dans ce groupe.</div>',
+  { foot: `<button class="btn" data-close>${hosts.length ? 'Annuler' : 'Fermer'}</button>${hosts.length ? '<button class="btn primary" id="am-ok" disabled>Ajouter</button>' : ''}` });
+  if (!hosts.length) return;
+  policyNote($('#am-note', m.root), g.id);
+  const ok = $('#am-ok', m.root), picked = () => $$('.pick-list input:checked', m.root).map((x) => x.value);
+  $('.pick-list', m.root).onchange = () => { const n = picked().length; ok.disabled = !n; ok.textContent = n ? `Ajouter (${n})` : 'Ajouter'; };
+  if ($('#am-q', m.root)) $('#am-q', m.root).oninput = (e) => $$('.pick-list label', m.root).forEach((l) => l.classList.toggle('hidden', !l.dataset.name.includes(e.target.value.trim().toLowerCase())));
+  ok.onclick = async () => { await moveHosts(picked(), g.id); m.close(); done(); };
 }
 
 // Commande d'installation, puis suivi de l'enrôlement jusqu'au premier inventaire.
@@ -715,11 +775,13 @@ function enrollModal(h, e, onDone) {
 
 function addHostModal(onDone) {
   const os = (v, name, hint, on) => `<label><input type="radio" name="os" value="${v}" ${on ? 'checked' : ''}><span><b class="strong">${name}</b><br><span class="small muted">${hint}</span></span></label>`;
+  // Architectures dont ce serveur a l'agent.
+  const archs = (k) => { const v = S.settings?.agent_archs?.[k] || []; return `<br>${v.length ? `Agents : ${v.map((a) => (a === 'arm64' ? 'arm64 (Raspberry Pi)' : esc(a))).join(', ')}` : 'Aucun agent sur ce serveur'}`; };
   const m = modal('Ajouter un host', `
     <form id="add-form">
       <label>Nom affiché<input name="name" required maxlength="100" placeholder="srv-web-01"></label>
       <div class="field-title">Système d'exploitation</div>
-      <div class="os-choice">${os('debian', 'Debian', '12, 13 et dérivées, par APT', true)}${os('windows', 'Windows', '10, 11, Server, par Windows Update et winget')}</div>
+      <div class="os-choice">${os('debian', 'Debian', `12, 13 et dérivées, par APT${archs('debian')}`, true)}${os('windows', 'Windows', `10, 11, Server, par Windows Update et winget${archs('windows')}`)}</div>
       <label class="inline opt ${can('containers') ? '' : 'gone'}" id="add-docker"><input type="checkbox" name="docker"><span><b class="strong">Cette machine a Docker</b><br>
         <span class="small muted">L'agent cherche Docker et suit les mises à jour des conteneurs Docker Compose. S'il ne le trouve pas, il dit ce qui manque et comment y remédier.</span></span></label>
       <label>Groupe<select name="group_id">${groupChoices('')}</select></label>
@@ -753,6 +815,10 @@ function diskPanel(h) {
 }
 
 const failedUnits = (h) => JSON.parse(h.failed_units || '[]');
+function ignoredUnits(h) {
+  const v = JSON.parse(h.ignored_units || '[]');
+  return v.length ? `<section class="panel"><h2>Services ignorés</h2><p class="small muted" style="margin-top:-6px">Leur échec n'est plus signalé sur ce host.</p>${v.map((x) => `<div class="panel-head" style="margin:6px 0 0"><span class="mono">${esc(x)}</span>${canOn(h, 'alerts') ? `<button class="btn small" data-unit="${esc(x)}">Signaler de nouveau</button>` : ''}</div>`).join('')}</section>` : '';
+}
 function rebootCheck(h) {
   if (h.reboot_pending_since) return `lancé le ${fmtDate(h.reboot_pending_since)}, retour attendu`;
   const c = h.reboot_check ? JSON.parse(h.reboot_check) : null;
@@ -773,7 +839,7 @@ function hostProblems(h) {
   if (h.reboot_late) v.push(todo(true, '<b class="strong">Redémarrage non confirmé</b>', `${h.state === 'offline' ? 'La machine n\'est pas revenue' : 'La machine répond, mais n\'a pas redémarré'}${h.reboot_job_id ? ` (<a href="#/jobs/${esc(h.reboot_job_id)}">patch #${esc(h.reboot_job_id)}</a>)` : ''}`, ago(h.reboot_pending_since)));
   if (h.update_error) v.push(todo(true, '<b class="strong">Liste des mises à jour non rafraîchie</b>', `${esc(h.update_error)}<br>La dernière liste connue reste affichée.`, ago(h.update_error_since)));
   if (h.disk_alerts && h.disk_alerts.length) v.push(todo(false, '<b class="strong">Disque presque plein</b>', `Un patch risque d'échouer faute de place. ${h.disk_alerts.map(esc).join('<br>')}`));
-  if (failedUnits(h).length) v.push(todo(false, '<b class="strong">Services en échec</b>', `<span class="mono">${failedUnits(h).map(esc).join(', ')}</span>`));
+  if (failedUnits(h).length) v.push(todo(false, '<b class="strong">Services en échec</b>', failedUnits(h).map((x) => `<span class="mono">${esc(x)}</span>${canOn(h, 'alerts') ? ` <button class="link" data-unit="${esc(x)}" data-off="1">Ignorer sur ce host</button>` : ''}`).join('<br>')));
   if (h.docker_issue) v.push(todo(false, `<b class="strong">${DOCKER_ISSUE[h.docker_issue]}</b>`, 'La gestion des conteneurs est activée sur ce host, mais l\'agent ne peut pas les suivre. <button class="link" data-go="containers">Voir ce qui manque et la solution</button>'));
   if (h.container_faults) v.push(todo(true, '<b class="strong">Conteneur à recréer</b>', h.container_faults.split('\n').map(esc).join('<br>')));
   if (h.last_containers_status === 'failed') v.push(todo(h.broken_containers > 0, `<a class="lk" href="#/jobs/${h.last_containers_id}">Mise à jour de conteneurs en échec</a>`, esc(h.last_containers_error || 'Voir le journal'), ago(h.last_containers_at)));
@@ -804,7 +870,7 @@ function nextPatchPanel(h, p, source, next) {
   const when = p.mode === 'manual' ? 'À la demande' : p.mode === 'instant' ? `Vérification ${every(p.scan_interval)}` : next ? new Date(next).toLocaleString('fr-FR', { weekday: 'long', day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit' }) : '—';
   const bans = blockedList(p.blocked).map((b) => BLOCK_LABEL[b] || b);
   return `<section class="panel"><div class="panel-head" style="margin-bottom:10px"><h2>Mises à jour automatiques</h2>${canOn(h, 'policies') ? '<button class="btn small" data-go="policy">Régler</button>' : ''}</div><div class="strong" style="font-size:16px">${esc(when[0].toUpperCase() + when.slice(1))}</div>
-    <p class="muted" style="margin:4px 0 0">${POLICY_FROM[source]}${source === 'group' && h.group_name ? ` ${esc(h.group_name)}` : ''} : ${p.update_scope === 'security' ? 'sécurité uniquement' : 'toutes les mises à jour'}${p.mode === 'instant' ? ', installées dès qu\'elles sont trouvées' : ''}${h.docker && p.containers && p.mode !== 'manual' ? ', conteneurs compris' : ''}, redémarrage ${REBOOT[p.reboot]}${p.mode === 'scheduled' ? `, fenêtre de ${esc(p.window_minutes)} min` : ''}${h.os === 'debian' && p.autoremove ? ', nettoyage après patch' : ''}.</p>
+    <p class="muted" style="margin:4px 0 0">${POLICY_FROM[source]}${source === 'group' && h.group_name ? ` ${groupTag(h.group_name, h.group_color)}` : ''} : ${p.update_scope === 'security' ? 'sécurité uniquement' : 'toutes les mises à jour'}${p.mode === 'instant' ? ', installées dès qu\'elles sont trouvées' : ''}${h.docker && p.containers && p.mode !== 'manual' ? ', conteneurs compris' : ''}, redémarrage ${REBOOT[p.reboot]}${p.mode === 'scheduled' ? `, fenêtre de ${esc(p.window_minutes)} min` : ''}${h.os === 'debian' && p.autoremove ? ', nettoyage après patch' : ''}.</p>
     ${bans.length ? `<p class="small muted" style="margin:8px 0 0">Jamais installés : ${esc(bans.join(', ').toLowerCase())}</p>` : ''}
     ${p.exclusions ? `<p class="small muted" style="margin:8px 0 0">Exclusions : <span class="mono">${esc(p.exclusions)}</span></p>` : ''}</section>`;
 }
@@ -842,7 +908,7 @@ async function pageHost(id) {
           ${manage ? `<button class="btn" id="regen">${ico('key-round', 's')}${active ? 'Réenrôler' : 'Commande d\'installation'}</button><button class="btn danger" id="del">${ico('trash-2', 's')}Supprimer</button>` : ''}
           ${patch && active ? btn('upgrade', 'play', 'Patcher', 'primary') : ''}</div></div>
       <dl class="panel strip facts"><div><dt>Système</dt><dd>${h.os_name ? esc(h.os_name) : `${osFamily(h.os)}, inventaire non reçu`}</dd></div><div><dt>En marche depuis</dt><dd>${h.state === 'offline' ? 'hors ligne' : uptime(h.boot_time)}</dd></div>
-        <div><dt>Adresse IP</dt><dd>${esc(ips.find((x) => !x.includes(':')) || ips[0] || '—')}</dd></div><div><dt>Groupe</dt><dd>${h.group_id ? `<a href="#/groups/${h.group_id}">${esc(h.group_name)}</a>` : 'aucun'}</dd></div><div><dt>Dernier contact</dt><dd>${ago(h.last_seen)}</dd></div></dl>
+        <div><dt>Adresse IP</dt><dd>${esc(ips.find((x) => !x.includes(':')) || ips[0] || '—')}</dd></div><div><dt>Groupe</dt><dd>${h.group_id ? `<a href="#/groups/${h.group_id}">${groupTag(h.group_name, h.group_color)}</a>` : 'aucun'}</dd></div><div><dt>Dernier contact</dt><dd>${ago(h.last_seen)}</dd></div></dl>
       ${hostProblems(h)}${releaseNotes(releases)}
       <div class="tabs">${tabBtn('updates', 'package', 'Mises à jour', h.pending_updates)}${tabBtn('containers', 'container', 'Conteneurs', (h.docker && !h.docker_issue) || h.container_count ? h.container_count : '')}${tabBtn('system', 'cpu', 'Système')}${tabBtn('network', 'network', 'Réseau')}${tabBtn('packages', 'hard-drive', 'Applications', h.package_count)}${tabBtn('jobs', 'history', 'Patchs')}${tabBtn('policy', 'calendar-clock', 'Politique')}</div>
       <div id="tab" data-tab="${tab}">${kept}</div>`;
@@ -851,7 +917,11 @@ async function pageHost(id) {
       b.classList.toggle('active', b.dataset.tab === tab);
       b.onclick = () => { tab = b.dataset.tab; sessionStorage.setItem('hostTab', tab); $('#tab').dataset.tab = tab; $$('.tabs button').forEach((x) => x.classList.toggle('active', x === b)); renderTab(h); };
     });
-    main().onclick = (e) => { const go = e.target.closest('[data-go]'); if (go) { $(`.tabs [data-tab=${go.dataset.go}]`)?.click(); $('.tabs')?.scrollIntoView({ block: 'nearest' }); } };
+    main().onclick = (e) => {
+      const unit = e.target.closest('[data-unit]');
+      if (unit) return void run(() => api('POST', `/hosts/${id}/units`, { unit: unit.dataset.unit, ignored: !!unit.dataset.off }), unit.dataset.off ? 'Ignoré sur ce host, à retrouver dans l\'onglet Système' : 'De nouveau signalé').then(() => { refreshCounts(); render(); });
+      const go = e.target.closest('[data-go]'); if (go) { $(`.tabs [data-tab=${go.dataset.go}]`)?.click(); $('.tabs')?.scrollIntoView({ block: 'nearest' }); }
+    };
     $$('[data-act]').forEach((b) => (b.onclick = () => hostAction(h, b.dataset.act, render)));
     bindIgnore(main(), render);
     if ($('#del')) $('#del').onclick = async () => {
@@ -876,8 +946,8 @@ async function pageHost(id) {
           <dt>Démarrée le</dt><dd>${fmtDate(h.boot_time)}</dd><dt>Dernier redémarrage</dt><dd>${rebootCheck(h)}</dd>
           <dt>Dernier inventaire</dt><dd>${fmtDate(h.last_inventory_at)}</dd>
           <dt>Agent</dt><dd>${esc(h.agent_version || '—')}${h.cert_expires_at ? `, certificat valable jusqu'au ${new Date(h.cert_expires_at).toLocaleDateString('fr-FR')}` : ''}</dd></dl></section>
-        <div class="stack">${diskPanel(h)}<section class="panel"><h2>Classement</h2>
-          <label>Groupe${canOn(h, 'hosts') ? `<select id="grp">${groupChoices(h.group_id)}</select>` : `<span class="muted">${esc(h.group_name || 'aucun')}</span>`}</label>
+        <div class="stack">${diskPanel(h)}${ignoredUnits(h)}<section class="panel"><h2>Classement</h2>
+          <label>Groupe${canOn(h, 'hosts') ? `<select id="grp">${groupChoices(h.group_id)}</select>` : `<span class="muted">${groupTag(h.group_name || 'aucun', h.group_color)}</span>`}</label>
           <label style="margin:0">Notes<textarea id="notes" ${canOn(h, 'hosts') ? '' : 'disabled'}>${esc(h.notes)}</textarea></label></section></div></div>`;
       if ($('#grp')) $('#grp').onchange = (e) => run(() => api('PATCH', `/hosts/${id}`, { group_id: e.target.value ? +e.target.value : null }), 'Groupe mis à jour').then(render);
       if (canOn(h, 'hosts')) $('#notes').onchange = (e) => run(() => api('PATCH', `/hosts/${id}`, { notes: e.target.value }), 'Notes enregistrées').then(() => { h.notes = e.target.value; });
@@ -958,7 +1028,7 @@ async function pageHost(id) {
     } else if (tab === 'policy') {
       const own = await api('GET', `/policies/host/${id}`);
       el.innerHTML = `<div class="panel">${own ? '<div class="alert">Politique <b>spécifique</b> à ce host (prioritaire sur le groupe et la politique globale).</div>'
-        : `<div class="alert">Ce host <b>hérite</b> de la politique ${h.group_name ? `du groupe <b>${esc(h.group_name)}</b>` : '<b>globale</b>'}. Enregistrer ci-dessous crée une politique spécifique.</div>`}
+        : `<div class="alert">Ce host <b>hérite</b> de la politique ${h.group_name ? `du groupe <b>${groupTag(h.group_name, h.group_color)}</b>` : '<b>globale</b>'}. Enregistrer ci-dessous crée une politique spécifique.</div>`}
         <div id="pol"></div></div>`;
       policyEditor($('#pol'), own || (await api('GET', `/hosts/${id}`)).policy, {
         save: (p) => api('PUT', `/policies/host/${id}`, p),
@@ -1255,7 +1325,7 @@ async function pageGroups() {
     <div class="page-head"><div><h1>Groupes</h1><div class="sub muted">Regroupez les hosts pour leur appliquer une politique commune</div></div>
       <div class="actions">${canAll('hosts') ? '<button class="btn primary" id="add-group">Nouveau groupe</button>' : ''}</div></div>
     <div class="panel flush">${groups.length ? `<table><thead><tr><th>Nom</th><th>Description</th><th class="num">Hosts</th>${can('policies', 'read') ? '<th>Politique</th>' : ''}</tr></thead><tbody>
-      ${groups.map((g) => `<tr class="clickable" data-href="#/groups/${g.id}"><td><b>${esc(g.name)}</b></td><td class="muted">${esc(g.description)}</td>
+      ${groups.map((g) => `<tr class="clickable" data-href="#/groups/${g.id}"><td><b>${groupTag(g.name, g.color)}</b></td><td class="muted">${esc(g.description)}</td>
         <td class="num">${g.host_count}</td>${!can('policies', 'read') ? '' : `<td>${!canOn(g, 'policies', 'read') ? '' : g.policy_mode ? `<span class="pill accent">${MODE[g.policy_mode]}</span>` : '<span class="muted">héritée (globale)</span>'}</td>`}</tr>`).join('')}
       </tbody></table>` : '<div class="empty">Aucun groupe. Exemples : « Production », « Postes Windows », « Serveurs critiques »…</div>'}</div>`;
   bindRows();
@@ -1265,10 +1335,11 @@ async function pageGroups() {
 function groupModal(g) {
   const m = modal(g ? 'Modifier le groupe' : 'Nouveau groupe', `
     <label>Nom<input id="g-name" value="${esc(g ? g.name : '')}"></label>
-    <label>Description<input id="g-desc" value="${esc(g ? g.description : '')}"></label>`,
+    <label>Description<input id="g-desc" value="${esc(g ? g.description : '')}"></label>
+    <div class="field-title">Couleur</div><div class="colors">${['', ...Object.keys(GROUP_COLOR)].map((c) => `<label><input type="radio" name="g-color" value="${c}" ${c === (g ? g.color : '') ? 'checked' : ''}>${c ? groupTag(GROUP_COLOR[c], c) : 'Aucune'}</label>`).join('')}</div>`,
   { foot: '<button class="btn" data-close>Annuler</button><button class="btn primary" id="g-ok">Enregistrer</button>' });
   $('#g-ok', m.root).onclick = async () => {
-    const body = { name: $('#g-name', m.root).value, description: $('#g-desc', m.root).value };
+    const body = { name: $('#g-name', m.root).value, description: $('#g-desc', m.root).value, color: $('[name=g-color]:checked', m.root).value };
     if (g) await run(() => api('PUT', `/groups/${g.id}`, body), 'Groupe modifié');
     else {
       const r = await run(() => api('POST', '/groups', body), 'Groupe créé');
@@ -1286,16 +1357,16 @@ async function pageGroup(id) {
   const sees = canOn(g, 'policies', 'read');
   const [own, global] = sees ? await Promise.all([api('GET', `/policies/group/${id}`), api('GET', '/policies/global/0')]) : [];
   main().innerHTML = `
-    <div class="page-head"><div><a class="back" href="#/groups">${ico('arrow-left', 's')}Groupes</a><h1>${esc(g.name)}</h1><div class="sub muted">${esc(g.description)}</div></div>
+    <div class="page-head"><div><a class="back" href="#/groups">${ico('arrow-left', 's')}Groupes</a><h1>${groupTag(g.name, g.color)}</h1><div class="sub muted">${esc(g.description)}</div></div>
       <div class="actions">${canOn(g, 'patches') || canOn(g, 'containers') ? '<button class="btn" data-gact="scan">Scanner tout</button>' : ''}${canOn(g, 'patches') ? '<button class="btn primary" data-gact="upgrade">Patcher tout</button>' : ''}
         ${canOn(g, 'hosts') ? '<button class="btn" id="g-edit">Modifier</button>' : ''}${canAll('hosts') ? '<button class="btn danger" id="g-del">Supprimer</button>' : ''}</div></div>
     <div class="grid two">
       ${sees ? `<div class="panel"><h2>Politique du groupe</h2>${own ? '' : '<div class="alert">Le groupe hérite actuellement de la politique <b>globale</b>. Enregistrer crée une politique de groupe.</div>'}
         <div id="pol"></div></div>` : ''}
-      <div class="panel flush"><h2>Membres (${hosts.length})</h2>${hosts.length ? `<table><tbody>${hosts.map((h) => `
+      <div class="panel flush"><div class="panel-head"><h2>Membres (${hosts.length})</h2>${canOn(g, 'hosts') ? `<button class="btn small" id="g-add">${ico('plus', 's')}Ajouter des hosts</button>` : ''}</div>${hosts.length ? `<table><tbody>${hosts.map((h) => `
         <tr class="clickable" data-href="#/hosts/${h.id}"><td>${hostLink(h.id, h.name)}</td><td class="muted">${osName(h)}</td><td>${statePill(h.state)}</td>
         <td class="num nowrap">${h.pending_updates ? `${h.pending_updates} MAJ` : ''}</td></tr>`).join('')}</tbody></table>`
-        : '<div class="empty">Aucun membre. Affectez des hosts depuis leur fiche.</div>'}</div>
+        : '<div class="empty">Aucun membre.</div>'}</div>
     </div>`;
   bindRows();
   if (sees) policyEditor($('#pol'), own || global, {
@@ -1304,6 +1375,7 @@ async function pageGroup(id) {
     reset: own ? () => api('DELETE', `/policies/group/${id}`) : null,
     after: route,
   });
+  if ($('#g-add')) $('#g-add').onclick = () => addMembersModal(g, route);
   if ($('#g-edit')) $('#g-edit').onclick = () => groupModal(g);
   if ($('#g-del')) $('#g-del').onclick = async () => {
     if (!(await confirmBox('Supprimer le groupe', `Supprimer <b>${esc(g.name)}</b> ? Les hosts ne sont pas supprimés (ils repassent sans groupe).`))) return;
@@ -1330,7 +1402,7 @@ async function pagePolicies() {
       <div class="panel"><h2>Politique globale (par défaut)</h2>${can('policies') && !canAll('policies') ? '<div class="alert">Elle s\'applique à tout le parc : la modifier demande des droits sur tous les hosts.</div>' : ''}<div id="pol"></div></div>
       <div class="panel flush"><h2>Politiques spécifiques</h2>${overrides.length ? `<table><thead><tr><th>Cible</th><th>Règle</th><th>Prochaine exécution</th></tr></thead><tbody>
         ${overrides.map((o) => `<tr class="clickable" data-href="${o.policy.scope === 'group' ? '#/groups/' : '#/hosts/'}${esc(o.policy.scope_id)}">
-          <td><span class="pill ${o.policy.scope === 'group' ? 'accent' : ''}">${o.policy.scope === 'group' ? 'Groupe' : 'Host'}</span> <b>${esc(o.label || '?')}</b></td>
+          <td><span class="pill ${o.policy.scope === 'group' ? 'accent' : ''}">${o.policy.scope === 'group' ? 'Groupe' : 'Host'}</span> <b>${groupTag(o.label || '?', o.color)}</b></td>
           <td class="small">${esc(policySummary(o.policy))}</td><td class="small">${o.next_run ? fmtDate(o.next_run) : '—'}</td></tr>`).join('')}
         </tbody></table>` : '<div class="empty">Aucune politique spécifique : tous les hosts suivent la politique globale.</div>'}</div>
     </div>`;
@@ -1674,7 +1746,7 @@ async function pageUsers() {
   const [users, { groups, host_groups: hostGroups }] = await Promise.all([api('GET', '/users'), api('GET', '/user-groups')]);
   const tab = sessionStorage.getItem('usersTab') === 'groups' ? 'groups' : 'users';
   const name = Object.fromEntries(groups.map((g) => [g.id, g.name]));
-  const hostGroup = Object.fromEntries(hostGroups.map((g) => [g.id, g.name]));
+  const hostGroup = Object.fromEntries(hostGroups.map((g) => [g.id, groupTag(g.name, g.color)]));
   const accounts = `<div class="panel flush"><div class="table-wrap"><table><thead><tr><th>Identifiant</th><th>Rôle</th><th>Groupes</th><th>Double authentification</th><th>Dernière connexion</th><th></th></tr></thead><tbody>
     ${users.map((u) => `<tr class="${u.disabled ? 'banned' : ''}"><td><b>${esc(u.username)}</b> ${u.source === 'local' ? '' : `<span class="pill small">${esc(u.source.toUpperCase())}</span>`}${u.disabled ? ' <span class="pill err small">désactivé</span>' : ''}<div class="small muted">${esc(u.display_name)}</div></td>
       <td>${ROLES[u.role][0]}</td><td class="muted">${u.groups.map((g) => esc(name[g] || '')).join(', ')}</td>
@@ -1684,7 +1756,7 @@ async function pageUsers() {
     <p class="small muted">Les comptes LDAP et SSO sont créés à leur première connexion ; leur rôle est recalculé depuis l'annuaire à chaque connexion, leurs groupes Homeostat sont gardés.</p>`;
   const groupList = `<div class="panel flush">${groups.length ? `<div class="table-wrap"><table><thead><tr><th>Groupe</th><th>Droits</th><th>Hosts</th><th class="num">Membres</th><th></th></tr></thead><tbody>
     ${groups.map((g) => `<tr><td><b>${esc(g.name)}</b><div class="small muted">${esc(g.description)}</div></td><td class="small">${esc(groupRights(g))}</td>
-      <td class="small">${g.all_hosts ? 'Tout le parc' : g.host_groups.map((x) => esc(hostGroup[x] || '')).join(', ') || '<span class="muted">aucun</span>'}</td><td class="num">${g.members.length}</td>
+      <td class="small">${g.all_hosts ? 'Tout le parc' : g.host_groups.map((x) => hostGroup[x] || '').join(', ') || '<span class="muted">aucun</span>'}</td><td class="num">${g.members.length}</td>
       <td class="num">${isAdmin() ? `<button class="btn small" data-group="${g.id}">Modifier</button>` : ''}</td></tr>`).join('')}</tbody></table></div>`
     : `<div class="empty">Aucun groupe d'utilisateurs. Un groupe donne à ses membres la lecture ou la modification de certaines rubriques, sur tout le parc ou sur les groupes de hosts de votre choix.</div>`}</div>
     <p class="small muted">Les droits s'additionnent : rôle du compte et tous ses groupes. Pour n'accorder que ceux des groupes, choisissez le rôle « ${ROLES.custom[0]} ».</p>`;
@@ -1960,6 +2032,7 @@ function githubCard(el, g, again) {
   el.innerHTML = `${integrationHead('GitHub', g)}<p class="muted" style="margin:0 0 10px">Signale les versions publiées par un projet quand apt ne les propose pas encore. Rien n'est installé.</p>
     <dl class="dl"><dt>Dernier contact</dt><dd>${ago(g.last_ok)}</dd>
       ${g.last_error ? `<dt>Dernière erreur</dt><dd>${esc(g.last_error)} <span class="muted">${ago(g.error_at)}</span></dd>` : ''}
+      <dt>Homeostat</dt><dd>${g.homeostat.state === 'denied' ? 'dépôt privé : enregistrez un jeton qui peut le lire pour savoir si une version est sortie' : g.homeostat.state === 'off' ? 'dernière version non vérifiée' : versionText(g.homeostat)}</dd>
       <dt>Jeton</dt><dd>${g.has_token ? 'enregistré' : 'aucun, 60 demandes par heure'}</dd></dl>
     ${admin ? `<div class="actions" style="margin-top:12px">${g.enabled ? '' : '<button class="btn primary" id="gh-on">Activer</button>'}<button class="btn" id="gh-conf">Configurer</button><button class="btn" id="gh-test">Tester</button>${g.enabled ? '<button class="btn danger" id="gh-off">Désactiver</button>' : ''}</div>
       <div class="alert hidden" id="gh-res" role="status" style="margin:12px 0 0"></div>` : ''}`;
@@ -1984,7 +2057,7 @@ async function githubTest(btn, box, body) {
 function githubConfig(g, again) {
   const m = modal('Configurer GitHub', `<form id="gh-form">
       <label>Jeton d'accès<input name="token" type="password" autocomplete="new-password" placeholder="${g.has_token ? 'inchangé si vide' : 'facultatif'}">
-        <span class="muted small" style="font-weight:400">Utile pour un projet privé ou beaucoup de projets. Sur GitHub : jeton « fine-grained », lecture seule, limité aux dépôts nécessaires.</span></label>
+        <span class="muted small" style="font-weight:400">Nécessaire pour un dépôt privé, dont celui d'Homeostat, et utile pour suivre beaucoup de projets. Sur GitHub : jeton « fine-grained », lecture seule, limité aux dépôts nécessaires (Contents : lecture).</span></label>
       ${g.has_token ? '<label class="inline"><input type="checkbox" name="drop"> Retirer le jeton enregistré</label>' : ''}
       <div class="alert hidden" id="gh-mres" role="status" style="margin:14px 0 0"></div></form>`,
   { foot: '<button class="btn" id="gh-mtest">Tester</button><button class="btn primary" type="submit" form="gh-form">Enregistrer</button>' });
@@ -2017,7 +2090,7 @@ function githubProjects(el, g, again) {
       <td>${p.error ? `${pill('err', 'circle-x', 'Échec')}<div class="small muted">${esc(p.error)}</div>` : state(p)}</td><td class="small muted nowrap">${ago(p.checked_at)}</td>
       <td class="num nowrap">${p.ignored ? `<button class="btn small" data-ignore="${p.id}" data-tag="">Ne plus ignorer</button>` : p.state === 'behind' ? `<button class="btn small" data-ignore="${p.id}" data-tag="${esc(p.tag)}">Ignorer</button>` : ''} <button class="btn small" data-gp="${p.id}">Modifier</button></td></tr>`).join('')}</tbody></table></div>`
     : '<div class="empty">Aucun projet suivi.</div>'}</div>
-    ${g.suggestions.length ? `<div class="panel flush"><div class="panel-head"><div><h2>Projets proposés</h2><span class="small muted">Paquets installés hors des dépôts Debian et Proxmox, dont la page est sur GitHub</span></div></div>
+    ${g.suggestions.length ? `<div class="panel flush"><div class="panel-head"><div><h2>Projets proposés</h2><span class="small muted">Paquets installés hors des dépôts Debian, Proxmox et Raspberry Pi, dont la page est sur GitHub</span></div></div>
       <div class="table-wrap"><table><thead><tr><th>Projet</th><th>Paquets</th><th>Dépôt apt</th><th class="num">Hosts</th><th></th></tr></thead><tbody>${g.suggestions.map((s, i) => `<tr><td><b>${esc(s.repo)}</b></td><td class="small">${s.packages.map(esc).join(', ')}</td>
         <td class="small muted">${esc(s.origin) || 'aucun'}</td><td class="num">${s.hosts}</td><td class="num"><button class="btn small" data-gs="${i}">Suivre</button></td></tr>`).join('')}</tbody></table></div></div>` : ''}`;
   bindIgnore(el, again);
