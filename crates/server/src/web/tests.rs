@@ -33,12 +33,17 @@ const PW: &str = "Correct-horse-9";
 
 impl App {
     async fn new(name: &str) -> App {
+        Self::with(name, |_| ()).await
+    }
+
+    async fn with(name: &str, set: impl FnOnce(&mut Config)) -> App {
         let dir = std::env::temp_dir().join(format!("homeostat-web-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let mut cfg = Config::default();
         cfg.server.data_dir = dir.clone();
         cfg.server.public_host = "patch.lan".into();
+        set(&mut cfg);
         let _ = crate::pki::ring_provider().install_default();
         let pki = crate::pki::Pki::load_or_create(&cfg.pki_dir(), &crate::sans(&cfg)).unwrap();
         let db = crate::db::connect(&cfg.db_path()).await.unwrap();
@@ -207,6 +212,15 @@ const ROUTES: &[(&str, &str)] = &[
     ("DELETE", "/contacts/1"),
     ("POST", "/monitoring/token"),
     ("DELETE", "/monitoring/token"),
+    ("GET", "/integrations"),
+    ("PUT", "/integrations/github"),
+    ("POST", "/integrations/github/test"),
+    ("POST", "/integrations/github/check"),
+    ("POST", "/integrations/github/projects"),
+    ("PUT", "/integrations/github/projects/1"),
+    ("DELETE", "/integrations/github/projects/1"),
+    ("POST", "/integrations/github/projects/1/ignore"),
+    ("GET", "/releases"),
     ("GET", "/users"),
     ("POST", "/users"),
     ("PATCH", "/users/1"),
@@ -260,6 +274,9 @@ fn body(method: &str, path: &str) -> Value {
         ("PUT", "/backups/config") => {
             json!({"enabled": false, "time": "02:00", "timezone": "Europe/Paris", "dir": null, "keep": 3})
         }
+        ("POST" | "PUT", "/integrations/github/projects" | "/integrations/github/projects/1") => {
+            json!({"repo": "a/b", "packages": ["b"]})
+        }
         ("POST", "/backups/open") => json!({"password": "x"}),
         ("POST", "/backups/restore") => json!({"id": "x"}),
         _ => json!({}),
@@ -300,6 +317,7 @@ async fn an_account_without_rights_sees_nothing() {
         "/alerts",
         "/software",
         "/settings",
+        "/releases",
         "/me/mfa",
     ];
     for (m, p) in ROUTES {
@@ -810,4 +828,325 @@ async fn backup_refuses_an_unmounted_share() {
     // Disque remplacé : accepté sur demande explicite.
     assert_eq!(put(true).await.0, 204);
     assert_eq!(run().await.0, 200);
+}
+
+/// Faux GitHub : répond d'après l'état voulu et garde les demandes reçues.
+#[derive(Clone, Default)]
+struct FakeGithub(std::sync::Arc<std::sync::Mutex<FakeState>>);
+#[derive(Default)]
+struct FakeState {
+    tag: String,
+    /// `limit`, `limit429`, `bad_token`, `down`, `none`, `unknown`.
+    mode: &'static str,
+    calls: Vec<(String, axum::http::HeaderMap)>,
+}
+
+impl FakeGithub {
+    async fn start(&self) -> String {
+        let me = self.clone();
+        let app = Router::new().fallback(move |r: axum::extract::Request| {
+            let me = me.clone();
+            async move { me.answer(r) }
+        });
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app).await });
+        url
+    }
+    fn answer(&self, r: axum::extract::Request) -> axum::response::Response {
+        let mut s = self.0.lock().unwrap();
+        let path = r.uri().to_string();
+        s.calls.push((path.clone(), r.headers().clone()));
+        let reply = |code: u16, headers: &[(&str, String)], body: Value| {
+            let mut b = axum::response::Response::builder().status(code);
+            for (k, v) in headers {
+                b = b.header(*k, v);
+            }
+            b.body(Body::from(body.to_string())).unwrap()
+        };
+        let reset = (chrono::Utc::now().timestamp() + 1800).to_string();
+        match s.mode {
+            "limit" => {
+                let h = [
+                    ("x-ratelimit-remaining", "0".to_string()),
+                    ("x-ratelimit-reset", reset),
+                ];
+                return reply(403, &h, json!({"message": "API rate limit exceeded"}));
+            }
+            "limit429" => return reply(429, &[("retry-after", "120".into())], json!({})),
+            "bad_token" => return reply(401, &[], json!({"message": "Bad credentials"})),
+            "down" => return reply(502, &[], json!({})),
+            _ => {}
+        }
+        if path == "/rate_limit" {
+            return reply(
+                200,
+                &[],
+                json!({"resources": {"core": {"limit": 5000, "remaining": 4999}}}),
+            );
+        }
+        let release = |tag: &str, draft: bool| {
+            json!({"tag_name": tag, "draft": draft, "published_at": "2026-11-27T10:00:00Z",
+                   "html_url": format!("https://github.com/gnmyt/Nexterm/releases/tag/{tag}")})
+        };
+        if path.contains("/releases") {
+            if s.mode == "none" || s.mode == "unknown" {
+                return reply(404, &[], json!({"message": "Not Found"}));
+            }
+            let etag = format!("\"{}\"", s.tag);
+            if r.headers()
+                .get("if-none-match")
+                .is_some_and(|e| e.as_bytes() == etag.as_bytes())
+            {
+                return reply(304, &[], json!(""));
+            }
+            let body = if path.ends_with("/latest") {
+                release(&s.tag, false)
+            } else {
+                json!([
+                    release("v9.0.0", true),
+                    release("v1.1.9", false),
+                    release("v1.3.0-beta", false),
+                    release(&s.tag, false)
+                ])
+            };
+            return reply(200, &[("etag", etag)], body);
+        }
+        reply(if s.mode == "unknown" { 404 } else { 200 }, &[], json!({}))
+    }
+    fn set(&self, tag: &str, mode: &'static str) {
+        let mut s = self.0.lock().unwrap();
+        (s.tag, s.mode) = (tag.into(), mode);
+    }
+    fn calls(&self) -> usize {
+        self.0.lock().unwrap().calls.len()
+    }
+}
+
+/// Retour 9, partie 4 : Nexterm 1.2.3 est sur GitHub, apt s'arrête à la 1.2.2.
+#[tokio::test]
+async fn github_announces_what_apt_does_not_offer() {
+    let gh = FakeGithub::default();
+    let api = gh.start().await;
+    let app = App::with("github", |c| c.integrations.github_api = api).await;
+    app.fleet().await;
+    app.sql(
+        "INSERT INTO packages (host_id, name, version, source, homepage, origin) VALUES
+           ('a','nexterm-server','1.2.2','apt','https://github.com/gnmyt/Nexterm','apt.nexterm.dev'),
+           ('b','nexterm-engine','1.2.3','apt','https://github.com/gnmyt/Nexterm','apt.nexterm.dev'),
+           ('a','jq','1.7','apt','https://github.com/jqlang/jq','Debian'),
+           ('a','pve-x','1','apt','https://github.com/proxmox/x','Proxmox')",
+    )
+    .await;
+    gh.set("v1.2.3-BETA", "");
+    let me = app.admin.clone();
+    let post = |p: &'static str, b: Value| app.call(Some(&app.admin), "POST", p, b);
+
+    // Désactivée : aucune demande ne part, même en ajoutant un projet.
+    let (_, v) = app.get(&me, "/integrations").await;
+    assert_eq!(v["github"]["enabled"], false);
+    let s = &v["github"]["suggestions"];
+    assert_eq!(s.as_array().unwrap().len(), 1, "{s}");
+    assert_eq!(s[0]["repo"], "gnmyt/Nexterm");
+    assert_eq!(
+        s[0]["packages"],
+        json!(["nexterm-engine", "nexterm-server"])
+    );
+    let follow = json!({"repo": "https://github.com/gnmyt/Nexterm", "packages": ["nexterm-server", "nexterm-engine"]});
+    let (c, v) = post("/integrations/github/projects", follow.clone()).await;
+    assert_eq!((c, gh.calls()), (200, 0), "{v}");
+    assert_eq!(post("/integrations/github/projects", follow).await.0, 409);
+    assert_eq!(post("/integrations/github/check", json!({})).await.0, 400);
+
+    // Activée avec un jeton, qui ne ressort nulle part.
+    let conf = json!({"enabled": true, "token": "ghp_SECRET"});
+    let (c, v) = app
+        .call(Some(&me), "PUT", "/integrations/github", conf)
+        .await;
+    assert_eq!(c, 204, "{v}");
+    let (_, v) = post("/integrations/github/check", json!({})).await;
+    assert_eq!(v["error"], Value::Null);
+    {
+        let s = gh.0.lock().unwrap();
+        let (path, h) = &s.calls[0];
+        assert_eq!(path, "/repos/gnmyt/Nexterm/releases/latest");
+        assert!(h["user-agent"].to_str().unwrap().starts_with("homeostat/"));
+        assert_eq!(h["authorization"], "Bearer ghp_SECRET");
+    }
+    let (_, v) = app.get(&me, "/integrations").await;
+    assert_eq!(v["github"]["has_token"], true);
+    assert_eq!(v["github"]["projects"][0]["state"], "behind");
+    assert_eq!(v["github"]["suggestions"], json!([]));
+    assert!(!v.to_string().contains("SECRET"));
+    let stored: String = sqlx::query_scalar("SELECT secret FROM integrations")
+        .fetch_one(&app.st.db)
+        .await
+        .unwrap();
+    assert!(!stored.contains("SECRET"));
+    let (_, v) = app.get(&me, "/audit").await;
+    assert!(v.to_string().contains("nouveau jeton") && !v.to_string().contains("SECRET"));
+
+    // Annoncée pour srv-a seulement, sans toucher au compteur de mises à jour, et une fois.
+    let (_, v) = app.get(&me, "/releases").await;
+    assert_eq!(v[0]["version"], "1.2.3-BETA");
+    let on: Vec<&str> = v[0]["installed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["host"].as_str().unwrap())
+        .collect();
+    assert_eq!(on, ["srv-a"]);
+    let (_, h) = app.get(&me, "/hosts/a").await;
+    assert_eq!(h["host"]["pending_updates"], 0);
+    post("/integrations/github/check", json!({})).await;
+    assert_eq!(
+        app.st.notices.titles(),
+        ["Nexterm 1.2.3-BETA est publiée sur GitHub"]
+    );
+    assert!(gh
+        .0
+        .lock()
+        .unwrap()
+        .calls
+        .last()
+        .unwrap()
+        .1
+        .contains_key("if-none-match"));
+
+    // Chacun ne voit que ses hosts.
+    let g = app.group(json!({"hosts": "read"}), &[2]).await;
+    let labo = app.user("labo", "custom", &[g]).await;
+    assert_eq!(app.get(&labo, "/releases").await.1, json!([]));
+    assert_eq!(app.get(&me, "/releases?host=b").await.1, json!([]));
+
+    // apt la propose : c'est une mise à jour normale. Installée : plus rien.
+    app.sql("INSERT INTO updates (host_id, update_id, name, current_version, new_version, source) VALUES ('a','nexterm-server','nexterm-server','1.2.2','1.2.3','apt')").await;
+    assert_eq!(app.get(&me, "/releases").await.1, json!([]));
+    app.sql(
+        "DELETE FROM updates; UPDATE packages SET version = '1.2.3' WHERE name = 'nexterm-server'",
+    )
+    .await;
+    assert_eq!(app.get(&me, "/releases").await.1, json!([]));
+    app.sql("UPDATE packages SET version = '1.2.2' WHERE name = 'nexterm-server'")
+        .await;
+
+    // Ignorée jusqu'à la suivante.
+    let id = app.get(&me, "/integrations").await.1["github"]["projects"][0]["id"].clone();
+    let path: &'static str = format!("/integrations/github/projects/{id}/ignore").leak();
+    assert_eq!(post(path, json!({"tag": "v1.2.4"})).await.0, 409);
+    assert_eq!(post(path, json!({"tag": "v1.2.3-BETA"})).await.0, 204);
+    assert_eq!(app.get(&me, "/releases").await.1, json!([]));
+    gh.set("v1.2.4", "");
+    post("/integrations/github/check", json!({})).await;
+    assert_eq!(app.get(&me, "/releases").await.1[0]["version"], "1.2.4");
+    assert_eq!(app.st.notices.titles().len(), 2);
+
+    // Préversions : la plus haute, sans les brouillons.
+    let edit =
+        json!({"repo": "gnmyt/Nexterm", "packages": ["nexterm-server"], "prereleases": true});
+    let p = format!("/integrations/github/projects/{id}");
+    assert_eq!(app.call(Some(&me), "PUT", &p, edit).await.0, 200);
+    assert_eq!(
+        app.get(&me, "/releases").await.1[0]["version"],
+        "1.3.0-beta"
+    );
+
+    // Désactivée : plus rien d'affiché, le jeton est gardé.
+    let off = json!({"enabled": false});
+    app.call(Some(&me), "PUT", "/integrations/github", off)
+        .await;
+    assert_eq!(app.get(&me, "/releases").await.1, json!([]));
+    assert_eq!(
+        app.get(&me, "/integrations").await.1["github"]["has_token"],
+        true
+    );
+}
+
+#[tokio::test]
+async fn github_failures_are_told_and_never_insisted_upon() {
+    let gh = FakeGithub::default();
+    let api = gh.start().await;
+    let app = App::with("github-pannes", |c| c.integrations.github_api = api).await;
+    app.fleet().await;
+    let me = app.admin.clone();
+    let put = |b: Value| app.call(Some(&app.admin), "PUT", "/integrations/github", b);
+    let check = || {
+        app.call(
+            Some(&app.admin),
+            "POST",
+            "/integrations/github/check",
+            json!({}),
+        )
+    };
+    let state = || async { app.get(&me, "/integrations").await.1["github"].clone() };
+    put(json!({"enabled": true})).await;
+    let add = json!({"repo": "gnmyt/Nexterm", "packages": ["nginx"]});
+    gh.set("v2.0", "");
+    app.call(Some(&me), "POST", "/integrations/github/projects", add)
+        .await;
+    assert_eq!(state().await["projects"][0]["tag"], "v2.0");
+
+    // Panne : le dernier résultat reste, avec sa date.
+    gh.set("v3.0", "down");
+    assert!(check().await.1["error"]
+        .as_str()
+        .unwrap()
+        .contains("en panne"));
+    let s = state().await;
+    assert_eq!(s["projects"][0]["tag"], "v2.0");
+    assert!(s["projects"][0]["checked_at"].is_string() && s["last_error"].is_string());
+
+    // Sans version publiée, puis inconnu : dit sur le projet, l'intégration va bien.
+    for (mode, text) in [("none", "aucune version"), ("unknown", "introuvable")] {
+        gh.set("", mode);
+        assert_eq!(check().await.1["error"], Value::Null);
+        let s = state().await;
+        assert!(s["projects"][0]["error"].as_str().unwrap().contains(text));
+        assert_eq!(s["last_error"], Value::Null);
+    }
+
+    // Limite atteinte : plus aucune demande avant l'heure dite, même à la main.
+    for mode in ["limit", "limit429"] {
+        gh.set("", mode);
+        assert!(check().await.1["error"]
+            .as_str()
+            .unwrap()
+            .contains("limite"));
+        let n = gh.calls();
+        gh.set("v3.0", "");
+        assert!(check().await.1["error"]
+            .as_str()
+            .unwrap()
+            .contains("limite"));
+        assert_eq!(gh.calls(), n);
+        app.sql("UPDATE integrations SET retry_after = '2020-01-01T00:00:00Z'")
+            .await;
+        assert_eq!(check().await.1["error"], Value::Null);
+    }
+    assert_eq!(state().await["projects"][0]["tag"], "v3.0");
+
+    // Jeton refusé : un nouveau jeton relance tout de suite.
+    put(json!({"token": "mauvais"})).await;
+    gh.set("v3.1", "bad_token");
+    assert!(check().await.1["error"]
+        .as_str()
+        .unwrap()
+        .contains("jeton refusé"));
+    gh.set("v3.1", "");
+    put(json!({"token": "bon"})).await;
+    assert_eq!(check().await.1["error"], Value::Null);
+    let (c, v) = app
+        .call(Some(&me), "POST", "/integrations/github/test", json!({}))
+        .await;
+    assert_eq!(
+        (c, &v["remaining"], &v["token"]),
+        (200, &json!(4999), &json!(true))
+    );
+    let bad = json!({"token": "a\nb"});
+    assert_eq!(
+        app.call(Some(&me), "POST", "/integrations/github/test", bad)
+            .await
+            .0,
+        400
+    );
 }

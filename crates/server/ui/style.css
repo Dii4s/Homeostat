@@ -186,6 +186,7 @@ tr.banned td:last-child { opacity: 1; }
 .todo > .i { margin-top: 1px; }
 .todo > .i.crit { color: var(--crit-t); }
 .todo > .i.warn { color: var(--warn-t); }
+.todo > .i.info { color: var(--accent); }
 .todo > div { flex: 1; min-width: 0; }
 .todo p { margin: 1px 0 0; color: var(--ink2); font-size: 13px; overflow-wrap: anywhere; }
 .todo > span { font-size: 12.5px; color: var(--ink2); white-space: nowrap; }

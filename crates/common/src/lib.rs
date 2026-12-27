@@ -121,6 +121,13 @@ pub struct InstalledPackage {
     /// hors de portée du winget de SYSTEM. Valeur = nom du compte.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user: Option<String>,
+    /// Page du projet, seulement si elle est sur GitHub (agents ≥ 0.3.8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub homepage: Option<String>,
+    /// Dépôt apt du paquet (`Debian`, `Docker`…), envoyé avec `homepage`. Vide : aucun
+    /// dépôt configuré ne le propose.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

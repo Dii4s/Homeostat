@@ -125,3 +125,27 @@ pub fn host_event(st: &AppState, event: &str, host_id: &str, host: &str, text: &
         post(st, body);
     }
 }
+
+/// Version publiée par un projet suivi, pas encore proposée par son dépôt.
+pub fn release(st: &AppState, name: &str, version: &str, text: &str, url: &str) {
+    let title = format!("{name} {version} est publiée sur GitHub");
+    let line = format!("📦 Homeostat — {title}. {text}");
+    let body = json!({
+        "text": line, "content": line, "event": "release.available",
+        "project": name, "version": version, "url": url,
+    });
+    contacts::push(
+        st,
+        Notice {
+            topic: "release",
+            level: Level::Good,
+            title,
+            text: text.to_string(),
+            link: url.to_string(),
+            body: body.clone(),
+        },
+    );
+    if !st.cfg.notify.webhook_url.is_empty() && st.cfg.notify.on_host_events {
+        post(st, body);
+    }
+}

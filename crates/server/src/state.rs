@@ -25,6 +25,11 @@ pub struct AppState {
     pub http: reqwest::Client,
     /// Événements en attente d'envoi aux contacts.
     pub notices: crate::contacts::Queue,
+    /// Dernière lecture de l'état du parc par l'outil de supervision.
+    pub monitoring_read: Mutex<Option<chrono::DateTime<chrono::Utc>>>,
+    /// Une interrogation de GitHub à la fois, et réveil de la tâche qui s'en charge.
+    pub github_lock: tokio::sync::Mutex<()>,
+    pub github_wake: Notify,
     pub started_at: chrono::DateTime<chrono::Utc>,
     /// Anti-bruteforce (connexion, enrôlement).
     pub guards: crate::security::Guards,
@@ -66,6 +71,9 @@ impl AppState {
             wakeups: Default::default(),
             live: Default::default(),
             http,
+            monitoring_read: Default::default(),
+            github_lock: Default::default(),
+            github_wake: Notify::new(),
             started_at: chrono::Utc::now(),
             guards,
             proxies,

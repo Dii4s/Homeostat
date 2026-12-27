@@ -1636,10 +1636,6 @@ pub async fn settings(State(st): State<Shared>, u: CurrentUser) -> ApiResult<Jso
         },
         "notify": { "webhook": !st.cfg.notify.webhook_url.is_empty(), "on_failure": st.cfg.notify.on_failure, "on_success": st.cfg.notify.on_success },
     });
-    v["monitoring"] = json!({
-        "enabled": crate::monitoring::enabled(&st).await?,
-        "url": format!("{}/api/monitoring", st.cfg.web_url()),
-    });
     if u.access.admin {
         v["paths"] = json!({
             "data_dir": st.cfg.server.data_dir,

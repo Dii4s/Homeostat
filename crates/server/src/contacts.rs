@@ -17,7 +17,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 /// Catégories d'événements qu'un contact peut recevoir.
-pub const TOPICS: [&str; 7] = [
+pub const TOPICS: [&str; 8] = [
     "patch_failed",
     "patch_success",
     "presence",
@@ -25,6 +25,7 @@ pub const TOPICS: [&str; 7] = [
     "reboot",
     "docker",
     "backup",
+    "release",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

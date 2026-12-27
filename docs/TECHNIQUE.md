@@ -44,7 +44,7 @@ Homeostat centralise l'**inventaire logiciel** et l'**application des mises à j
 | Conteneurs | Projets **Docker Compose**, sur les hosts où l'option est cochée : nouvelles images, mise à jour, retour à l'ancienne image si la nouvelle ne démarre pas |
 | Bannissement | Catégories bannies héritées global > groupe > host (bêta, préversions Windows, pilotes, versions majeures, noyau, backports) + bannissement d'une MAJ précise par host, réversible |
 | Redémarrage | Jamais / si nécessaire / toujours, après patch |
-| Interface | Dashboard, Hosts (ajout Debian/Windows, applications installées, MAJ, historique), Groupes, Logiciels (inventaire transverse), Patchs, Planification, Alertes, Journaux, Utilisateurs, Paramètres |
+| Interface | Dashboard, Hosts (ajout Debian/Windows, applications installées, MAJ, historique), Groupes, Logiciels (inventaire transverse), Patchs, Planification, Alertes, Journaux, Utilisateurs, Intégrations, Paramètres |
 | Sécurité | mTLS agent ↔ serveur avec CA interne, jetons d'enrôlement à usage unique, empreinte épinglée, rôles et groupes d'utilisateurs avec droits par rubrique, double authentification (TOTP), CSRF, audit |
 | Sauvegarde | Fichier chiffré quotidien (base, PKI, configuration), restauration depuis l'interface ou en ligne de commande |
 | Auth UI | Comptes locaux (argon2), LDAP / Active Directory, OIDC (Authentik, Keycloak, Entra ID…) |
@@ -52,6 +52,7 @@ Homeostat centralise l'**inventaire logiciel** et l'**application des mises à j
 | Journaux | stdout + fichiers à rotation quotidienne (serveur et agents), audit en base, sortie complète de chaque job |
 | Notifications | E-mail (SMTP), Discord, Telegram, ntfy, Gotify et webhook JSON (Slack, Mattermost, Teams Workflows, n8n…), avec choix des événements par contact |
 | Supervision | Modèles **Zabbix** 7.0 LTS et 8.0, pour un serveur natif ou en conteneur |
+| Intégrations | **GitHub** : versions publiées et pas encore dans apt, signalées sans rien installer |
 
 **Ce que Homeostat n'est pas** : un miroir de paquets (les agents téléchargent depuis leurs
 sources habituelles : dépôts Debian, Windows Update/WSUS, winget), ni un outil de déploiement
@@ -140,6 +141,7 @@ homeostat/
 │   │       ├── notify.rs         # événements, webhook de server.toml
 │   │       ├── contacts.rs       # contacts : e-mail, Discord, Telegram, ntfy, Gotify, webhook
 │   │       ├── monitoring.rs     # /api/monitoring et modèles Zabbix
+│   │       ├── integrations/     # services interrogés par le serveur : github.rs
 │   │       ├── logging.rs        # tracing stdout + fichiers à rotation
 │   │       └── web/              # API REST UI : auth.rs (local/LDAP/OIDC), mfa.rs, api.rs, console.rs, users.rs
 │   └── agent/
@@ -180,6 +182,7 @@ homeostat/
 | **7171/tcp** | agent → serveur | HTTPS **mTLS** (CA interne) | Enrôlement, long-poll, inventaire, résultats + scripts/binaires d'installation |
 | sortant agents | agent → Internet/WSUS | selon OS | dépôts Debian, Windows Update / WSUS, sources winget, registres d'images Docker |
 | sortant serveur (optionnel) | serveur → IdP / annuaire / contacts | HTTPS / LDAP(S) / SMTP | OIDC, LDAP, notifications |
+| sortant serveur (optionnel) | serveur → `api.github.com` | HTTPS | intégration GitHub, une demande par projet et par jour |
 | supervision (optionnel) | Zabbix → serveur | HTTPS sur 7272 | `GET /api/monitoring` |
 
 Règles de pare-feu minimales : autoriser **7171** depuis les réseaux des agents, **7272** depuis
@@ -339,7 +342,7 @@ Un **groupe d'utilisateurs** (Utilisateurs → Groupes d'utilisateurs) donne, pa
 | Planification et bannissements | modifier les politiques, bannir ou autoriser une mise à jour |
 | Alertes | marquer résolues |
 | Audit | (lecture seulement) |
-| Paramètres | contacts, adresses des agents, jeton Zabbix (celui-ci demande aussi la lecture de tout le parc) |
+| Paramètres | contacts, adresses des agents, état des intégrations (les régler est réservé aux administrateurs) |
 | Comptes | gérer les comptes ; jamais en donnant ni en touchant des droits que l'on n'a pas soi-même |
 
 * Tout droit sur des hosts donne leur lecture. Un host hors du périmètre n'apparaît nulle part (listes, recherche,
@@ -443,7 +446,8 @@ résultat est réessayé 30 fois (backoff jusqu'à 5 min). Un job « envoyé » 
 
 ### 7.2 Debian (13 « Trixie », fonctionne aussi sur 12 et dérivées)
 
-* **Inventaire** : `dpkg-query -W` (paquets `ii` et `hi`, version, architecture, mainteneur), `/etc/os-release`,
+* **Inventaire** : `dpkg-query -W` (paquets `ii` et `hi`, version, architecture, mainteneur, page du projet
+  si elle est sur GitHub, avec alors son dépôt d'après `apt-cache policy`), `/etc/os-release`,
   `/etc/debian_version`, noyau courant, **espace disque** de `/`, `/boot` et `/var` (`df -P -B1`,
   un point de montage n'est listé qu'une fois).
 * **MAJ disponibles** : `apt-get update` puis simulation `apt-get -s dist-upgrade`, analyse des
@@ -790,7 +794,7 @@ d'essai.
 | Webhook | URL ; reçoit le JSON décrit ci-dessous |
 
 Événements au choix : patch en échec, patch réussi, host hors ligne et retour, disque presque plein,
-redémarrage, Docker introuvable, sauvegarde du serveur en échec.
+redémarrage, Docker introuvable, sauvegarde du serveur en échec, nouvelle version sur GitHub.
 
 * Les événements sont réunis pendant 5 s ; au-delà de 3, un seul message les résume (`"event":"digest"`
   pour un webhook).
@@ -814,9 +818,38 @@ du serveur, à la reprise d'un dossier réglé en 0.3.4).
 
 `host.disk_low` ajoute `"alerts":["/boot : 120 Mio libres sur 470 Mio (minimum 200 Mio)"]`.
 
+`release.available` (intégration GitHub) porte `project`, `version` et `url`.
+
+### Intégrations
+
+Page **Intégrations** : services extérieurs reliés au serveur. Les appels partent du **serveur**, jamais des
+agents. Tout est désactivé par défaut, et un service désactivé n'est pas contacté. Chaque carte donne le dernier
+contact réussi et la dernière erreur. Seul un administrateur règle une intégration ; chaque changement est audité.
+Les jetons sont chiffrés avec `pki/secrets.key` et ne ressortent ni dans l'API, ni dans les journaux, ni dans
+l'audit. Une intégration en panne n'arrête ni les agents, ni les patchs, ni l'interface.
+
+### GitHub
+
+Signale qu'un projet a publié une version que le dépôt du paquet ne propose pas encore. **Rien n'est installé** : un
+paquet pris sur GitHub ne passe pas par la signature du dépôt. Le host garde son état « à jour » et son compteur.
+
+* **Projets suivis** : un projet (`propriétaire/projet`) et les paquets installés à comparer. Homeostat propose les
+  paquets venus d'un autre dépôt que Debian, Ubuntu ou Proxmox et dont la page est sur GitHub (agent ≥ 0.3.8) ; un projet
+  s'ajoute aussi à la main, avec n'importe quel agent.
+* **Vérification** : une fois par jour et par projet, à une heure qui varie, ou « Vérifier maintenant ».
+  `releases/latest`, ou la version la plus haute parmi les 20 dernières si les préversions sont incluses.
+* **Limites** : 60 demandes par heure et par adresse IP sans jeton, 5 000 avec. Limite atteinte : plus aucune demande avant
+  l'heure donnée par GitHub, même à la main. GitHub injoignable : nouvel essai après une heure environ, le dernier
+  résultat reste affiché avec sa date.
+* **Comparaison** : sur les nombres seuls, sans nom de projet, « v », époque ni révision Debian. `v1.2.3-BETA` vaut
+  donc `1.2.3`. Une étiquette sans numéro (`nightly`, une date) est affichée sans conclusion. Rien n'est annoncé si apt
+  propose déjà cette version ou une plus récente.
+* **Ignorer cette version** la masque sur tous les hosts jusqu'à la suivante.
+* **Contacts** : `release.available`, une seule fois par version.
+
 ### Supervision Zabbix
 
-**Paramètres → Zabbix** : télécharger le modèle de sa version (7.0 LTS ou 8.0), créer le jeton (affiché
+**Intégrations → Zabbix** : télécharger le modèle de sa version (7.0 LTS ou 8.0), créer le jeton (affiché
 une seule fois). Chaque fichier contient deux modèles ; lier **un seul** des deux au host qui porte le serveur :
 
 | Modèle | En plus de l'état du parc | Demande |
@@ -851,7 +884,8 @@ fichiers, embarqués dans le serveur.
 | **Alertes** | Ouvertes et résolues, avec gravité, durée et auteur de la résolution |
 | **Journaux** | Audit (filtrable) ; journal technique du serveur (admin) |
 | **Utilisateurs** | Comptes : rôle, groupes, activation, réinitialisation, retrait de la double authentification ; comptes LDAP/OIDC provisionnés automatiquement. Groupes d'utilisateurs et leurs droits (5.5) |
-| **Paramètres** | Sauvegarde et restauration (admin), contacts, canal agents (adresses, empreinte), double authentification imposée, Zabbix, état des fournisseurs d'authentification, agents téléchargeables |
+| **Intégrations** | GitHub (jeton, projets suivis et proposés, vérification), Zabbix (modèles, jeton) ; état de chaque service |
+| **Paramètres** | Sauvegarde et restauration (admin), contacts, canal agents (adresses, empreinte), double authentification imposée, état des fournisseurs d'authentification, agents téléchargeables |
 | **Mon compte** (nom en bas du menu) | Double authentification, codes de secours, mot de passe |
 
 Le menu et les boutons suivent les droits du compte (5.5) ; l'API les vérifie de son côté.
@@ -897,8 +931,12 @@ Droits : rubrique et niveau (5.5), « L » lecture, « M » modification, sur le
 | PUT | `/settings/mfa` `{required: none\|write\|all}` | admin |
 | GET/POST | `/contacts` · PUT/DELETE `/contacts/{id}` · POST `/contacts/test` | paramètres L · M |
 | GET | `/monitoring` (état du parc) | jeton Zabbix |
-| POST/DELETE | `/monitoring/token` | paramètres M et hosts L sur tout le parc |
+| POST/DELETE | `/monitoring/token` | admin |
 | GET | `/monitoring/templates/{zabbix-7.0.yaml\|zabbix-8.0.yaml}` | connecté |
+| GET | `/integrations` (projets GitHub : admin seulement) | paramètres L |
+| PUT | `/integrations/github` `{enabled?, token?}` · POST `/integrations/github/test` · POST `/integrations/github/check` | admin |
+| POST | `/integrations/github/projects` `{repo, packages, prereleases}` · PUT/DELETE `…/projects/{id}` · POST `…/projects/{id}/ignore` `{tag}` | admin |
+| GET | `/releases?host=` (versions publiées et pas encore dans le dépôt) | hosts L |
 | GET/POST | `/users` · PATCH/DELETE `/users/{id}` · DELETE `/users/{id}/mfa` | comptes L · M |
 | GET | `/user-groups` · POST/PUT/DELETE `/user-groups/{id}` | comptes L · admin |
 | GET | `/backups` · PUT `/backups/config` · POST `/backups/run` · GET/DELETE `/backups/files/{nom}` | admin |
@@ -1006,6 +1044,7 @@ URL de redirection à déclarer chez l'IdP : `https://<serveur>:7272/auth/oidc/c
 * Événements audités : connexions (réussies/échouées, méthode, IP), création/modification/suppression
   de hosts, groupes, politiques, utilisateurs, enrôlements, jobs manuels, déclenchements
   automatiques/planifiés, résultats de patch, réglages, double authentification, sauvegardes et restaurations,
+  intégrations,
   réinitialisations en CLI.
 
 ---
@@ -1024,10 +1063,12 @@ Fichier `<data_dir>/homeostat.db` (mode WAL, clés étrangères actives). Migrat
 | `oidc_states` | state/nonce/verifier transitoires (15 min) |
 | `groups` | groupes de hosts |
 | `hosts` | id (UUID = CN du certificat), nom, OS déclaré, groupe, statut, jeton d'enrôlement (hash), empreinte du certificat, infos système, dernier contact, dernier créneau planifié, erreur de rafraîchissement des MAJ (et depuis quand), espace disque (`disks`, JSON), alertes déjà envoyées (`disk_low_notified`, `offline_notified`), adresse par laquelle l'agent joint le serveur (`via`) |
-| `packages` | inventaire installé (remplacé à chaque inventaire), `user_name` = compte pour une application Windows par utilisateur |
+| `packages` | inventaire installé (remplacé à chaque inventaire), `user_name` = compte pour une application Windows par utilisateur, page GitHub (`homepage`) et dépôt apt (`origin`) |
 | `updates` | MAJ disponibles (remplacées à chaque inventaire), origine APT/winget, catégorie WU, `banned` = raison ou NULL, `held` = retenue par `apt-mark hold` |
 | `containers` | conteneurs relevés : image, projet et service Compose, état, `banned`, `rejected` = version refusée |
 | `contacts` | contacts de notification : moyen et réglages (secrets compris), événements, dernier envoi, dernière erreur |
+| `integrations` | par service : activé, jeton chiffré, dernier contact, dernière erreur, attente demandée |
+| `github_projects` | projets suivis : paquets, dernière version, ETag, prochaine vérification, version ignorée, version annoncée |
 | `host_bans` | bannissements par host : motif, note, auteur, date |
 | `policies` | politiques (`scope` = global/group/host, `scope_id`), dont `blocked` (catégories bannies) et `autoremove` |
 | `jobs` | file + historique : type (`scan`, `upgrade`, `containers`, `reboot`, `repair`), paramètres JSON, déclencheur, statut, horodatages, échéance `not_after`, sortie, erreur, MAJ appliquées, paquets supprimés, étapes horodatées (`steps`) |
@@ -1078,6 +1119,7 @@ Clés importantes :
 | `notify.webhook_url` | vide | événements : `job.success`, `job.failed`, `host.offline`, `host.online`, `host.disk_low`, `host.reboot_timeout`, `host.reboot_failed_units`, `host.rebooted`, `host.docker_missing` |
 | `notify.on_failure` / `notify.on_success` | oui / non | patchs, système et conteneurs |
 | `notify.on_host_events` | oui | hors ligne, de retour, disque presque plein, redémarrage, Docker introuvable |
+| `integrations.github_api` | `https://api.github.com` | à changer seulement pour passer par un relais |
 | `notify.telegram_api` | `https://api.telegram.org` | à changer seulement pour un serveur Bot API hébergé chez soi |
 
 Commandes CLI du serveur :
@@ -1330,6 +1372,7 @@ bloquée, et garde le fichier en place.
 | Windows : erreur WUA `0x8024402C` / `0x80072EE2` | Accès Windows Update/WSUS (proxy, GPO) |
 | Patch planifié non déclenché | Vérifier fuseau horaire, jours, la fenêtre de 59 min, et que le host est `active` |
 | Conteneur « Non vérifié » | Registre injoignable, limite de demandes atteinte ou image privée : `sudo docker login <registre>` sur la machine |
+| Intégration GitHub : « injoignable » | Le serveur doit joindre `api.github.com` en HTTPS |
 | Zabbix : `401` sur `homeostat.status` | Jeton remplacé ou révoqué : remettre le nouveau dans `{$HOMEOSTAT.TOKEN}` |
 | Mot de passe admin perdu | `homeostat-server reset-password admin` |
 | Code de double authentification toujours refusé | Heure du serveur ou du téléphone décalée de plus de 30 s (`timedatectl`). Téléphone perdu : code de secours, ou `homeostat-server reset-mfa admin` |

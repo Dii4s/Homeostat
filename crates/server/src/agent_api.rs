@@ -503,7 +503,7 @@ pub async fn save_inventory(
         .await?;
     for chunk in inv.packages.chunks(500) {
         let mut qb = QueryBuilder::new(
-            "INSERT INTO packages (host_id, name, version, source, publisher, arch, user_name) ",
+            "INSERT INTO packages (host_id, name, version, source, publisher, arch, user_name, homepage, origin) ",
         );
         qb.push_values(chunk, |mut b, p| {
             b.push_bind(host_id)
@@ -512,7 +512,9 @@ pub async fn save_inventory(
                 .push_bind(p.source.as_str())
                 .push_bind(&p.publisher)
                 .push_bind(&p.arch)
-                .push_bind(&p.user);
+                .push_bind(&p.user)
+                .push_bind(&p.homepage)
+                .push_bind(&p.origin);
         });
         qb.build().execute(&mut *tx).await?;
     }

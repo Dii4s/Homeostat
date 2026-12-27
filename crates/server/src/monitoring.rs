@@ -35,8 +35,7 @@ pub async fn enabled(st: &AppState) -> sqlx::Result<bool> {
 /// Crée ou remplace le jeton : affiché une seule fois, gardé haché.
 pub async fn create_token(State(st): State<Shared>, u: CurrentUser) -> ApiResult<Json<Value>> {
     // Le jeton montre tout le parc.
-    u.need(Area::Settings, Right::Write)?;
-    u.need_everywhere(Area::Hosts, Right::Read)?;
+    u.need_admin()?;
     let token = random_token(32);
     db::set_setting(&st.db, TOKEN_KEY, &hash_token(&token)).await?;
     db::audit(
@@ -53,7 +52,7 @@ pub async fn create_token(State(st): State<Shared>, u: CurrentUser) -> ApiResult
 }
 
 pub async fn delete_token(State(st): State<Shared>, u: CurrentUser) -> ApiResult<StatusCode> {
-    u.need(Area::Settings, Right::Write)?;
+    u.need_admin()?;
     sqlx::query("DELETE FROM settings WHERE key = ?")
         .bind(TOKEN_KEY)
         .execute(&st.db)
@@ -100,6 +99,7 @@ pub async fn status(State(st): State<Shared>, headers: HeaderMap) -> ApiResult<J
     if db::setting(&st.db, TOKEN_KEY).await?.as_deref() != Some(hash_token(sent).as_str()) {
         return Err(ApiError::unauthorized());
     }
+    *st.monitoring_read.lock().unwrap() = Some(Utc::now());
     let hosts = load_hosts(&st).await?;
     let count =
         |f: &dyn Fn(&crate::web::api::HostRow) -> bool| hosts.iter().filter(|h| f(h)).count();

@@ -3,6 +3,15 @@
 Ce fichier alimente la description des Releases GitHub : une section par version, la plus récente en haut.
 La CI refuse une version sans section.
 
+## À venir
+
+- Nouvelle page **Intégrations** (menu Système), réservée aux administrateurs pour les réglages. Tout y est désactivé par défaut. Zabbix y est déplacé depuis Paramètres ; son jeton continue de fonctionner.
+- **GitHub** : signale la version publiée par un projet quand apt ne la propose pas encore, sur la fiche du host et dans Logiciels. Rien n'est installé et le host reste « à jour ». Les paquets installés hors des dépôts Debian et Proxmox dont la page est sur GitHub sont proposés ; un projet peut aussi être ajouté à la main.
+- Une version peut être ignorée jusqu'à la suivante. Nouvel événement « Nouvelle version sur GitHub » dans les contacts, envoyé une fois par version.
+- Changer de page pendant le chargement d'une fiche ne ramène plus à la fiche.
+
+**Mise à niveau** : le serveur suffit. Les projets proposés demandent en plus un agent de cette version ; l'ajout à la main marche avec les anciens. Créer ou révoquer le jeton Zabbix demande maintenant un compte administrateur.
+
 ## 0.3.7
 
 Corrections uniquement, issues du passage en production de la 0.3.6.

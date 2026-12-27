@@ -170,6 +170,8 @@ fn read_uninstall(
                 .filter(|s| !s.is_empty()),
             arch: Some(arch.into()),
             user: user.map(String::from),
+            homepage: None,
+            origin: None,
         });
     }
 }

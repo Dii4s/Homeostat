@@ -387,6 +387,7 @@ const ROUTES = [
   [/^#\/alerts$/, pageAlerts],
   [/^#\/logs$/, pageLogs],
   [/^#\/users$/, pageUsers],
+  [/^#\/integrations$/, pageIntegrations],
   [/^#\/settings$/, pageSettings],
   [/^#\/account$/, pageAccount],
 ];
@@ -780,6 +781,22 @@ function hostProblems(h) {
   return v.length ? `<section class="panel flush">${v.join('')}</section>` : '';
 }
 
+// Versions publiées sur GitHub que le dépôt ne propose pas encore : une information, pas une mise à jour.
+const notOffered = (i) => (i.source === 'apt' ? 'pas encore dans apt' : 'pas encore proposée');
+const ghLink = (r, text) => `<a href="${esc(r.url)}" target="_blank" rel="noopener noreferrer">${text}</a>`;
+function releaseNotes(list) {
+  if (!list.length) return '';
+  return `<section class="panel flush">${list.map((r) => `<div class="todo">${ico('tag', 'info')}<div><b class="strong">${esc(r.name)} ${esc(r.version)} est publiée sur GitHub, ${notOffered(r.installed[0])}</b>
+    <p>Installée : ${[...new Set(r.installed.map((i) => i.version))].map(esc).join(', ')}. ${ghLink(r, 'Voir la version')}${r.published_at ? `, publiée le ${new Date(r.published_at).toLocaleDateString('fr-FR')}` : ''}</p></div>
+    ${isAdmin() ? `<button class="btn small" data-ignore="${r.id}" data-tag="${esc(r.tag)}">Ignorer cette version</button>` : ''}</div>`).join('')}</section>`;
+}
+function bindIgnore(root, done) {
+  $$('[data-ignore]', root).forEach((b) => (b.onclick = async () => {
+    await run(() => api('POST', `/integrations/github/projects/${b.dataset.ignore}/ignore`, { tag: b.dataset.tag || null }), b.dataset.tag ? 'Masquée jusqu\'à la version suivante' : 'De nouveau affichée');
+    done();
+  }));
+}
+
 const REBOOT = { never: 'jamais', if_required: 'si nécessaire', always: 'toujours' };
 const POLICY_FROM = { host: 'Politique propre à ce host', group: 'Politique du groupe', global: 'Politique globale' };
 function nextPatchPanel(h, p, source, next) {
@@ -799,7 +816,9 @@ async function pageHost(id) {
   if (!TABS.includes(tab)) tab = 'updates';
   let policyHtml = '', policyNow = null;
   const render = async () => {
-    const { host: h, policy, policy_source, next_run } = await api('GET', `/hosts/${id}`);
+    const [{ host: h, policy, policy_source, next_run }, releases] = await Promise.all([api('GET', `/hosts/${id}`), api('GET', `/releases?host=${id}`)]);
+    // Page quittée pendant le chargement : ne pas recouvrir la suivante.
+    if (S.route !== `#/hosts/${id}`) return;
     policyNow = policy;
     const seen = { updates: canOn(h, 'patches', 'read'), containers: h.os === 'debian' && canOn(h, 'containers', 'read'), system: true, network: true, packages: true,
       jobs: canOn(h, 'patches', 'read') || canOn(h, 'containers', 'read'), policy: canOn(h, 'policies', 'read') };
@@ -824,7 +843,7 @@ async function pageHost(id) {
           ${patch && active ? btn('upgrade', 'play', 'Patcher', 'primary') : ''}</div></div>
       <dl class="panel strip facts"><div><dt>Système</dt><dd>${h.os_name ? esc(h.os_name) : `${osFamily(h.os)}, inventaire non reçu`}</dd></div><div><dt>En marche depuis</dt><dd>${h.state === 'offline' ? 'hors ligne' : uptime(h.boot_time)}</dd></div>
         <div><dt>Adresse IP</dt><dd>${esc(ips.find((x) => !x.includes(':')) || ips[0] || '—')}</dd></div><div><dt>Groupe</dt><dd>${h.group_id ? `<a href="#/groups/${h.group_id}">${esc(h.group_name)}</a>` : 'aucun'}</dd></div><div><dt>Dernier contact</dt><dd>${ago(h.last_seen)}</dd></div></dl>
-      ${hostProblems(h)}
+      ${hostProblems(h)}${releaseNotes(releases)}
       <div class="tabs">${tabBtn('updates', 'package', 'Mises à jour', h.pending_updates)}${tabBtn('containers', 'container', 'Conteneurs', h.docker && !h.docker_issue ? h.container_count : '')}${tabBtn('system', 'cpu', 'Système')}${tabBtn('network', 'network', 'Réseau')}${tabBtn('packages', 'hard-drive', 'Applications', h.package_count)}${tabBtn('jobs', 'history', 'Patchs')}${tabBtn('policy', 'calendar-clock', 'Politique')}</div>
       <div id="tab" data-tab="${tab}">${kept}</div>`;
     $('.tabs').scrollLeft = scroll;
@@ -834,6 +853,7 @@ async function pageHost(id) {
     });
     main().onclick = (e) => { const go = e.target.closest('[data-go]'); if (go) { $(`.tabs [data-tab=${go.dataset.go}]`)?.click(); $('.tabs')?.scrollIntoView({ block: 'nearest' }); } };
     $$('[data-act]').forEach((b) => (b.onclick = () => hostAction(h, b.dataset.act, render)));
+    bindIgnore(main(), render);
     if ($('#del')) $('#del').onclick = async () => {
       if (!(await confirmBox('Supprimer le host', `Supprimer <b>${esc(h.name)}</b> ? Son certificat agent sera révoqué et son historique effacé.`))) return;
       await run(() => api('DELETE', `/hosts/${id}`), 'Host supprimé');
@@ -1266,11 +1286,14 @@ async function pageSoftware() {
     <div class="toolbar"><input type="search" id="s-q" placeholder="Filtrer par nom, openssl par exemple" aria-label="Filtrer" value="${esc(params.get('q') || '')}"></div>
     <div class="panel flush"><div class="table-wrap" id="s-list"></div></div>`;
   const load = async () => {
-    const rows = await api('GET', '/software?q=' + encodeURIComponent($('#s-q').value));
+    const [rows, releases] = await Promise.all([api('GET', '/software?q=' + encodeURIComponent($('#s-q').value)), api('GET', '/releases')]);
+    const news = (p) => releases.filter((r) => r.installed.some((i) => i.package === p.name && i.source === p.source))
+      .map((r) => `<div class="small muted">${ghLink(r, `${esc(r.version)} publiée sur GitHub`)}, ${notOffered(p)}</div>`).join('');
     $('#s-list').innerHTML = rows.length ? `<table><thead><tr><th>Nom</th><th>Source</th><th class="num">Hosts</th><th>Versions</th></tr></thead><tbody>
-      ${rows.map((r, i) => `<tr class="clickable" data-i="${i}"><td><b>${esc(r.name)}</b></td><td>${SOURCE[r.source] || esc(r.source)}</td><td class="num">${r.hosts}</td>
+      ${rows.map((r, i) => `<tr class="clickable" data-i="${i}"><td><b>${esc(r.name)}</b>${news(r)}</td><td>${SOURCE[r.source] || esc(r.source)}</td><td class="num">${r.hosts}</td>
       <td class="mono small">${esc((r.versions || '').split(',').slice(0, 4).join(', '))}${(r.versions || '').split(',').length > 4 ? '…' : ''}</td></tr>`).join('')}</tbody></table>`
       : '<div class="empty">Aucun résultat</div>';
+    $$('#s-list a').forEach((a) => (a.onclick = (e) => e.stopPropagation()));
     $$('#s-list tr[data-i]').forEach((tr) => (tr.onclick = async () => {
       const r = rows[+tr.dataset.i];
       const hs = await api('GET', `/software?name=${encodeURIComponent(r.name)}&source=${r.source}`);
@@ -1572,7 +1595,7 @@ const AREAS = [
   ['policies', 'Planification et bannissements', 'décider quoi et quand patcher', true],
   ['alerts', 'Alertes', 'marquer résolues', true],
   ['audit', 'Audit', 'lecture seulement', false],
-  ['settings', 'Paramètres', 'contacts, supervision, adresses des agents', false],
+  ['settings', 'Paramètres', 'contacts, adresses des agents, état des intégrations', false],
   ['users', 'Comptes', 'gérer les comptes qui n\'ont pas plus de droits', false],
 ];
 const LEVELS = [['none', 'Aucun'], ['read', 'Lecture'], ['write', 'Lecture et modification']];
@@ -1770,7 +1793,8 @@ async function pageAccount() {
 // Contacts
 // ---------------------------------------------------------------------------
 const TOPICS = [['patch_failed', 'Patch en échec', 'système ou conteneurs'], ['patch_success', 'Patch réussi', 'système ou conteneurs'], ['presence', 'Host hors ligne', 'et retour en ligne'],
-  ['disk', 'Disque presque plein', ''], ['reboot', 'Redémarrage', 'confirmé ou machine pas revenue'], ['docker', 'Docker introuvable', 'sur un host où il est attendu'], ['backup', 'Sauvegarde en échec', 'configuration de ce serveur']];
+  ['disk', 'Disque presque plein', ''], ['reboot', 'Redémarrage', 'confirmé ou machine pas revenue'], ['docker', 'Docker introuvable', 'sur un host où il est attendu'], ['backup', 'Sauvegarde en échec', 'configuration de ce serveur'],
+  ['release', 'Nouvelle version sur GitHub', 'projets suivis dans Intégrations']];
 // Champ : [clé, libellé, type, exemple, aide]
 const SECRET = 'password';
 const CONTACT = {
@@ -1850,24 +1874,135 @@ async function contactsPanel(el) {
 }
 
 // ---------------------------------------------------------------------------
-// Supervision (Zabbix)
+// Intégrations
 // ---------------------------------------------------------------------------
-function monitoringPanel(el, on, url) {
-  el.innerHTML = `<h2>Zabbix</h2><p class="muted" style="margin-top:-4px">Importez le modèle de votre version, liez « Homeostat natif » ou « Homeostat conteneur » au host du serveur, puis remplissez ses deux macros.</p>
-    <div class="actions" style="margin-bottom:12px"><a class="btn" href="/api/monitoring/templates/zabbix-7.0.yaml">${ico('download', 's')}Modèle 7.0 LTS</a><a class="btn" href="/api/monitoring/templates/zabbix-8.0.yaml">${ico('download', 's')}Modèle 8.0</a></div>
-    <dl class="dl"><dt class="mono small">{$HOMEOSTAT.URL}</dt><dd class="mono small">${esc(url.replace(/\/api\/monitoring$/, ''))}</dd>
-      <dt class="mono small">{$HOMEOSTAT.TOKEN}</dt><dd>${on ? pill('ok', 'circle-check', 'Jeton créé') : pill('', '', 'Pas de jeton')}</dd></dl>
-    ${can('settings') && canAll('hosts', 'read') ? `<div class="actions" style="margin-top:8px"><button class="btn small" id="mon-new">${on ? 'Remplacer le jeton' : 'Créer le jeton'}</button>${on ? '<button class="btn small danger" id="mon-del">Révoquer</button>' : ''}</div>` : ''}`;
-  if ($('#mon-new')) $('#mon-new').onclick = async () => {
-    if (on && !(await confirmBox('Remplacer le jeton', 'L\'ancien jeton cesse de fonctionner tout de suite : Zabbix ne lira plus rien tant que la macro n\'est pas changée.', false))) return;
+async function pageIntegrations() {
+  main().innerHTML = `<div class="page-head"><div><h1>Intégrations</h1><div class="sub muted">Services reliés à ce serveur. Une intégration désactivée ne contacte rien.</div></div></div>
+    <div class="grid half"><div class="panel" id="github"></div><div class="panel" id="zabbix"></div></div><div id="gh-projects"></div>`;
+  const load = async () => {
+    const d = await api('GET', '/integrations');
+    if (!$('#github')) return;
+    githubCard($('#github'), d.github, load);
+    githubProjects($('#gh-projects'), d.github, load);
+    zabbixCard($('#zabbix'), d.zabbix, load);
+  };
+  await load();
+  autoRefresh(load, 30000);
+}
+
+const integrationHead = (name, i) => `<div class="panel-head" style="margin-bottom:6px"><h2>${name}</h2>${!i.enabled ? pill('', '', 'Désactivée') : i.last_error ? pill('err', 'circle-x', 'En erreur') : pill('ok', 'circle-check', 'Activée')}</div>`;
+
+function githubCard(el, g, again) {
+  const admin = isAdmin();
+  el.innerHTML = `${integrationHead('GitHub', g)}<p class="muted" style="margin:0 0 10px">Signale les versions publiées par un projet quand apt ne les propose pas encore. Rien n'est installé.</p>
+    <dl class="dl"><dt>Dernier contact</dt><dd>${ago(g.last_ok)}</dd>
+      ${g.last_error ? `<dt>Dernière erreur</dt><dd>${esc(g.last_error)} <span class="muted">${ago(g.error_at)}</span></dd>` : ''}
+      <dt>Jeton</dt><dd>${g.has_token ? 'enregistré' : 'aucun, 60 demandes par heure'}</dd></dl>
+    ${admin ? `<div class="actions" style="margin-top:12px">${g.enabled ? '' : '<button class="btn primary" id="gh-on">Activer</button>'}<button class="btn" id="gh-conf">Configurer</button><button class="btn" id="gh-test">Tester</button>${g.enabled ? '<button class="btn danger" id="gh-off">Désactiver</button>' : ''}</div>
+      <div class="alert hidden" id="gh-res" role="status" style="margin:12px 0 0"></div>` : ''}`;
+  if (!admin) return;
+  const set = (enabled, msg) => run(() => api('PUT', '/integrations/github', { enabled }), msg).then(again);
+  if ($('#gh-on', el)) $('#gh-on', el).onclick = () => set(true, 'Intégration GitHub activée');
+  if ($('#gh-off', el)) $('#gh-off', el).onclick = async () => { if (await confirmBox('Désactiver GitHub', 'Plus aucune demande ne partira. Le jeton et les projets suivis sont gardés.', false)) set(false, 'Intégration GitHub désactivée'); };
+  $('#gh-test', el).onclick = (e) => githubTest(e.target, $('#gh-res', el), {});
+  $('#gh-conf', el).onclick = () => githubConfig(g, again);
+}
+
+async function githubTest(btn, box, body) {
+  const say = (cls, text) => { box.className = `alert ${cls}`; box.textContent = text; };
+  btn.disabled = true;
+  say('', 'Essai en cours…');
+  try {
+    const r = await api('POST', '/integrations/github/test', body);
+    say('ok', `GitHub répond${r.token ? ', jeton accepté' : ''}. Reste ${r.remaining} demandes sur ${r.limit} pour cette heure.`);
+  } catch (x) { say('error', x.message); } finally { btn.disabled = false; }
+}
+
+function githubConfig(g, again) {
+  const m = modal('Configurer GitHub', `<form id="gh-form">
+      <label>Jeton d'accès<input name="token" type="password" autocomplete="new-password" placeholder="${g.has_token ? 'inchangé si vide' : 'facultatif'}">
+        <span class="muted small" style="font-weight:400">Utile pour un projet privé ou beaucoup de projets. Sur GitHub : jeton « fine-grained », lecture seule, limité aux dépôts nécessaires.</span></label>
+      ${g.has_token ? '<label class="inline"><input type="checkbox" name="drop"> Retirer le jeton enregistré</label>' : ''}
+      <div class="alert hidden" id="gh-mres" role="status" style="margin:14px 0 0"></div></form>`,
+  { foot: '<button class="btn" id="gh-mtest">Tester</button><button class="btn primary" type="submit" form="gh-form">Enregistrer</button>' });
+  const f = $('#gh-form', m.root);
+  const body = () => (f.drop?.checked ? { token: '' } : f.token.value.trim() ? { token: f.token.value.trim() } : {});
+  $('#gh-mtest', m.root).onclick = (e) => githubTest(e.target, $('#gh-mres', f), body());
+  f.onsubmit = async (e) => {
+    e.preventDefault();
+    await run(() => api('PUT', '/integrations/github', body()), 'Configuration GitHub enregistrée');
+    m.close(); again();
+  };
+}
+
+const GH_STATE = {
+  behind: ['warn', 'package', 'Pas encore dans le dépôt'], current: ['ok', 'circle-check', 'À jour'], absent: ['', '', 'Paquet non installé'],
+  unclear: ['', '', 'À comparer vous-même'], waiting: ['', 'clock', 'Pas encore vérifié'],
+};
+function githubProjects(el, g, again) {
+  if (!isAdmin() || (!g.enabled && !g.projects.length)) { el.innerHTML = ''; return; }
+  const versions = (p) => [...new Set(p.installed.map((i) => i.version))].map(esc).join('<br>') || '—';
+  const state = (p) => {
+    if (p.ignored) return pill('', 'ban', 'Ignorée');
+    const n = new Set(p.installed.filter((x) => x.behind).map((x) => x.host_id)).size;
+    return pill(...GH_STATE[p.state]) + (n ? `<div class="small muted">${plural(n, 'host')}</div>` : '');
+  };
+  el.innerHTML = `<div class="panel flush"><div class="panel-head"><h2>Projets GitHub suivis</h2><div class="actions">${g.enabled && g.projects.length ? `<button class="btn small" id="gp-check">${ico('refresh-cw', 's')}Vérifier maintenant</button>` : ''}<button class="btn small" id="gp-add">${ico('plus', 's')}Ajouter</button></div></div>
+    ${g.projects.length ? `<div class="table-wrap"><table><thead><tr><th>Projet</th><th>Installée</th><th>Publiée</th><th>État</th><th>Vérifié</th><th></th></tr></thead><tbody>${g.projects.map((p) => `<tr>
+      <td><b>${esc(p.name)}</b><div class="small muted">${p.packages.map(esc).join(', ')}</div></td><td class="mono small nowrap">${versions(p)}</td>
+      <td>${p.tag ? `${ghLink(p, `<span class="mono nowrap">${esc(p.version)}</span>`)}<div class="small muted">${p.published_at ? new Date(p.published_at).toLocaleDateString('fr-FR') : ''}</div>` : '—'}</td>
+      <td>${p.error ? `${pill('err', 'circle-x', 'Échec')}<div class="small muted">${esc(p.error)}</div>` : state(p)}</td><td class="small muted nowrap">${ago(p.checked_at)}</td>
+      <td class="num nowrap">${p.ignored ? `<button class="btn small" data-ignore="${p.id}" data-tag="">Ne plus ignorer</button>` : p.state === 'behind' ? `<button class="btn small" data-ignore="${p.id}" data-tag="${esc(p.tag)}">Ignorer</button>` : ''} <button class="btn small" data-gp="${p.id}">Modifier</button></td></tr>`).join('')}</tbody></table></div>`
+    : '<div class="empty">Aucun projet suivi.</div>'}</div>
+    ${g.suggestions.length ? `<div class="panel flush"><div class="panel-head"><div><h2>Projets proposés</h2><span class="small muted">Paquets installés hors des dépôts Debian et Proxmox, dont la page est sur GitHub</span></div></div>
+      <div class="table-wrap"><table><thead><tr><th>Projet</th><th>Paquets</th><th>Dépôt apt</th><th class="num">Hosts</th><th></th></tr></thead><tbody>${g.suggestions.map((s, i) => `<tr><td><b>${esc(s.repo)}</b></td><td class="small">${s.packages.map(esc).join(', ')}</td>
+        <td class="small muted">${esc(s.origin) || 'aucun'}</td><td class="num">${s.hosts}</td><td class="num"><button class="btn small" data-gs="${i}">Suivre</button></td></tr>`).join('')}</tbody></table></div></div>` : ''}`;
+  bindIgnore(el, again);
+  const told = (r) => { if (r && r.error) toast(r.error, 'err'); again(); };
+  if ($('#gp-check', el)) $('#gp-check', el).onclick = async (e) => { e.currentTarget.disabled = true; told(await run(() => api('POST', '/integrations/github/check')).catch(() => null)); };
+  $('#gp-add', el).onclick = () => githubProject(null, told);
+  $$('[data-gp]', el).forEach((b) => (b.onclick = () => githubProject(g.projects.find((p) => String(p.id) === b.dataset.gp), told)));
+  $$('[data-gs]', el).forEach((b) => (b.onclick = async () => {
+    b.disabled = true;
+    const s = g.suggestions[+b.dataset.gs];
+    told(await run(() => api('POST', '/integrations/github/projects', { repo: s.repo, packages: s.packages }), `${s.repo} est suivi`).catch(() => null));
+  }));
+}
+
+function githubProject(p, done) {
+  const m = modal(p ? `Modifier ${p.name}` : 'Suivre un projet', `<form id="gp-form">
+      <label>Projet<input name="repo" required value="${esc(p ? p.repo : '')}" placeholder="gnmyt/Nexterm ou son adresse GitHub" spellcheck="false" autocomplete="off"></label>
+      <label>Paquets à comparer<input name="packages" required value="${esc(p ? p.packages.join(', ') : '')}" placeholder="nexterm-server, nexterm-engine" spellcheck="false" autocomplete="off">
+        <span class="muted small" style="font-weight:400">Noms exacts, tels que dans Logiciels, séparés par des virgules.</span></label>
+      <label class="inline"><input type="checkbox" name="pre" ${p && p.prereleases ? 'checked' : ''}> Inclure les préversions</label></form>`,
+  { foot: `${p ? '<button class="btn danger" id="gp-del" style="margin-right:auto">Ne plus suivre</button>' : ''}<button class="btn primary" type="submit" form="gp-form">Enregistrer</button>` });
+  const f = $('#gp-form', m.root);
+  f.onsubmit = async (e) => {
+    e.preventDefault();
+    const body = { repo: f.repo.value, packages: f.packages.value.split(',').map((x) => x.trim()).filter(Boolean), prereleases: f.pre.checked };
+    const r = await run(() => api(p ? 'PUT' : 'POST', `/integrations/github/projects${p ? `/${p.id}` : ''}`, body), 'Projet enregistré');
+    m.close(); done(r);
+  };
+  if (p) $('#gp-del', m.root).onclick = async () => { await run(() => api('DELETE', `/integrations/github/projects/${p.id}`), `${p.name} n'est plus suivi`); m.close(); done(null); };
+}
+
+function zabbixCard(el, z, again) {
+  el.innerHTML = `${integrationHead('Zabbix', z)}<p class="muted" style="margin:0 0 10px">Importez le modèle de votre version, liez « Homeostat natif » ou « Homeostat conteneur » au host du serveur, puis remplissez ses deux macros.</p>
+    <dl class="dl"><dt class="mono small">{$HOMEOSTAT.URL}</dt><dd class="mono small">${esc(z.url.replace(/\/api\/monitoring$/, ''))}</dd>
+      <dt class="mono small">{$HOMEOSTAT.TOKEN}</dt><dd>${z.enabled ? 'créé' : 'pas de jeton'}</dd>
+      <dt>Dernière lecture</dt><dd>${z.last_read ? ago(z.last_read) : '<span class="muted">aucune depuis le démarrage du serveur</span>'}</dd></dl>
+    <div class="actions" style="margin-top:12px"><a class="btn" href="/api/monitoring/templates/zabbix-7.0.yaml">${ico('download', 's')}Modèle 7.0 LTS</a><a class="btn" href="/api/monitoring/templates/zabbix-8.0.yaml">${ico('download', 's')}Modèle 8.0</a>
+      ${isAdmin() ? `<button class="btn" id="mon-new">${z.enabled ? 'Remplacer le jeton' : 'Créer le jeton'}</button>${z.enabled ? '<button class="btn danger" id="mon-del">Désactiver</button>' : ''}` : ''}</div>`;
+  if ($('#mon-new', el)) $('#mon-new', el).onclick = async () => {
+    if (z.enabled && !(await confirmBox('Remplacer le jeton', 'L\'ancien jeton cesse de fonctionner tout de suite : Zabbix ne lira plus rien tant que la macro n\'est pas changée.', false))) return;
     const r = await run(() => api('POST', '/monitoring/token'));
     modal('Jeton de supervision', `<p style="margin-top:0">À copier maintenant, il ne sera plus affiché. Il ne donne qu'un accès en lecture à l'état du parc.</p>
       <div class="cmd-head"><span class="mono small">{$HOMEOSTAT.TOKEN}</span>${copyBtn(r.token)}</div><div class="cmd">${esc(r.token)}</div>`, { foot: '<button class="btn primary" data-close>Fermer</button>' });
-    monitoringPanel(el, true, url);
+    again();
   };
-  if ($('#mon-del')) $('#mon-del').onclick = async () => {
-    if (!(await confirmBox('Révoquer le jeton', 'La supervision ne pourra plus lire l\'état du parc.'))) return;
-    await run(() => api('DELETE', '/monitoring/token'), 'Jeton révoqué'); monitoringPanel(el, false, url);
+  if ($('#mon-del', el)) $('#mon-del', el).onclick = async () => {
+    if (!(await confirmBox('Désactiver Zabbix', 'Le jeton est révoqué : la supervision ne pourra plus lire l\'état du parc.'))) return;
+    await run(() => api('DELETE', '/monitoring/token'), 'Jeton révoqué'); again();
   };
 }
 
@@ -2027,12 +2162,10 @@ async function pageSettings() {
         <dt>OIDC</dt><dd>${a.oidc.enabled ? `<span class="pill ok">activé</span> <span class="mono small">${esc(a.oidc.issuer)}</span>` : '<span class="pill">désactivé</span>'}</dd>
         <dt>Webhook de server.toml</dt><dd>${s.notify.webhook ? `<span class="pill ok">activé</span> <span class="small muted">${s.notify.on_failure ? 'échecs' : ''}${s.notify.on_success ? ' + succès' : ''}</span>` : '<span class="pill">désactivé</span>'}</dd></dl>
         <p class="small muted">Annuaire, SSO et webhook se règlent dans <code>server.toml</code>, sections <code>[auth.ldap]</code>, <code>[auth.oidc]</code>, <code>[notify]</code>.</p></div>
-      <div class="panel" id="monitoring"></div>
     </div></div>
     ${s.paths ? `<div class="panel"><h2>Chemins</h2><dl class="dl"><dt>Données</dt><dd class="mono">${esc(s.paths.data_dir)}</dd>
       <dt>Journaux</dt><dd class="mono">${esc(s.paths.log_dir)}</dd><dt>Téléchargements</dt><dd class="mono">${esc(s.paths.downloads_dir)}</dd></dl></div>` : ''}`;
   agentsPanel($('#agents'), s);
-  monitoringPanel($('#monitoring'), s.monitoring.enabled, s.monitoring.url);
   const req = $('#mfa-req');
   if (req) req.onchange = async () => {
     const self = !S.user.mfa && S.user.source !== 'oidc';

@@ -17,6 +17,23 @@ pub struct Config {
     pub agents: AgentsSection,
     pub auth: AuthSection,
     pub notify: NotifySection,
+    pub integrations: IntegrationsSection,
+}
+
+/// Adresses des services interrogés. Le reste se règle dans la console.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IntegrationsSection {
+    /// À changer seulement pour passer par un relais ou pour des essais.
+    pub github_api: String,
+}
+
+impl Default for IntegrationsSection {
+    fn default() -> Self {
+        Self {
+            github_api: "https://api.github.com".into(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

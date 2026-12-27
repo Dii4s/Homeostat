@@ -19,6 +19,7 @@ Gestion centralisée des mises à jour pour parcs **Debian 13** et **Windows**, 
 - Journaux fichiers à rotation, audit complet, sortie de chaque patch
 - **Notifications** : e-mail, Discord, Telegram, ntfy, Gotify, webhook
 - Modèles **Zabbix** 7.0 LTS et 8.0, serveur natif ou en conteneur
+- **GitHub** : signale les versions publiées et pas encore dans apt, sans rien installer
 
 📘 **Toute la documentation technique : [`docs/TECHNIQUE.md`](docs/TECHNIQUE.md)** · **Nouveautés par version : [`CHANGELOG.md`](CHANGELOG.md)**
 
@@ -123,7 +124,7 @@ Réglages associés : sécurité seulement ou tout, redémarrage (jamais / si re
 ### 5. Être prévenu et superviser
 
 - **Paramètres → Contacts** : e-mail, Discord, Telegram, ntfy, Gotify ou webhook, avec choix des événements et bouton d'essai.
-- **Paramètres → Zabbix** : modèle à importer (7.0 LTS ou 8.0) et jeton à créer.
+- **Intégrations** : Zabbix (modèle 7.0 LTS ou 8.0 à importer, jeton à créer) et GitHub (projets à suivre).
 
 ### 6. Vérifier
 

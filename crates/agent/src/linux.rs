@@ -67,13 +67,15 @@ pub fn os_info() -> OsInfo {
     }
 }
 
+const GITHUB: &str = "https://github.com/";
+
 async fn installed() -> Result<Vec<InstalledPackage>> {
     let out = run(
         "dpkg-query",
         &[
             "-W",
             "-f",
-            "${db:Status-Abbrev}\t${Package}\t${Version}\t${Architecture}\t${Maintainer}\n",
+            "${db:Status-Abbrev}\t${Package}\t${Version}\t${Architecture}\t${Maintainer}\t${Homepage}\n",
         ],
         APT_ENV,
         Duration::from_secs(120),
@@ -82,9 +84,28 @@ async fn installed() -> Result<Vec<InstalledPackage>> {
     if !out.ok() {
         bail!("dpkg-query: {}", out.stderr);
     }
-    Ok(out
-        .stdout
-        .lines()
+    let mut list = parse_installed(&out.stdout);
+    // L'origine ne sert qu'à proposer des projets GitHub à suivre : sans elle, rien ne casse.
+    let names: Vec<String> = list
+        .iter()
+        .filter(|p| p.homepage.is_some())
+        .map(|p| p.name.clone())
+        .collect();
+    if !names.is_empty() {
+        match origins(&names).await {
+            Ok(found) => {
+                for p in list.iter_mut().filter(|p| p.homepage.is_some()) {
+                    p.origin = found.get(&p.name).cloned();
+                }
+            }
+            Err(e) => tracing::warn!("origine des paquets : {e:#}"),
+        }
+    }
+    Ok(list)
+}
+
+fn parse_installed(text: &str) -> Vec<InstalledPackage> {
+    text.lines()
         .filter_map(|l| {
             let f: Vec<&str> = l.split('\t').collect();
             // « ii » installé, « hi » installé et retenu (apt-mark hold).
@@ -98,9 +119,80 @@ async fn installed() -> Result<Vec<InstalledPackage>> {
                 arch: Some(f[3].to_string()),
                 publisher: f.get(4).map(|s| s.to_string()).filter(|s| !s.is_empty()),
                 user: None,
+                homepage: f
+                    .get(5)
+                    .filter(|h| h.starts_with(GITHUB))
+                    .map(|h| h.to_string()),
+                origin: None,
             })
         })
-        .collect())
+        .collect()
+}
+
+/// Dépôt de chaque paquet, d'après `apt-cache policy` (lecture seule, sans réseau).
+async fn origins(names: &[String]) -> Result<HashMap<String, String>> {
+    let policy = |args: Vec<String>| async move {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let out = run("apt-cache", &args, APT_ENV, Duration::from_secs(60)).await?;
+        if !out.ok() {
+            bail!("apt-cache policy: {}", out.stderr);
+        }
+        Ok(out.stdout)
+    };
+    let sources = policy(vec!["policy".into()]).await?;
+    let mut text = String::new();
+    for chunk in names.chunks(500) {
+        let mut args = vec!["policy".to_string(), "--".into()];
+        args.extend_from_slice(chunk);
+        text += &policy(args).await?;
+    }
+    Ok(parse_origins(&sources, &text))
+}
+
+/// `sources` : `apt-cache policy` ; `packages` : `apt-cache policy <paquets>`. Un paquet
+/// connu d'aucun dépôt a une origine vide.
+fn parse_origins(sources: &str, packages: &str) -> HashMap<String, String> {
+    // « 500 http://deb.debian.org/debian trixie/main amd64 Packages », sans la priorité, qui
+    // peut différer d'un paquet à l'autre.
+    let source = |l: &str| {
+        let (prio, rest) = l.trim().split_once(' ')?;
+        let ok = prio.parse::<i32>().is_ok() && rest.contains("://");
+        ok.then(|| rest.trim().to_string())
+    };
+    let mut known: HashMap<String, String> = HashMap::new();
+    let mut current = None;
+    for l in sources.lines() {
+        if let Some(s) = source(l) {
+            let host = s
+                .split("://")
+                .nth(1)
+                .and_then(|r| r.split(['/', ' ']).next());
+            known.insert(s.clone(), host.unwrap_or_default().to_string());
+            current = Some(s);
+        } else if let (Some(s), Some(r)) = (&current, l.trim().strip_prefix("release ")) {
+            let field = |k: &str| {
+                r.split(',')
+                    .find_map(|f| f.strip_prefix(k))
+                    .filter(|v| !v.is_empty())
+            };
+            if let Some(o) = field("o=").or_else(|| field("l=")) {
+                known.insert(s.clone(), o.to_string());
+            }
+        }
+    }
+    let mut found: HashMap<String, String> = HashMap::new();
+    let mut name = String::new();
+    for l in packages.lines() {
+        if !l.starts_with(' ') && l.ends_with(':') {
+            name = l.trim_end_matches(':').to_string();
+            found.insert(name.clone(), String::new());
+        } else if let (Some(s), Some(o)) = (source(l), found.get_mut(&name)) {
+            if o.is_empty() {
+                *o = known.get(&s).cloned().unwrap_or_default();
+            }
+        }
+    }
+    found
 }
 
 /// Analyse une ligne `Inst` de `apt-get -s` :
@@ -1535,6 +1627,64 @@ pub async fn schedule_reboot(log: &mut String) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn github_projects_and_their_repository() {
+        let p = parse_installed(
+            "ii \tnexterm-server\t1.2.2\tamd64\tGN\thttps://github.com/gnmyt/Nexterm\n\
+             ii \tjellyfin\t10.11\tall\tJ\thttps://jellyfin.org\n\
+             ii \tsans\t1\tall\tM\t\n\
+             rc \tretire\t1\tall\tM\thttps://github.com/a/b\n",
+        );
+        assert_eq!(p.len(), 3);
+        assert_eq!(
+            p[0].homepage.as_deref(),
+            Some("https://github.com/gnmyt/Nexterm")
+        );
+        assert!(p[1].homepage.is_none() && p[2].homepage.is_none());
+
+        let sources = "Package files:
+ 100 /var/lib/dpkg/status
+     release a=now
+ 500 https://apt.nexterm.dev stable/main amd64 Packages
+     release c=main,b=amd64
+     origin apt.nexterm.dev
+ 500 https://download.docker.com/linux/debian trixie/stable amd64 Packages
+     release o=Docker,a=trixie,l=Docker CE,c=stable,b=amd64
+     origin download.docker.com
+ 500 http://deb.debian.org/debian trixie/main amd64 Packages
+     release v=13.2,o=Debian,a=stable,n=trixie,l=Debian,c=main,b=amd64
+     origin deb.debian.org
+Pinned packages:
+";
+        let packages = "nexterm-server:
+  Installed: 1.2.2
+  Candidate: 1.2.2
+  Version table:
+ *** 1.2.2 500
+        500 https://apt.nexterm.dev stable/main amd64 Packages
+        100 /var/lib/dpkg/status
+docker-buildx-plugin:
+  Version table:
+ *** 0.30.1-1 990
+        990 https://download.docker.com/linux/debian trixie/stable amd64 Packages
+jq:
+  Version table:
+     1.8.1-2 500
+        500 http://deb.debian.org/debian trixie/main amd64 Packages
+ *** 1.7.1-3 100
+        100 /var/lib/dpkg/status
+a-la-main:
+  Version table:
+ *** 3.0 100
+        100 /var/lib/dpkg/status
+";
+        let o = parse_origins(sources, packages);
+        assert_eq!(o["nexterm-server"], "apt.nexterm.dev");
+        assert_eq!(o["docker-buildx-plugin"], "Docker");
+        assert_eq!(o["jq"], "Debian");
+        assert_eq!(o["a-la-main"], "");
+    }
 
     #[test]
     fn inst_lines() {

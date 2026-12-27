@@ -16,6 +16,7 @@ mod contacts;
 mod containers;
 mod db;
 mod health;
+mod integrations;
 mod live;
 mod logging;
 mod monitoring;
@@ -449,6 +450,7 @@ async fn run(cfg: Config, cfg_path: PathBuf) -> anyhow::Result<bool> {
     security_warnings(&st);
     bootstrap_admin(&st).await?;
     scheduler::spawn(st.clone());
+    integrations::github::spawn(st.clone());
 
     let agent_listener = TcpListener::bind(&cfg.server.agent_listen)
         .await

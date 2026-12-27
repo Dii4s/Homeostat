@@ -8,6 +8,7 @@ pub mod mfa;
 mod tests;
 pub mod users;
 
+use crate::integrations::{self, github};
 use crate::state::Shared;
 use crate::{addresses, backup, contacts, monitoring, scripts};
 use axum::http::{header, HeaderValue, StatusCode, Uri};
@@ -83,6 +84,23 @@ pub fn router(st: Shared) -> Router {
             "/contacts/{id}",
             put(contacts::update).delete(contacts::delete),
         )
+        .route("/integrations", get(integrations::list))
+        .route("/integrations/github", put(github::configure))
+        .route("/integrations/github/test", post(github::test))
+        .route("/integrations/github/check", post(github::check_now))
+        .route(
+            "/integrations/github/projects",
+            post(github::create_project),
+        )
+        .route(
+            "/integrations/github/projects/{id}",
+            put(github::update_project).delete(github::delete_project),
+        )
+        .route(
+            "/integrations/github/projects/{id}/ignore",
+            post(github::ignore),
+        )
+        .route("/releases", get(github::releases))
         .route("/monitoring", get(monitoring::status))
         .route(
             "/monitoring/token",
