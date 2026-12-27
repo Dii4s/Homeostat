@@ -3,7 +3,7 @@
 Ce fichier alimente la description des Releases GitHub : une section par version, la plus récente en haut.
 La CI refuse une version sans section.
 
-## À venir
+## 0.3.9
 
 - **Agent arm64** : Raspberry Pi et autres Debian 64 bits. La commande d'installation choisit toute seule entre amd64 et arm64, et « Ajouter un host » montre les architectures disponibles. Si le serveur n'a pas l'agent de la machine, l'installation le dit clairement.
 - Raspberry Pi : les noyaux de Raspberry Pi OS sont reconnus par la catégorie bannie « Noyau Linux » et par « Redémarrage requis ». Ses dépôts ne sont pas proposés dans le suivi GitHub.
