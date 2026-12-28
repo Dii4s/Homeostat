@@ -182,11 +182,10 @@ wait_for non 30 "fichiers de travail" sh -c '[ -e /var/lib/homeostat-agent/updat
 step "Binaire seul, sans paquet"
 apt-get purge -y -q homeostat-agent >/dev/null
 rm "$W/agents/homeostat-agent_$ARCH.deb"
-CMD="$(api POST "/hosts/$ID/token" | jq -r '.commands[0].debian')"
 install_agent
-[ $CODE -ne 0 ] && grep -q 404 <<<"$OUT" || fail "l'ancienne commande aurait dû être refusée"
-ok "ancienne commande refusée"
-CMD="$(api POST "/hosts/$ID/token" '{}' | jq -r '.commands[0].debian')"
+grep -q 404 <<<"$OUT" && [ ! -e /usr/bin/homeostat-agent ] || fail "l'ancienne commande aurait dû être refusée"
+ok "ancienne commande refusée, rien n'est installé"
+CMD="$(api POST "/hosts/$ID/token" | jq -r '.commands[0].debian')"
 SINCE="$(date +%s)"; install_agent
 is 0 $CODE "code de l'installation, après « Réenrôler »"
 wait_for oui 60 "contact" seen_since

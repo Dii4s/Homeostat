@@ -3,13 +3,13 @@
 Ce fichier alimente la description des Releases GitHub : une section par version, la plus récente en haut.
 La CI refuse une version sans section.
 
-## À venir
+## 0.3.11
 
 - **Couleur d'un groupe** : une palette de 40 couleurs, visible dès l'ouverture de la fenêtre. Un clic suffit et l'aperçu suit. En dessous, un carré de nuances et une barre de teinte pour affiner à la souris ou au clavier. Le code `#RRGGBB` devient facultatif. Une couleur déjà prise porte un point, avec le nom du groupe au survol.
 - **Tâches** : bouton « Actualiser » et heure du dernier rafraîchissement, comme sur la page Hosts. Filtres, lots dépliés et position dans la liste sont gardés.
 - **Sécurité, fichiers d'installation** : `/install.sh`, `/install.ps1`, `/downloads/*` et `/api/v1/downloads` ne sont plus servis en permanence, ni sur 7171 ni sur 7272. Ils s'ouvrent quand un host attend son agent (jeton valide) et se referment 30 minutes après son enrôlement, ou à l'expiration du jeton. Le reste du temps : erreur 404. Un agent enrôlé peut toujours télécharger sa mise à jour, et un administrateur connecté les fichiers de la page Paramètres.
 
-**Mise à niveau** : rien à faire sur les agents 0.3.10. Une ancienne commande d'installation ne peut plus être relancée telle quelle : en prendre une nouvelle avec « Réenrôler », ou installer le paquet de la Release.
+**Mise à niveau** : mettre à jour le serveur suffit. L'agent 0.3.11 est identique au 0.3.10, à son numéro près : le mettre à jour est facultatif, mais les agents 0.3.10 portent la mention « Agent ancien ». C'est l'occasion d'essayer le bouton « Mettre à jour l'agent », sur un host d'abord. Une ancienne commande d'installation ne peut plus être relancée telle quelle : en prendre une nouvelle avec « Réenrôler », ou installer le paquet de la Release.
 
 ## 0.3.10
 

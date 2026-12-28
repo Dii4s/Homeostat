@@ -1506,6 +1506,7 @@ bloquée, et garde le fichier en place.
 * **0.3.4** : l'adresse de secours (IP) demande un agent 0.3.4.
 * **0.3.5** à 0.3.9 : rien à faire sur les agents 0.3.4, sauf mention dans `CHANGELOG.md`.
 * **0.3.10** : mettre les agents à jour, une dernière fois à la main.
+* **0.3.11** : rien à faire sur les agents 0.3.10.
 
 ### Dépannage
 
