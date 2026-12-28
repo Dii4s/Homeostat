@@ -2,7 +2,7 @@
 @font-face { font-family: "JetBrains Mono"; font-weight: 100 800; font-display: swap; src: url(fonts/jetbrains-mono.woff2) format("woff2"); }
 
 /* Les couleurs d'état (good, warn, crit) sont réservées aux états. */
-:root {
+:root, [data-theme=light] {
   --page: #f4f6f8; --side: #fbfcfd; --panel: #fff; --raise: #eef1f4; --line: #dfe4ea; --field: #fff;
   --ink: #161b22; --ink2: #5a6573; --ink3: #6f7a88;
   --accent: #1f6fd0; --accent-ink: #fff; --accent-b: #e4eefb;
@@ -188,10 +188,26 @@ tr.banned td:last-child { opacity: 1; }
 .group-orange { background: #ad5010; }
 .group-red { background: #b32d3a; }
 .group-violet { background: #7446b8; }
+.pill.group-yellow { background: #f2c21a; color: #000; }
+.group-turquoise { background: #0b7a75; }
+.group-pink { background: #b8327a; }
+.group-brown { background: #7a4b2a; }
+/* Couleur libre : un contour la détache d'un fond proche. */
+.group-free { box-shadow: inset 0 0 0 1px rgba(128, 128, 128, .45); }
 h1 .pill { font-size: 18px; padding: 3px 12px; vertical-align: 2px; }
 .colors { display: flex; flex-wrap: wrap; gap: 8px 14px; margin: 4px 0 6px; }
 .colors label { flex-direction: row; display: inline-flex; align-items: center; gap: 6px; margin: 0; cursor: pointer; }
 .colors input { width: auto; margin: 0; }
+.colors .free { display: inline-flex; align-items: center; gap: 8px; }
+.colors #g-pick { width: 34px; height: 28px; padding: 2px; cursor: pointer; }
+.colors #g-hex { width: 96px; }
+.colors .bad { border-color: var(--crit); }
+.preview { display: flex; gap: 10px; }
+.preview div { flex: 1; min-width: 0; padding: 10px 12px; border: 1px solid var(--line); border-radius: 7px; background: var(--panel); color: var(--ink); }
+.preview small { display: block; margin-bottom: 8px; color: var(--ink2); }
+tr.batch .icon-btn { vertical-align: middle; }
+tr.sub td:first-child { padding-left: 26px; }
+.toast a { color: inherit; font-weight: 600; text-decoration: underline; white-space: nowrap; }
 .pick-list { max-height: 320px; overflow: auto; border: 1px solid var(--line); border-radius: 7px; margin-top: 10px; }
 .pick-list label { flex-direction: row; display: flex; align-items: center; gap: 10px; margin: 0; padding: 8px 12px; border-bottom: 1px solid var(--line); font-weight: 450; cursor: pointer; }
 .pick-list label:last-child { border-bottom: 0; }
@@ -257,6 +273,10 @@ label.opt:has(input:checked) { border-color: var(--accent); background: var(--ac
 .btn { display: inline-flex; align-items: center; justify-content: center; gap: 7px; padding: 7px 12px; border-radius: 7px; border: 1px solid var(--line); background: var(--panel); color: var(--ink); font-weight: 550; white-space: nowrap; }
 .btn:hover { background: var(--raise); text-decoration: none; }
 .btn:disabled { opacity: .5; cursor: not-allowed; }
+/* L'explication est sur le parent : un bouton grisé n'en montre pas partout. */
+#bulk-ct .btn:disabled, #g-ct .btn:disabled { pointer-events: none; }
+#bulk-ct, #g-ct { display: inline-flex; cursor: help; }
+#bulk-ct[title=""], #g-ct[title=""] { cursor: auto; }
 .btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
 .btn.primary:hover:not(:disabled) { filter: brightness(1.08); }
 .btn.danger { color: var(--crit-t); }

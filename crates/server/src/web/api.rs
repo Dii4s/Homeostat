@@ -1045,6 +1045,7 @@ pub async fn bulk_action(
         })
         .collect();
     let mut created = vec![];
+    let mut jobs: Vec<i64> = vec![];
     let mut skipped = vec![];
     for h in hosts.iter().filter(|h| h.status != "active") {
         if b.host_ids.contains(&h.id) {
@@ -1069,7 +1070,10 @@ pub async fn bulk_action(
             }
         };
         match policy::create_job(&st, &h.id, &kind, "manual", &u.username).await {
-            Ok(j) => created.push(json!({"host": h.name, "job_id": j})),
+            Ok(j) => {
+                created.push(json!({"host": h.name, "job_id": j}));
+                jobs.push(j);
+            }
             Err(e) => skipped.push(json!({"host": h.name, "reason": e.1})),
         }
     }
@@ -1081,7 +1085,18 @@ pub async fn bulk_action(
         format!("{} job(s)", created.len()),
     )
     .await;
-    Ok(Json(json!({ "created": created, "skipped": skipped })))
+    // Un seul host n'est pas un lot.
+    let batch = jobs.first().copied().filter(|_| jobs.len() > 1);
+    if let Some(first) = batch {
+        sqlx::query("UPDATE jobs SET batch = ? WHERE id IN (SELECT value FROM json_each(?))")
+            .bind(first)
+            .bind(json!(jobs).to_string())
+            .execute(&st.db)
+            .await?;
+    }
+    Ok(Json(
+        json!({ "created": created, "skipped": skipped, "batch": batch }),
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -1251,16 +1266,24 @@ pub async fn list_groups(State(st): State<Shared>, u: CurrentUser) -> ApiResult<
         .collect::<Vec<_>>())))
 }
 
-/// Couleurs proposées pour un groupe. Fixes : chacune reste lisible en clair et en sombre
-/// (`style.css`, `.group-…`).
-const GROUP_COLORS: [(&str, &str); 6] = [
+/// Couleurs proposées pour un groupe (`style.css`, `.group-…`). À part elles, un code `#RRGGBB`.
+const GROUP_COLORS: [(&str, &str); 10] = [
     ("gray", "gris"),
     ("blue", "bleu"),
     ("green", "vert"),
     ("orange", "orange"),
     ("red", "rouge"),
     ("violet", "violet"),
+    ("yellow", "jaune"),
+    ("turquoise", "turquoise"),
+    ("pink", "rose"),
+    ("brown", "marron"),
 ];
+
+/// `#` et six chiffres hexadécimaux, rien d'autre : la valeur entre dans le style de la page.
+fn hex_color(c: &str) -> bool {
+    c.len() == 7 && c.starts_with('#') && c[1..].bytes().all(|b| b.is_ascii_hexdigit())
+}
 
 #[derive(Deserialize)]
 pub struct GroupReq {
@@ -1283,7 +1306,12 @@ impl GroupReq {
             Some("") => "sans couleur".into(),
             Some(c) => match GROUP_COLORS.iter().find(|(k, _)| *k == c) {
                 Some((_, label)) => format!("couleur : {label}"),
-                None => return Err(ApiError::bad("couleur inconnue")),
+                None if hex_color(c) => format!("couleur : {c}"),
+                None => {
+                    return Err(ApiError::bad(
+                        "couleur inconnue : un nom proposé, ou un code comme #FF0000",
+                    ))
+                }
             },
         };
         Ok((name, details))
@@ -1403,22 +1431,25 @@ pub async fn list_jobs(
     Query(f): Query<JobFilter>,
 ) -> ApiResult<Json<Value>> {
     let (patches, containers) = readable_jobs(&st, &u).await?;
-    let rows: Vec<(i64, String, String, String, String, String, String, String, Option<String>, Option<String>, i64, i64, Option<String>)> =
+    // En cours d'abord. Un lot entamé par la limite est complété : ses comptes restent justes.
+    let rows: Vec<(i64, String, String, String, String, String, String, String, Option<String>, Option<String>, i64, i64, Option<String>, Option<i64>)> =
         sqlx::query_as(
-            "SELECT j.id, j.host_id, h.name, j.kind, j.trigger, j.requested_by, j.status, j.created_at, j.started_at,
-                    j.finished_at, j.applied_count, j.failed_count, j.error
-             FROM jobs j JOIN hosts h ON h.id = j.host_id
-             WHERE j.host_id IN (SELECT value FROM json_each(CASE WHEN j.kind = 'containers' THEN ? ELSE ? END))
-               AND (? = '' OR j.host_id = ?) AND (? = '' OR j.status = ?) AND (? = '' OR j.kind = ?)
-             ORDER BY j.id DESC LIMIT ?",
+            "WITH seen AS (
+               SELECT * FROM jobs j
+               WHERE j.host_id IN (SELECT value FROM json_each(CASE WHEN j.kind = 'containers' THEN ?1 ELSE ?2 END))
+                 AND (?3 = '' OR j.host_id = ?3) AND (?4 = '' OR j.status = ?4) AND (?5 = '' OR j.kind = ?5)),
+             first AS (
+               SELECT id, batch FROM seen ORDER BY status IN ('queued','sent','running') DESC, id DESC LIMIT ?6)
+             SELECT j.id, j.host_id, h.name, j.kind, j.trigger, j.requested_by, j.status, j.created_at, j.started_at,
+                    j.finished_at, j.applied_count, j.failed_count, j.error, j.batch
+             FROM seen j JOIN hosts h ON h.id = j.host_id
+             WHERE j.id IN (SELECT id FROM first) OR j.batch IN (SELECT batch FROM first)
+             ORDER BY j.status IN ('queued','sent','running') DESC, j.id DESC",
         )
         .bind(containers)
         .bind(patches)
-        .bind(f.host.clone().unwrap_or_default())
         .bind(f.host.unwrap_or_default())
-        .bind(f.status.clone().unwrap_or_default())
         .bind(f.status.unwrap_or_default())
-        .bind(f.kind.clone().unwrap_or_default())
         .bind(f.kind.unwrap_or_default())
         .bind(f.limit.unwrap_or(200).clamp(1, 2000))
         .fetch_all(&st.db)
@@ -1428,7 +1459,7 @@ pub async fn list_jobs(
         .map(|r| json!({
             "id": r.0, "host_id": r.1, "host_name": r.2, "kind": r.3, "trigger": r.4, "requested_by": r.5,
             "status": r.6, "created_at": r.7, "started_at": r.8, "finished_at": r.9,
-            "applied_count": r.10, "failed_count": r.11, "error": r.12,
+            "applied_count": r.10, "failed_count": r.11, "error": r.12, "batch": r.13,
             "progress": progress(&st, r.0)
         }))
         .collect::<Vec<_>>())))

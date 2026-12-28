@@ -1,7 +1,7 @@
 //! GitHub : signale les versions publiées par un projet et pas encore proposées par apt.
 //! Rien n'est installé : un paquet pris sur GitHub ne passe pas par la signature du dépôt.
 
-use super::{load, record};
+use super::{load, record, release};
 use crate::access::Area;
 use crate::db;
 use crate::notify;
@@ -17,15 +17,10 @@ use serde_json::{json, Value};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
-const KIND: &str = "github";
+pub(super) const KIND: &str = "github";
 const SECRET: &str = "integration:github";
 /// Une vérification par jour et par projet, à une heure qui varie.
 const EVERY_HOURS: i64 = 24;
-/// Homeostat lui-même. Dépôt privé : GitHub ne répond qu'avec un jeton qui y a accès.
-const OWN_REPO: &str = "Dii4s/Homeostat";
-const OWN_VERSION: &str = env!("CARGO_PKG_VERSION");
-/// Sans réponse de GitHub depuis ce délai, « à jour » ne se dit plus.
-const OWN_STALE_DAYS: i64 = 3;
 
 // ---------------------------------------------------------------------------
 // Projets et versions
@@ -57,7 +52,7 @@ pub fn parse_repo(s: &str) -> Option<String> {
 
 /// Nombres au début d'un numéro de version : `1.2.3-BETA` → `[1, 2, 3]`. `None` si le texte
 /// ne se compare pas (`nightly`, une date, un identifiant de commit).
-fn numbers(s: &str) -> Option<Vec<u64>> {
+pub(super) fn numbers(s: &str) -> Option<Vec<u64>> {
     let end = s
         .find(|c: char| !c.is_ascii_digit() && c != '.')
         .unwrap_or(s.len());
@@ -73,7 +68,7 @@ fn numbers(s: &str) -> Option<Vec<u64>> {
 }
 
 /// Version d'une étiquette, sans le nom du projet ni le « v » : `nexterm-v1.2.3` → `1.2.3`.
-fn tag_version<'a>(repo: &str, tag: &'a str) -> &'a str {
+pub(super) fn tag_version<'a>(repo: &str, tag: &'a str) -> &'a str {
     let name = repo.rsplit('/').next().unwrap_or(repo);
     let strip = |s: &'a str, p: &str| match s.get(..p.len()) {
         Some(h) if h.eq_ignore_ascii_case(p) => {
@@ -108,7 +103,7 @@ fn package_numbers(v: &str) -> Option<Vec<u64>> {
 }
 
 /// Compare les nombres seuls (`1.2` = `1.2.0`). `None` : une date face à un numéro.
-fn compare(a: &[u64], b: &[u64]) -> Option<Ordering> {
+pub(super) fn compare(a: &[u64], b: &[u64]) -> Option<Ordering> {
     let year = |v: &[u64]| v.first().is_some_and(|n| *n >= 1990);
     if year(a) != year(b) {
         return None;
@@ -232,25 +227,31 @@ async fn all_hosts(st: &AppState) -> sqlx::Result<String> {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
-struct Release {
-    tag_name: String,
+pub(super) struct Release {
+    pub tag_name: String,
     #[serde(default)]
-    html_url: String,
+    pub html_url: String,
     #[serde(default)]
-    published_at: Option<String>,
+    pub published_at: Option<String>,
     #[serde(default)]
     draft: bool,
 }
 
 #[derive(Debug)]
-enum Failure {
-    /// Propre au projet : introuvable, privé, sans version publiée…
+pub(super) enum Failure {
+    /// Propre au projet : sans version publiée, réponse inattendue…
     Project(String),
-    /// Limite atteinte ou jeton refusé : plus aucune demande avant cette heure.
+    /// Projet inconnu, ou privé et sans jeton qui le lise : GitHub ne les distingue pas.
+    Hidden,
+    /// Limite atteinte : plus aucune demande avant cette heure.
     Pause(DateTime<Utc>, String),
+    /// Jeton refusé : même attente, un autre jeton la lève.
+    Token(DateTime<Utc>, String),
     /// GitHub injoignable ou en panne : dernier résultat gardé, nouvel essai plus tard.
     Unreachable(String),
 }
+
+const HIDDEN: &str = "projet introuvable, ou privé";
 
 fn header<'a>(r: &'a reqwest::Response, name: &str) -> Option<&'a str> {
     r.headers().get(name)?.to_str().ok()
@@ -320,7 +321,7 @@ async fn get(
         ));
     }
     match r.status().as_u16() {
-        401 => Err(Failure::Pause(
+        401 => Err(Failure::Token(
             now + Duration::hours(EVERY_HOURS),
             "jeton refusé par GitHub : enregistrez-en un autre".into(),
         )),
@@ -332,7 +333,7 @@ async fn get(
 }
 
 /// Dernière version publiée. `None` : rien de nouveau depuis `etag`.
-async fn latest(
+pub(super) async fn latest(
     st: &AppState,
     token: Option<&str>,
     repo: &str,
@@ -355,7 +356,7 @@ async fn latest(
             // Même réponse pour un projet sans version et un projet inconnu.
             return Err(match get(st, token, &base, None).await?.status().as_u16() {
                 200 => none(),
-                _ => Failure::Project("projet introuvable, ou privé".into()),
+                _ => Failure::Hidden,
             });
         }
         s => return Err(Failure::Project(format!("refusé par GitHub (réponse {s})"))),
@@ -388,13 +389,13 @@ async fn latest(
     Ok(Some((release, etag)))
 }
 
-fn token(st: &AppState, sealed: Option<&str>) -> anyhow::Result<Option<String>> {
+pub(super) fn token(st: &AppState, sealed: Option<&str>) -> anyhow::Result<Option<String>> {
     let Some(s) = sealed else { return Ok(None) };
     Ok(Some(String::from_utf8(st.vault.open(s, SECRET)?)?))
 }
 
 /// Page d'une version, jamais ailleurs que sur GitHub.
-fn page(repo: &str, url: String) -> String {
+pub(super) fn page(repo: &str, url: String) -> String {
     Some(url)
         .filter(|u| u.starts_with("https://github.com/"))
         .unwrap_or_else(|| format!("https://github.com/{repo}/releases"))
@@ -408,108 +409,6 @@ async fn pause(st: &AppState, until: DateTime<Utc>, e: &str) -> sqlx::Result<()>
         .execute(&st.db)
         .await?;
     Ok(())
-}
-
-/// Dernière version d'Homeostat publiée, pour le dire à côté du logo.
-async fn check_own(
-    st: &AppState,
-    token: Option<&str>,
-    force: bool,
-) -> anyhow::Result<Option<String>> {
-    let (etag, next): (Option<String>, Option<String>) =
-        sqlx::query_as("SELECT etag, next_check FROM homeostat_release")
-            .fetch_one(&st.db)
-            .await?;
-    let now = Utc::now();
-    if !force && next.as_deref().and_then(db::parse) > Some(now) {
-        return Ok(None);
-    }
-    let jitter = rand::thread_rng().gen_range(0..120);
-    let day = db::fmt(now + Duration::hours(EVERY_HOURS) + Duration::minutes(jitter));
-    match latest(st, token, OWN_REPO, false, etag.as_deref()).await {
-        Ok(found) => {
-            if let Some((r, etag)) = found {
-                sqlx::query(
-                    "UPDATE homeostat_release SET tag = ?, url = ?, published_at = ?, etag = ?",
-                )
-                .bind(r.tag_name.chars().take(200).collect::<String>())
-                .bind(page(OWN_REPO, r.html_url))
-                .bind(r.published_at)
-                .bind(etag)
-                .execute(&st.db)
-                .await?;
-            }
-            sqlx::query(
-                "UPDATE homeostat_release SET checked_at = ?, next_check = ?, error = NULL",
-            )
-            .bind(db::fmt(now))
-            .bind(day)
-            .execute(&st.db)
-            .await?;
-            record(st, KIND, Ok(())).await?;
-            Ok(None)
-        }
-        Err(Failure::Project(e)) => {
-            sqlx::query("UPDATE homeostat_release SET error = ?, next_check = ?, etag = NULL")
-                .bind(e)
-                .bind(day)
-                .execute(&st.db)
-                .await?;
-            record(st, KIND, Ok(())).await?;
-            Ok(None)
-        }
-        Err(Failure::Pause(until, e)) => {
-            pause(st, until, &e).await?;
-            Ok(Some(e))
-        }
-        Err(Failure::Unreachable(e)) => {
-            record(st, KIND, Err(&e)).await?;
-            sqlx::query("UPDATE homeostat_release SET next_check = ?")
-                .bind(db::fmt(now + Duration::minutes(60 + jitter / 4)))
-                .execute(&st.db)
-                .await?;
-            Ok(Some(e))
-        }
-    }
-}
-
-/// Version de ce serveur, et ce qu'on sait de la dernière publiée. `state` : `current`,
-/// `behind`, `off` (intégration désactivée), `denied` (dépôt inaccessible) ou `unknown`.
-pub async fn own_release(st: &AppState) -> sqlx::Result<Value> {
-    type Row = (
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-    );
-    let (tag, url, checked, error): Row =
-        sqlx::query_as("SELECT tag, url, checked_at, error FROM homeostat_release")
-            .fetch_one(&st.db)
-            .await?;
-    let latest = tag.as_deref().map(|t| tag_version(OWN_REPO, t));
-    let behind = latest
-        .and_then(numbers)
-        .zip(numbers(OWN_VERSION))
-        .and_then(|(l, v)| compare(&l, &v))
-        .map(|o| o.is_gt());
-    let fresh =
-        checked.as_deref().and_then(db::parse) > Some(Utc::now() - Duration::days(OWN_STALE_DAYS));
-    let state = if !load(st, KIND).await?.enabled {
-        "off"
-    } else if behind == Some(true) {
-        "behind"
-    } else if error.is_some() {
-        "denied"
-    } else if behind == Some(false) && fresh {
-        "current"
-    } else {
-        "unknown"
-    };
-    let known = state == "behind" || state == "current";
-    Ok(json!({
-        "version": OWN_VERSION, "state": state, "checked_at": checked,
-        "latest": latest.filter(|_| known), "url": url.filter(|_| known),
-    }))
 }
 
 /// Interroge GitHub pour un projet. `Err` : inutile de continuer avec les suivants.
@@ -548,7 +447,11 @@ async fn check(
         Err(f) => f,
     };
     match failure {
-        Failure::Project(e) => {
+        Failure::Project(_) | Failure::Hidden => {
+            let e = match failure {
+                Failure::Project(e) => e,
+                _ => HIDDEN.into(),
+            };
             sqlx::query(
                 "UPDATE github_projects SET error = ?, checked_at = ?, next_check = ?, etag = NULL WHERE id = ?",
             )
@@ -562,7 +465,7 @@ async fn check(
             record(st, KIND, Ok(())).await?;
             Ok(Ok(()))
         }
-        Failure::Pause(until, e) => {
+        Failure::Pause(until, e) | Failure::Token(until, e) => {
             pause(st, until, &e).await?;
             Ok(Err(e))
         }
@@ -654,10 +557,7 @@ async fn round(st: &AppState, which: Which) -> anyhow::Result<Option<String>> {
             return Ok(Some(e));
         }
     }
-    match which {
-        Which::One(_) => Ok(None),
-        _ => check_own(st, token.as_deref(), matches!(which, Which::All)).await,
-    }
+    Ok(None)
 }
 
 enum Which {
@@ -673,6 +573,9 @@ pub fn spawn(st: Shared) {
         loop {
             if let Err(e) = round(&st, Which::Due).await {
                 tracing::error!("intégration GitHub : {e:#}");
+            }
+            if let Err(e) = release::due(&st).await {
+                tracing::error!("version publiée : {e:#}");
             }
             tokio::select! {
                 _ = tokio::time::sleep(std::time::Duration::from_secs(300)) => {}
@@ -724,7 +627,7 @@ pub async fn describe(st: &AppState, admin: bool) -> ApiResult<Value> {
     let s = load(st, KIND).await?;
     let mut v = serde_json::to_value(&s).unwrap_or_default();
     v["has_token"] = json!(s.secret.is_some());
-    v["homeostat"] = own_release(st).await?;
+    v["homeostat"] = release::describe(st).await?;
     if !admin {
         return Ok(v);
     }
@@ -806,7 +709,7 @@ pub async fn configure(
         sqlx::query("UPDATE github_projects SET next_check = NULL, etag = NULL")
             .execute(&st.db)
             .await?;
-        sqlx::query("UPDATE homeostat_release SET next_check = NULL, etag = NULL")
+        sqlx::query("UPDATE homeostat_release SET next_check = NULL, etag = NULL, reason = NULL, error = NULL")
             .execute(&st.db)
             .await?;
     }
@@ -838,7 +741,11 @@ pub async fn test(
     let r = get(&st, token.as_deref(), "/rate_limit", None)
         .await
         .map_err(|f| match f {
-            Failure::Project(e) | Failure::Pause(_, e) | Failure::Unreachable(e) => bad(e),
+            Failure::Hidden => bad(HIDDEN.into()),
+            Failure::Project(e)
+            | Failure::Pause(_, e)
+            | Failure::Token(_, e)
+            | Failure::Unreachable(e) => bad(e),
         })?;
     if !r.status().is_success() {
         return Err(bad(format!("réponse {} de GitHub", r.status().as_u16())));

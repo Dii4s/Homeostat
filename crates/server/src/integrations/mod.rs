@@ -3,6 +3,7 @@
 
 pub mod github;
 pub mod portainer;
+pub mod release;
 
 use crate::access::{Area, Right};
 use crate::db;

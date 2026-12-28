@@ -8,7 +8,7 @@ pub mod mfa;
 mod tests;
 pub mod users;
 
-use crate::integrations::{self, github, portainer};
+use crate::integrations::{self, github, portainer, release};
 use crate::state::Shared;
 use crate::{addresses, backup, contacts, monitoring, scripts};
 use axum::http::{header, HeaderValue, StatusCode, Uri};
@@ -73,6 +73,8 @@ pub fn router(st: Shared) -> Router {
         .route("/jobs/{id}/cancel", post(api::cancel_job))
         .route("/jobs/{id}/live", get(console::job_live))
         .route("/summary", get(console::summary))
+        .route("/version", get(release::get).put(release::configure))
+        .route("/version/check", post(release::check_now))
         .route("/search", get(console::search))
         .route("/alerts", get(console::alerts))
         .route("/alerts/{id}/resolve", post(console::resolve_alert))

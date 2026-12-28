@@ -428,6 +428,7 @@ pub async fn login(
     }
     g.login_user_ip.reset(&user_ip_key);
     let (token, csrf) = create_session(&st, uid).await?;
+    crate::integrations::release::on_login(&st).await;
     db::audit(
         &st.db,
         &username,
@@ -805,6 +806,7 @@ pub async fn oidc_callback(
     match oidc_callback_inner(&st, addr.0, &headers, browser_state, q).await {
         Ok(uid) => match create_session(&st, uid).await {
             Ok((token, _)) => {
+                crate::integrations::release::on_login(&st).await;
                 (jar.add(session_cookie(&st, token)), Redirect::to("/")).into_response()
             }
             Err(e) => e.into_response(),

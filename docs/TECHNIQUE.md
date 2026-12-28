@@ -44,7 +44,7 @@ Homeostat centralise l'**inventaire logiciel** et l'**application des mises à j
 | Conteneurs | Projets **Docker Compose**, sur les hosts où l'option est cochée : nouvelles images, mise à jour, retour à l'ancienne image si la nouvelle ne démarre pas |
 | Bannissement | Catégories bannies héritées global > groupe > host (bêta, préversions Windows, pilotes, versions majeures, noyau, backports) + bannissement d'une MAJ précise par host, réversible |
 | Redémarrage | Jamais / si nécessaire / toujours, après patch |
-| Interface | Dashboard, Hosts (ajout Debian/Windows, applications installées, MAJ, historique), Groupes, Logiciels (inventaire transverse), Patchs, Planification, Alertes, Journaux, Utilisateurs, Intégrations, Paramètres |
+| Interface | Dashboard, Hosts (ajout Debian/Windows, applications installées, MAJ, historique), Groupes, Logiciels (inventaire transverse), Tâches, Planification, Alertes, Journaux, Utilisateurs, Intégrations, Paramètres |
 | Sécurité | mTLS agent ↔ serveur avec CA interne, jetons d'enrôlement à usage unique, empreinte épinglée, rôles et groupes d'utilisateurs avec droits par rubrique, double authentification (TOTP), CSRF, audit |
 | Sauvegarde | Fichier chiffré quotidien (base, PKI, configuration), restauration depuis l'interface ou en ligne de commande |
 | Auth UI | Comptes locaux (argon2), LDAP / Active Directory, OIDC (Authentik, Keycloak, Entra ID…) |
@@ -339,7 +339,7 @@ Un **groupe d'utilisateurs** (Utilisateurs → Groupes d'utilisateurs) donne, pa
 | Rubrique | La modification permet de |
 |---|---|
 | Hosts, groupes, logiciels | ajouter, enrôler, classer, annoter, supprimer |
-| Patchs | scanner, patcher, réparer, redémarrer, annuler |
+| Tâches | scanner, patcher, réparer, redémarrer, annuler |
 | Conteneurs | activer Docker sur un host, mettre à jour les conteneurs |
 | Planification et bannissements | modifier les politiques, bannir ou autoriser une mise à jour |
 | Alertes | marquer résolues |
@@ -852,10 +852,12 @@ paquet pris sur GitHub ne passe pas par la signature du dépôt. Le host garde s
   donc `1.2.3`. Une étiquette sans numéro (`nightly`, une date) est affichée sans conclusion. Rien n'est annoncé si apt
   propose déjà cette version ou une plus récente.
 * **Ignorer cette version** la masque sur tous les hosts jusqu'à la suivante.
-* **Homeostat lui-même** : sa version s'affiche à côté du logo, suivie de « à jour », de « … disponible » (lien vers la
-  Release) ou de « non vérifiée ». Le serveur demande une fois par jour la dernière Release de `Dii4s/Homeostat`. Ce dépôt
-  est privé : il faut un jeton « fine-grained » limité à ce dépôt, avec *Contents* en lecture. « Non vérifiée » : intégration
-  désactivée, jeton absent ou sans accès, ou aucune réponse depuis trois jours. Rien ne se met à jour tout seul.
+* **Homeostat lui-même** : sa version s'affiche sous le logo, suivie de « à jour », de « … disponible » ou de « non
+  vérifiée ». Un clic ouvre le détail : résultat, raison d'un échec, « Vérifier maintenant ». Le serveur demande la
+  dernière Release de `Dii4s/Homeostat` à chaque connexion (un essai de moins de 5 minutes est réutilisé) et une fois
+  par jour, que l'intégration GitHub soit activée ou non ; un administrateur peut arrêter ces demandes au même
+  endroit. Ce dépôt est privé : il faut un jeton « fine-grained » limité à ce dépôt, avec *Contents* en lecture,
+  partagé avec l'intégration. Sans réponse depuis trois jours, « à jour » ne se dit plus. Rien ne se met à jour tout seul.
 * **Contacts** : `release.available`, une seule fois par version.
 
 ### Portainer
@@ -946,10 +948,10 @@ l'arrête, et la CI vérifie que les fichiers correspondent.
 |---|---|
 | **Dashboard** | Hosts en ligne, MAJ en attente (dont sécurité), redémarrages requis, patchs réussis sur 30 jours ; répartition des hosts par état et par système ; courbe des MAJ en attente sur 30 jours (un relevé par jour, à partir de l'installation de la 0.2.0) ; derniers patchs ; alertes ouvertes. Chaque chiffre mène à la liste filtrée. |
 | **Hosts** | Liste filtrable (nom/IP, état, besoin : MAJ, sécurité ou redémarrage, OS, groupe), sélection multiple et actions groupées, dont **Changer de groupe**. **Ajouter un host** : architectures disponibles, commande d'installation, puis suivi en direct (agent connecté, inventaire reçu, prêt). Fiche host : état, problèmes à traiter, onglets **Mises à jour** (installation ciblée, **Bannir** / **Autoriser**, disques, réglage automatique), **Conteneurs** (si Docker est géré), **Système** (noyau, démarrage, groupe, notes), **Réseau**, **Applications**, **Patchs**, **Politique**. Actions : Scanner, Redémarrer, Réparer, Réenrôler, Supprimer, Patcher. |
-| **Groupes** | CRUD, couleur (six au choix, ou aucune), membres (*Ajouter des hosts*), politique de groupe, *Scanner tout* / *Patcher tout*. Déplacer des hosts vers un groupe qui a sa propre politique affiche un avertissement |
+| **Groupes** | CRUD, couleur (dix proposées, une libre `#RRGGBB`, ou aucune), membres (*Ajouter des hosts*), politique de groupe, *Scanner tout* / *Mettre à jour les conteneurs* / *Patcher tout*. Déplacer des hosts vers un groupe qui a sa propre politique affiche un avertissement |
 | **Planification** | Politique globale + tableau des politiques spécifiques avec prochaine exécution |
 | **Logiciels** | Inventaire transverse : un logiciel/paquet → versions présentes → hosts concernés |
-| **Patchs** | Historique filtrable des patchs, scans, redémarrages et réparations. Détail : étapes, avancement et **journal en direct**, MAJ appliquées, annulation ou abandon |
+| **Tâches** | Historique filtrable des patchs, conteneurs, scans, redémarrages et réparations ; en cours d'abord. Une action sur plusieurs hosts est un lot : une ligne avec ses comptes, à déplier. Détail : étapes, avancement et **journal en direct**, MAJ appliquées, annulation ou abandon |
 | **Alertes** | Ouvertes et résolues, avec gravité, durée et auteur de la résolution |
 | **Journaux** | Audit (filtrable) ; journal technique du serveur (admin) |
 | **Utilisateurs** | Comptes : rôle, groupes, activation, réinitialisation, retrait de la double authentification ; comptes LDAP/OIDC provisionnés automatiquement. Groupes d'utilisateurs et leurs droits (5.5) |
@@ -959,7 +961,7 @@ l'arrête, et la CI vérifie que les fichiers correspondent.
 
 Le menu et les boutons suivent les droits du compte (5.5) ; l'API les vérifie de son côté.
 
-Barre du haut : **recherche globale** (`Ctrl K`) dans les hosts, les paquets et les patchs, et bascule
+Barre du haut : **recherche globale** (`Ctrl K`) dans les hosts, les paquets et les tâches, et bascule
 clair / sombre (choix gardé dans le navigateur, thème du système par défaut).
 
 Les polices (Inter, JetBrains Mono) et les icônes (Lucide) sont embarquées : l'interface ne contacte
@@ -982,18 +984,18 @@ Droits : rubrique et niveau (5.5), « L » lecture, « M » modification, sur le
 | GET | `/dashboard` · `/summary` (compteurs du menu, version et dernière Release) · `/search?q=` | connecté, filtré selon ses droits |
 | GET | `/alerts?resolved&limit` · POST `/alerts/{id}/resolve` | alertes L · M |
 | GET/POST | `/hosts` (`?search&os&group&state`) / `{name, os, group_id, notes}` | hosts L · M |
-| POST | `/hosts/bulk` `{host_ids[] \| group_id, action, scope?, reboot?}` (hosts hors droits ignorés) | patchs ou conteneurs M |
+| POST | `/hosts/bulk` `{host_ids[] \| group_id, action, scope?, reboot?}` → `{created[], skipped[], batch}` (hosts hors droits ignorés) | tâches ou conteneurs M |
 | POST | `/hosts/group` `{host_ids[], group_id \| null}` → `{moved, skipped}`, une ligne d'audit par host | hosts M (host et groupe d'arrivée) |
 | GET/PATCH/DELETE | `/hosts/{id}` | hosts L · M |
 | POST | `/hosts/{id}/units` `{unit, ignored}` (service à ne plus signaler) | alertes M |
 | POST | `/hosts/{id}/token` (nouveau jeton + commandes) | hosts M |
-| GET | `/hosts/{id}/packages?search&source` · `/hosts/{id}/updates` · `/hosts/{id}/containers` | hosts · patchs · conteneurs L |
-| POST | `/hosts/{id}/actions` `{action: scan\|upgrade\|containers\|reboot\|repair, scope?, reboot?, only?[], apply?, from_job?}` | patchs ou conteneurs M |
-| GET/POST/DELETE | `/hosts/{id}/bans` / `{pattern, note?}` / `/hosts/{id}/bans/{ban_id}` | planification M (lecture : patchs, conteneurs ou planification L) |
+| GET | `/hosts/{id}/packages?search&source` · `/hosts/{id}/updates` · `/hosts/{id}/containers` | hosts · tâches · conteneurs L |
+| POST | `/hosts/{id}/actions` `{action: scan\|upgrade\|containers\|reboot\|repair, scope?, reboot?, only?[], apply?, from_job?}` | tâches ou conteneurs M |
+| GET/POST/DELETE | `/hosts/{id}/bans` / `{pattern, note?}` / `/hosts/{id}/bans/{ban_id}` | planification M (lecture : tâches, conteneurs ou planification L) |
 | GET/POST | `/groups` `{name, description, color?}` · PUT/DELETE `/groups/{id}` (`color` : `gray`, `blue`, `green`, `orange`, `red`, `violet` ou vide ; absente : inchangée) | hosts L · M (création et suppression : tout le parc) |
 | GET | `/policies` · GET/PUT/DELETE `/policies/{global\|group\|host}/{id}` | planification L · M |
-| GET | `/jobs?host&status&kind&limit` · `/jobs/{id}` · `/jobs/{id}/live?rev&from` | patchs ou conteneurs L |
-| POST | `/jobs/{id}/cancel` (en attente : annulé ; en cours : abandonné → échec, sauf redéploiement par Portainer) | patchs ou conteneurs M |
+| GET | `/jobs?host&status&kind&limit` · `/jobs/{id}` · `/jobs/{id}/live?rev&from` | tâches ou conteneurs L |
+| POST | `/jobs/{id}/cancel` (en attente : annulé ; en cours : abandonné → échec, sauf redéploiement par Portainer) | tâches ou conteneurs M |
 | GET | `/software?q=` · `/software?name=&source=` | hosts L |
 | GET | `/audit?q&limit` | audit L |
 | GET | `/logs?limit` | admin |
@@ -1005,6 +1007,7 @@ Droits : rubrique et niveau (5.5), « L » lecture, « M » modification, sur le
 | POST/DELETE | `/monitoring/token` | admin |
 | GET | `/monitoring/templates/zabbix-{7.0\|8.0}[-en\|-es].yaml` | connecté |
 | GET | `/integrations` (projets GitHub : admin seulement) | paramètres L |
+| GET/PUT/POST | `/version` · `/version` `{automatic}` (admin) · `/version/check` | connecté |
 | PUT | `/integrations/github` `{enabled?, token?}` · POST `/integrations/github/test` · POST `/integrations/github/check` | admin |
 | POST | `/integrations/github/projects` `{repo, packages, prereleases}` · PUT/DELETE `…/projects/{id}` · POST `…/projects/{id}/ignore` `{tag}` | admin |
 | POST | `/integrations/portainer/test` `{url, key, fingerprint?, id?}` → version, environnements, ou empreinte à accepter | admin |
@@ -1145,7 +1148,7 @@ Fichier `<data_dir>/homeostat.db` (mode WAL, clés étrangères actives). Migrat
 | `contacts` | contacts de notification : moyen et réglages (secrets compris), événements, dernier envoi, dernière erreur |
 | `integrations` | par service : activé, jeton chiffré, dernier contact, dernière erreur, attente demandée |
 | `github_projects` | projets suivis : paquets, dernière version, ETag, prochaine vérification, version ignorée, version annoncée |
-| `homeostat_release` | dernière version d'Homeostat publiée (une ligne) |
+| `homeostat_release` | dernière version d'Homeostat publiée, dernier essai et raison d'un échec (une ligne) |
 | `portainers` | adresse, clé chiffrée, empreinte acceptée, host et environnement, dernier contact, dernière erreur |
 | `portainer_stacks`, `portainer_images` | stacks : état, raison de ne pas y toucher, automatique, ordre ; dernière empreinte de chaque image dans son registre |
 | `host_bans` | bannissements par host : motif, note, auteur, date |
@@ -1462,7 +1465,7 @@ bloquée, et garde le fichier en place.
 | Patch planifié non déclenché | Vérifier fuseau horaire, jours, la fenêtre de 59 min, et que le host est `active` |
 | Conteneur « Non vérifié » | Registre injoignable, limite de demandes atteinte ou image privée : `sudo docker login <registre>` sur la machine |
 | Installation : « pas d'agent pour … sur ce serveur » | Serveur antérieur à l'arm64 : le mettre à jour. `armhf` : système 32 bits, non pris en charge |
-| Version « non vérifiée » à côté du logo | Intégration GitHub désactivée, ou jeton sans accès au dépôt privé `Dii4s/Homeostat` |
+| Version « non vérifiée » à côté du logo | Cliquer dessus : la raison et la solution s'affichent. Le plus souvent, pas de jeton GitHub ayant accès au dépôt privé `Dii4s/Homeostat` |
 | Intégration GitHub : « injoignable » | Le serveur doit joindre `api.github.com` en HTTPS |
 | Zabbix : `401` sur `homeostat.status` | Jeton remplacé ou révoqué : remettre le nouveau dans `{$HOMEOSTAT.TOKEN}` |
 | Mot de passe admin perdu | `homeostat-server reset-password admin` |

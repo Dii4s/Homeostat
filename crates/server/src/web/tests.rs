@@ -46,6 +46,8 @@ impl App {
         let mut cfg = Config::default();
         cfg.server.data_dir = dir.clone();
         cfg.server.public_host = "patch.lan".into();
+        // Une connexion vérifie la version publiée : jamais le vrai GitHub depuis un test.
+        cfg.integrations.github_api = "http://127.0.0.1:9".into();
         set(&mut cfg);
         let _ = crate::pki::ring_provider().install_default();
         let pki = crate::pki::Pki::load_or_create(&cfg.pki_dir(), &crate::sans(&cfg)).unwrap();
@@ -205,6 +207,9 @@ const ROUTES: &[(&str, &str)] = &[
     ("POST", "/jobs/4/cancel"),
     ("GET", "/jobs/2/live"),
     ("GET", "/summary"),
+    ("GET", "/version"),
+    ("PUT", "/version"),
+    ("POST", "/version/check"),
     ("GET", "/search?q=srv"),
     ("GET", "/alerts"),
     ("POST", "/alerts/2/resolve"),
@@ -284,6 +289,7 @@ fn body(method: &str, path: &str) -> Value {
         ("POST", "/users") => {
             json!({"username": "x", "password": "Nouveau-secret-42", "role": "admin"})
         }
+        ("PUT", "/version") => json!({"automatic": false}),
         ("PUT", "/settings/mfa") => json!({"required": "all"}),
         ("PUT", "/settings/addresses") => json!({"fallbacks": []}),
         ("POST" | "PUT", "/user-groups" | "/user-groups/1") => {
@@ -337,6 +343,7 @@ async fn an_account_without_rights_sees_nothing() {
         "/groups",
         "/jobs",
         "/summary",
+        "/version",
         "/search?q=srv",
         "/alerts",
         "/software",
@@ -346,7 +353,7 @@ async fn an_account_without_rights_sees_nothing() {
     ];
     for (m, p) in ROUTES {
         let (s, v) = app.call(Some(&u), m, p, body(m, p)).await;
-        if open.contains(p) && *m == "GET" || *p == "/hosts/bulk" {
+        if open.contains(p) && *m == "GET" || ["/hosts/bulk", "/version/check"].contains(p) {
             assert_eq!(s, 200, "{m} {p}");
             let text = v.to_string();
             assert!(

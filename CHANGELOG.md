@@ -9,6 +9,10 @@ La CI refuse une version sans section.
 - La fiche d'un host signale un **inventaire en retard** par rapport au rythme prévu.
 - **Zabbix, sécurité** : l'adresse d'exemple du modèle menait vers un vrai domaine, qui aurait pu recevoir le jeton de supervision. Elle est remplacée par une adresse qui ne mène nulle part, et une alerte « Adresse Homeostat non réglée » demande de la remplir.
 - « Ajouter un host » prévient quand aucune adresse IP de secours n'est réglée, et explique les erreurs `curl: (6)`, `(7)` et `(28)`.
+- **Version** : la dernière version publiée est vérifiée à chaque connexion et une fois par jour, même sans l'intégration GitHub. Un clic sur la version, sous le logo, montre le résultat, la raison d'un échec et quoi faire. Le dépôt étant privé, il faut un jeton GitHub : il s'enregistre directement là. La vérification automatique peut s'arrêter au même endroit.
+- **Patchs devient Tâches** dans le menu et partout où il s'agit aussi de scans, de conteneurs ou de redémarrages. Une action sur plusieurs hosts forme une seule ligne, « Scan de 11 hosts : 8 terminés, 2 en cours, 1 en échec », à déplier. Les tâches en cours passent en premier, et le message affiché après une action mène à la tâche.
+- **Hosts** : bouton « Actualiser » et heure du dernier rafraîchissement, sans perdre filtres ni sélection. « Mettre à jour les conteneurs » est grisé si un des hosts choisis n'a pas la gestion Docker, avec leurs noms au survol. Le même bouton existe sur la page d'un groupe.
+- **Couleur des groupes** : jaune, turquoise, rose et marron en plus, et une couleur libre (`#FF0000`), avec un aperçu en thème clair et sombre.
 - Le logo peut s'afficher depuis une autre page (Homepage, Dashy…). Tout le reste demeure réservé à Homeostat.
 - Journal du conteneur sans codes de couleur, et plus d'erreur `closed pool` à l'arrêt.
 

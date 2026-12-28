@@ -65,12 +65,19 @@ async function api(method, path, body) {
   return data;
 }
 
-function toast(msg, kind = '') {
+// link : [adresse, texte], pour aller au résultat.
+function toast(msg, kind = '', link = null) {
   const t = document.createElement('div');
   t.className = `toast ${kind}`;
   t.textContent = msg;
+  if (link) {
+    const a = document.createElement('a');
+    [a.href, a.textContent] = link;
+    a.onclick = () => t.remove();
+    t.append(' ', a);
+  }
   $('#toasts').appendChild(t);
-  setTimeout(() => t.remove(), kind === 'err' ? 7000 : 3500);
+  setTimeout(() => t.remove(), kind === 'err' || link ? 7000 : 3500);
 }
 
 async function run(fn, okMsg) {
@@ -122,8 +129,16 @@ const V = (document.currentScript?.src.split('?')[1]) || '';
 const ico = (name, cls = '') => `<svg class="i ${cls}" aria-hidden="true"><use href="icons.svg?${V}#${name}"/></svg>`;
 const pill = (kind, icon, text, title = '') => `<span class="pill ${kind}"${title ? ` title="${esc(title)}"` : ''}>${icon ? ico(icon, 's') : ''}${text}</span>`;
 // Nom d'un groupe, dans sa couleur s'il en a une.
-const GROUP_COLOR = { gray: 'Gris', blue: 'Bleu', green: 'Vert', orange: 'Orange', red: 'Rouge', violet: 'Violet' };
-const groupTag = (name, color) => (GROUP_COLOR[color] ? `<span class="pill group-${color}">${esc(name)}</span>` : esc(name));
+const GROUP_COLOR = { gray: 'Gris', blue: 'Bleu', turquoise: 'Turquoise', green: 'Vert', yellow: 'Jaune', orange: 'Orange', brown: 'Marron', red: 'Rouge', pink: 'Rose', violet: 'Violet' };
+const isHex = (c) => /^#[0-9a-f]{6}$/i.test(c || '');
+// Noir ou blanc, celui des deux qui contraste le plus avec ce fond (WCAG).
+function inkOn(hex) {
+  const [r, g, b] = [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255).map((v) => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4));
+  const l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  return (l + 0.05) / 0.05 > 1.05 / (l + 0.05) ? '#000' : '#fff';
+}
+const groupTag = (name, color) => (GROUP_COLOR[color] ? `<span class="pill group-${color}">${esc(name)}</span>`
+  : isHex(color) ? `<span class="pill group-free" style="background:${color};color:${inkOn(color)}">${esc(name)}</span>` : esc(name));
 const plural = (n, one, many = one + 's') => `${n} ${n > 1 ? many : one}`;
 
 const osName = (h) => esc(h.os_name || (h.os === 'windows' ? 'Windows' : 'Debian'));
@@ -311,18 +326,64 @@ async function refreshCounts() {
   set('running', c.running ? `${c.running} en cours` : '');
   set('alerts', c.alerts || '', c.critical ? 'bad' : c.alerts ? 'mid' : '');
   $('#version').innerHTML = versionText(c.release);
+  // La vérification lancée à la connexion ne dure que quelques secondes.
+  if (c.release.checking) setTimeout(refreshCounts, 2000);
 }
 
-// Version du serveur, et si c'est la dernière publiée. GitHub n'est interrogé que si l'intégration est activée.
-const RELEASE_WHY = {
-  off: 'Intégration GitHub désactivée : la dernière version publiée n\'est pas connue',
-  denied: 'Le dépôt d\'Homeostat est privé : il faut, dans Intégrations > GitHub, un jeton qui peut le lire',
-  unknown: 'GitHub n\'a pas encore répondu, ou plus depuis quelques jours',
-};
+// Version du serveur, et si c'est la dernière publiée. Toujours cliquable.
 function versionText(v) {
-  if (v.state === 'behind') return `${esc(v.version)}, <a href="${esc(v.url)}" target="_blank" rel="noopener noreferrer" title="Voir ce qui change">${esc(v.latest)} disponible</a>`;
-  if (v.state === 'current') return `<span title="Dernière version publiée, vérifiée ${ago(v.checked_at)}">${esc(v.version)}, à jour ${ico('circle-check')}</span>`;
-  return `<span title="${esc(RELEASE_WHY[v.state] || '')}">${esc(v.version)}, ${isAdmin() ? '<a href="#/integrations">non vérifiée</a>' : 'non vérifiée'}</span>`;
+  const known = v.state === 'behind' ? `<b>${esc(v.latest)} disponible</b>` : v.state === 'current' ? `à jour ${ico('circle-check')}` : v.checking ? 'vérification…' : 'non vérifiée';
+  return `<button class="link" data-version title="Version installée et dernière version publiée">${esc(v.version)}, ${known}</button>`;
+}
+addEventListener('click', (e) => { if (e.target.closest('[data-version]')) versionModal(); });
+
+// Ce qui a empêché la vérification, et quoi faire.
+function versionProblem(v) {
+  const token = isAdmin() ? '' : ' Un administrateur peut l\'enregistrer ici.';
+  if (v.reason === 'private') return v.has_token ? `<b>Le jeton enregistré ne voit pas le dépôt d'Homeostat</b><p>Ce dépôt est privé : le jeton doit pouvoir le lire.${token}</p>`
+    : `<b>Il faut un jeton GitHub</b><p>Le dépôt d'Homeostat est privé : GitHub ne montre ses versions qu'avec un jeton qui peut le lire.${token}</p>`;
+  if (v.reason === 'token') return `<b>GitHub refuse le jeton enregistré</b><p>Il a expiré ou a été révoqué : enregistrez-en un nouveau.${token}</p>`;
+  if (v.reason === 'limit') return `<b>GitHub limite le nombre de demandes</b><p>Prochaine vérification possible le ${fmtDate(v.retry_at)}.</p>`;
+  if (v.reason === 'unreachable') return `<b>GitHub ne répond pas</b><p>Le serveur doit pouvoir joindre <span class="mono">api.github.com</span> en HTTPS (port 443), directement ou par un proxy.</p><p class="small">${esc(v.error)}</p>`;
+  return `<b>Vérification impossible</b><p>${esc(v.error)}</p>`;
+}
+const TOKEN_HELP = 'Sur GitHub : Settings, Developer settings, Fine-grained tokens. Accès au seul dépôt Homeostat, permission « Contents » en lecture.';
+async function versionModal() {
+  const m = modal('Version d\'Homeostat', '<div id="vs"></div>', {
+    foot: `<a class="btn" id="vs-notes" target="_blank" rel="noopener noreferrer">Notes de version</a><button class="btn primary" id="vs-check">Vérifier maintenant</button>`,
+  });
+  const el = $('#vs', m.root), go = $('#vs-check', m.root);
+  const draw = (v) => {
+    if (!el.isConnected) return;
+    const result = v.checking ? 'vérification…' : !v.tried_at ? 'jamais' : `${fmtDate(v.tried_at)}, ${v.reason ? 'en échec' : 'réussie'}`;
+    const ask = isAdmin() && !v.checking && ['private', 'token'].includes(v.reason);
+    $('#vs-notes', m.root).href = v.notes;
+    el.innerHTML = `<dl class="dl"><dt>Version installée</dt><dd>${esc(v.version)}</dd>
+        <dt>Dernière version publiée</dt><dd>${v.latest ? `${esc(v.latest)} ${v.state === 'behind' ? pill('accent', 'download', 'Disponible') : v.state === 'current' ? pill('ok', 'circle-check', 'À jour') : `<span class="muted">vue le ${fmtDate(v.checked_at)}</span>`}` : '<span class="muted">inconnue</span>'}</dd>
+        <dt>Dernière vérification</dt><dd>${result}</dd></dl>
+      ${v.reason && !v.checking ? `<div class="alert warn" style="margin:14px 0 0">${versionProblem(v)}</div>` : ''}
+      ${ask ? `<form id="vs-token" style="margin-top:14px"><label>Jeton GitHub<input name="token" type="password" autocomplete="off" required><span class="muted small" style="font-weight:400">${TOKEN_HELP}</span></label><button class="btn primary">Enregistrer et vérifier</button></form>` : ''}
+      ${isAdmin() ? `<label class="inline" style="margin:16px 0 0"><input type="checkbox" id="vs-auto" ${v.automatic ? 'checked' : ''}> Vérifier à chaque connexion et une fois par jour</label>` : ''}`;
+    if (ask) $('#vs-token', el).onsubmit = async (e) => {
+      e.preventDefault();
+      await run(() => api('PUT', '/integrations/github', { token: e.target.token.value.trim() }), 'Jeton enregistré');
+      check();
+    };
+    if ($('#vs-auto', el)) $('#vs-auto', el).onchange = (e) => run(() => api('PUT', '/version', { automatic: e.target.checked }), e.target.checked ? 'Vérification automatique activée' : 'Vérification automatique arrêtée');
+  };
+  const check = async () => {
+    go.disabled = true;
+    try { draw({ ...await api('GET', '/version'), checking: true }); draw(await api('POST', '/version/check')); } catch (e) { toast(e.message, 'err'); }
+    go.disabled = false;
+    refreshCounts();
+  };
+  go.onclick = check;
+  const load = async () => {
+    const v = await api('GET', '/version');
+    draw(v);
+    if (v.checking && el.isConnected) setTimeout(load, 1000);
+  };
+  await run(load);
 }
 
 // ---------------------------------------------------------------------------
@@ -357,7 +418,7 @@ const Search = {
     const part = (title, icon, rows) => (rows.length ? `<b>${title}</b>${rows.map(([href, name, hint]) => `<a href="${href}">${ico(icon, 's')}<span>${esc(name)}</span><span>${esc(hint)}</span></a>`).join('')}` : '');
     const html = part('Hosts', 'server', r.hosts.map((h) => [`#/hosts/${encodeURIComponent(h.id)}`, h.name, h.pending ? `${h.pending} MAJ en attente` : h.os_name || osFamily(h.os)]))
       + part('Paquets', 'package', r.packages.map((p) => [`#/software?q=${encodeURIComponent(p.name)}`, p.name, `${plural(p.hosts, 'host')}${p.outdated ? `, ${p.outdated} à mettre à jour` : ''}`]))
-      + part('Patchs', 'history', r.jobs.map((j) => [`#/jobs/${j.id}`, `${KIND[j.kind]} #${j.id} sur ${j.host_name}`, (JOB_STATUS[j.status] || ['', '', j.status])[2].toLowerCase()]));
+      + part('Tâches', 'history', r.jobs.map((j) => [`#/jobs/${j.id}`, `${KIND[j.kind]} #${j.id} sur ${j.host_name}`, (JOB_STATUS[j.status] || ['', '', j.status])[2].toLowerCase()]));
     $('#results').innerHTML = html || '<p>Aucun résultat</p>';
     $('#results a')?.classList.add('sel');
     $('#results').classList.remove('hidden');
@@ -478,7 +539,7 @@ async function pageDashboard() {
         <section class="panel"><div class="panel-head"><h2>Mises à jour en attente, 30 jours</h2><div class="legend"><span><i style="background:var(--s1)"></i>Total</span><span><i style="background:var(--s2)"></i>Sécurité</span></div></div><div id="chart" class="linechart"></div></section>
       </div>
       <div class="grid two">
-        <section class="panel flush"><div class="panel-head"><h2>Derniers patchs</h2><a href="#/jobs">Tout voir</a></div>${d.recent_jobs.length ? `<div class="table-wrap"><table><thead><tr><th>Host</th><th>Opération</th><th>Résultat</th><th class="num">MAJ</th><th>Quand</th></tr></thead><tbody>
+        <section class="panel flush"><div class="panel-head"><h2>Dernières tâches</h2><a href="#/jobs">Tout voir</a></div>${d.recent_jobs.length ? `<div class="table-wrap"><table><thead><tr><th>Host</th><th>Opération</th><th>Résultat</th><th class="num">MAJ</th><th>Quand</th></tr></thead><tbody>
           ${d.recent_jobs.slice(0, 7).map((j) => `<tr class="clickable" data-href="#/jobs/${j.id}"><td><a class="lk" href="#/jobs/${j.id}">${esc(j.host_name)}</a></td><td class="muted">${KIND[j.kind]}, ${(TRIGGER[j.trigger] || j.trigger).toLowerCase()}</td>
           <td>${jobPill(j.status, j.progress)}</td><td class="num">${j.progress ? j.progress[0] : j.applied_count || ''}</td><td class="muted nowrap">${j.status === 'running' ? 'maintenant' : ago(j.at)}</td></tr>`).join('')}</tbody></table></div>` : '<div class="empty">Aucun patch pour le moment</div>'}</section>
         <section class="panel flush"><div class="panel-head"><h2>Alertes ouvertes</h2>${al.open ? `<a href="#/alerts">${al.open > 1 ? `Les ${al.open} alertes` : 'Voir'}</a>` : ''}</div>${al.alerts.length
@@ -527,7 +588,7 @@ function osBars(systems) {
 
 // history : [[jour, en attente, dont sécurité], …], un relevé par jour.
 function lineChart(el, history) {
-  if (!canAll('patches', 'read')) { el.innerHTML = '<div class="empty">Cette courbe compte tout le parc : elle demande la lecture des patchs sur tous les hosts.</div>'; return; }
+  if (!canAll('patches', 'read')) { el.innerHTML = '<div class="empty">Cette courbe compte tout le parc : elle demande la lecture des tâches sur tous les hosts.</div>'; return; }
   if (history.length < 2) {
     el.innerHTML = `<div class="empty">${history.length ? `Premier relevé aujourd'hui : ${history[0][1]} en attente, dont ${history[0][2]} de sécurité. La courbe commence demain.` : 'La courbe commence avec le premier inventaire.'}</div>`;
     return;
@@ -592,12 +653,26 @@ const groupOptions = (sel, empty = 'Aucun groupe', groups = S.groups) =>
 // Groupes où ce compte peut ranger un host. Sans groupe : il faut les droits sur tout le parc.
 const groupChoices = (sel) => groupOptions(sel, canAll('hosts') ? 'Aucun groupe' : '', S.groups.filter((g) => canOn(g, 'hosts')));
 
+// Conteneurs : grisé dès qu'un des hosts choisis n'est pas géré, avec la raison au survol.
+function dockerOnly(box, hosts) {
+  const none = hosts.filter((h) => !h.docker).map((h) => h.name);
+  $('button', box).disabled = none.length > 0 || !hosts.length;
+  const names = `${none.slice(0, 8).join(', ')}${none.length > 8 ? '…' : ''}`;
+  box.title = !none.length ? '' : `${none.length > 1 ? 'La gestion Docker n\'est pas activée sur ces hosts :' : 'La gestion Docker n\'est pas activée sur ce host :'} ${names}`;
+}
+// Résultat d'une action groupée : ce qui part, et pourquoi le reste ne part pas.
+function bulkToast(r) {
+  const reasons = [...new Set(r.skipped.map((x) => x.reason))].join(' ; ');
+  toast(`${plural(r.created.length, 'tâche')} en file${r.skipped.length ? `, ${plural(r.skipped.length, 'host')} laissé${r.skipped.length > 1 ? 's' : ''} de côté : ${reasons}` : ''}`,
+    r.created.length ? 'ok' : 'err', r.created.length ? [`#/jobs${r.batch ? `?batch=${r.batch}` : ''}`, 'Voir les tâches'] : null);
+}
+
 async function pageHosts() {
   await loadGroups();
   const params = new URLSearchParams(location.hash.split('?')[1] || '');
   main().innerHTML = `
     <div class="page-head"><div><h1>Hosts</h1><div class="sub muted" id="hosts-sub"></div></div>
-      <div class="actions">${can('hosts') ? `<button class="btn primary" id="add-host">${ico('plus', 's')}Ajouter un host</button>` : ''}</div></div>
+      <div class="actions"><span class="small muted" id="hosts-at"></span><button class="btn" id="hosts-refresh">${ico('refresh-cw', 's')}Actualiser</button>${can('hosts') ? `<button class="btn primary" id="add-host">${ico('plus', 's')}Ajouter un host</button>` : ''}</div></div>
     <div class="toolbar">
       <input type="search" id="f-search" placeholder="Filtrer par nom ou adresse IP" aria-label="Filtrer">
       <select id="f-state" aria-label="État"><option value="">Tous les états</option><option value="online">En ligne</option><option value="offline">Hors ligne</option><option value="error">En erreur</option><option value="pending">À enrôler</option></select>
@@ -607,19 +682,21 @@ async function pageHosts() {
     </div>
     <div id="bulk" class="bulkbar hidden"><b id="bulk-n"></b>
       ${canScan() ? '<button class="btn small" data-bulk="scan">Scanner</button>' : ''}${can('patches') ? '<button class="btn small primary" data-bulk="upgrade">Patcher</button>' : ''}
-      ${can('containers') ? '<button class="btn small" data-bulk="containers">Mettre à jour les conteneurs</button>' : ''}
+      ${can('containers') ? '<span id="bulk-ct"><button class="btn small" data-bulk="containers">Mettre à jour les conteneurs</button></span>' : ''}
       ${can('patches') ? '<button class="btn small danger" data-bulk="reboot">Redémarrer</button>' : ''}
       ${can('hosts') ? '<button class="btn small" id="bulk-group">Changer de groupe</button>' : ''}</div>
     <div class="panel flush"><div class="table-wrap" id="hosts-table"></div></div>`;
   if (params.get('filter')) $('#f-need').value = params.get('filter');
   if (params.get('state')) $('#f-state').value = params.get('state');
-  const sel = new Set();
+  const sel = new Set(), seen = new Map();
   const render = async () => {
     const q = new URLSearchParams({ search: $('#f-search').value, os: $('#f-os').value, state: $('#f-state').value });
     if ($('#f-group').value) q.set('group', $('#f-group').value);
     const need = { updates: (h) => h.pending_updates || h.pending_containers, security: (h) => h.security_updates, reboot: (h) => h.reboot_required }[$('#f-need').value];
     const all_ = await api('GET', '/hosts?' + q);
     if (!$('#hosts-table')) return;
+    all_.forEach((h) => seen.set(h.id, h));
+    $('#hosts-at').textContent = `Actualisé à ${new Date().toLocaleTimeString('fr-FR')}`;
     const hosts = need ? all_.filter(need) : all_;
     const filtered = need || [...q.values()].some(Boolean);
     $('#hosts-sub').textContent = `${plural(hosts.length, 'host')}${filtered ? ' avec ces filtres' : ''}`;
@@ -648,7 +725,7 @@ async function pageHosts() {
       : `<div class="empty">${filtered ? 'Aucun host ne correspond à ces filtres' : can('hosts') ? 'Aucun host. Ajoutez-en un pour obtenir sa commande d\'installation.' : 'Aucun host visible avec vos droits.'}</div>`;
     $('#hosts-table').scrollTop = top;
     bindRows($('#hosts-table'));
-    const upd = () => { $('#bulk').classList.toggle('hidden', !sel.size); $('#bulk-n').textContent = `${plural(sel.size, 'host')} sélectionné${sel.size > 1 ? 's' : ''}`; };
+    const upd = () => { $('#bulk').classList.toggle('hidden', !sel.size); $('#bulk-n').textContent = `${plural(sel.size, 'host')} sélectionné${sel.size > 1 ? 's' : ''}`; if ($('#bulk-ct')) dockerOnly($('#bulk-ct'), [...sel].map((x) => seen.get(x)).filter(Boolean)); };
     $$('.sel').forEach((c) => c.addEventListener('change', () => { c.checked ? sel.add(c.value) : sel.delete(c.value); upd(); }));
     const all = $('#sel-all');
     if (all) all.addEventListener('change', () => { $$('.sel:not(:disabled)').forEach((c) => { c.checked = all.checked; all.checked ? sel.add(c.value) : sel.delete(c.value); }); upd(); });
@@ -661,11 +738,17 @@ async function pageHosts() {
     const action = b.dataset.bulk;
     if (action !== 'scan' && !(await confirmBox('Action groupée', `${{ upgrade: 'Patcher', reboot: 'Redémarrer', containers: 'Mettre à jour les conteneurs de' }[action]} ${plural(sel.size, 'host')} ?`, action === 'reboot'))) return;
     const r = await run(() => api('POST', '/hosts/bulk', { host_ids: [...sel], action }));
-    toast(`${plural(r.created.length, 'opération')} en file${r.skipped.length ? `, ${plural(r.skipped.length, 'host')} ${action === 'containers' ? 'sans conteneur à mettre à jour, ' : ''}déjà au travail, injoignable${r.skipped.length > 1 ? 's' : ''} ou hors de vos droits` : ''}`, 'ok');
+    bulkToast(r);
     sel.clear(); render();
   }));
   if ($('#bulk-group')) $('#bulk-group').onclick = () => moveModal([...sel], () => { sel.clear(); render(); });
   if ($('#add-host')) $('#add-host').onclick = () => addHostModal(render);
+  $('#hosts-refresh').onclick = async (e) => {
+    const b = e.currentTarget;
+    b.disabled = true;
+    await run(render).catch(() => {});
+    b.disabled = false;
+  };
   await render();
   if (params.get('add') && can('hosts')) addHostModal(render);
   autoRefresh(render, 20000);
@@ -909,7 +992,7 @@ async function pageHost(id) {
     const kept = $('#tab') && $('#tab').dataset.tab === tab ? $('#tab').innerHTML : '';
     const scroll = $('.tabs')?.scrollLeft || 0;
     main().innerHTML = `
-      <div class="page-head"><div><a class="back" href="#/hosts">${ico('arrow-left', 's')}Hosts</a>${h.active_jobs ? '<span class="live">Opération en cours</span>' : ''}<h1>${esc(h.name)}</h1>
+      <div class="page-head"><div><a class="back" href="#/hosts">${ico('arrow-left', 's')}Hosts</a>${h.active_jobs ? '<span class="live">Tâche en cours</span>' : ''}<h1>${esc(h.name)}</h1>
         <div class="pills">${h.state === 'error' ? statePill('online') : statePill(h.state)}
           ${active && h.last_inventory_at && seen.updates ? (h.pending_updates ? pill(h.security_updates ? 'err' : 'warn', h.security_updates ? 'shield-alert' : 'package', `${h.pending_updates} mise${h.pending_updates > 1 ? 's' : ''} à jour${h.security_updates ? `, dont ${h.security_updates} de sécurité` : ''}`) : pill('ok', 'circle-check', 'À jour')) : ''}
           ${h.pending_containers ? pill('warn', 'container', `${plural(h.pending_containers, 'conteneur')} à mettre à jour`) : ''}
@@ -921,7 +1004,7 @@ async function pageHost(id) {
       <dl class="panel strip facts"><div><dt>Système</dt><dd>${h.os_name ? esc(h.os_name) : `${osFamily(h.os)}, inventaire non reçu`}</dd></div><div><dt>En marche depuis</dt><dd>${h.state === 'offline' ? 'hors ligne' : uptime(h.boot_time)}</dd></div>
         <div><dt>Adresse IP</dt><dd>${esc(ips.find((x) => !x.includes(':')) || ips[0] || '—')}</dd></div><div><dt>Groupe</dt><dd>${h.group_id ? `<a href="#/groups/${h.group_id}">${groupTag(h.group_name, h.group_color)}</a>` : 'aucun'}</dd></div><div><dt>Dernier contact</dt><dd>${ago(h.last_seen)}</dd></div></dl>
       ${hostProblems(h, inventory_late)}${releaseNotes(releases)}
-      <div class="tabs">${tabBtn('updates', 'package', 'Mises à jour', h.pending_updates)}${tabBtn('containers', 'container', 'Conteneurs', (h.docker && !h.docker_issue) || h.container_count ? h.container_count : '')}${tabBtn('system', 'cpu', 'Système')}${tabBtn('network', 'network', 'Réseau')}${tabBtn('packages', 'hard-drive', 'Applications', h.package_count)}${tabBtn('jobs', 'history', 'Patchs')}${tabBtn('policy', 'calendar-clock', 'Politique')}</div>
+      <div class="tabs">${tabBtn('updates', 'package', 'Mises à jour', h.pending_updates)}${tabBtn('containers', 'container', 'Conteneurs', (h.docker && !h.docker_issue) || h.container_count ? h.container_count : '')}${tabBtn('system', 'cpu', 'Système')}${tabBtn('network', 'network', 'Réseau')}${tabBtn('packages', 'hard-drive', 'Applications', h.package_count)}${tabBtn('jobs', 'history', 'Tâches')}${tabBtn('policy', 'calendar-clock', 'Politique')}</div>
       <div id="tab" data-tab="${tab}">${kept}</div>`;
     $('.tabs').scrollLeft = scroll;
     $$('.tabs button').forEach((b) => {
@@ -1238,7 +1321,8 @@ async function hostAction(h, act, after) {
     return;
   }
   if (act === 'reboot' && !(await confirmBox('Redémarrer', `Redémarrer <b>${esc(h.name)}</b> dans 60 secondes ?`))) return;
-  await run(() => api('POST', `/hosts/${h.id}/actions`, { action: act }), act === 'scan' ? 'Scan demandé' : 'Redémarrage demandé');
+  const r = await run(() => api('POST', `/hosts/${h.id}/actions`, { action: act }));
+  toast(act === 'scan' ? 'Scan demandé' : 'Redémarrage demandé', 'ok', [`#/jobs/${r.job_id}`, 'Voir la tâche']);
   after();
 }
 
@@ -1345,13 +1429,36 @@ async function pageGroups() {
 }
 
 function groupModal(g) {
+  const now = g ? g.color : '', free = isHex(now) ? now.toUpperCase() : '';
   const m = modal(g ? 'Modifier le groupe' : 'Nouveau groupe', `
     <label>Nom<input id="g-name" value="${esc(g ? g.name : '')}"></label>
     <label>Description<input id="g-desc" value="${esc(g ? g.description : '')}"></label>
-    <div class="field-title">Couleur</div><div class="colors">${['', ...Object.keys(GROUP_COLOR)].map((c) => `<label><input type="radio" name="g-color" value="${c}" ${c === (g ? g.color : '') ? 'checked' : ''}>${c ? groupTag(GROUP_COLOR[c], c) : 'Aucune'}</label>`).join('')}</div>`,
+    <div class="field-title">Couleur</div><div class="colors">${['', ...Object.keys(GROUP_COLOR)].map((c) => `<label><input type="radio" name="g-color" value="${c}" ${c === now ? 'checked' : ''}>${c ? groupTag(GROUP_COLOR[c], c) : 'Aucune'}</label>`).join('')}
+      <span class="free"><label><input type="radio" name="g-color" value="free" ${free ? 'checked' : ''}>Autre</label>
+      <input type="color" id="g-pick" value="${free || '#1F6FD0'}" aria-label="Choisir une couleur"><input id="g-hex" class="mono" value="${free}" placeholder="#FF0000" maxlength="7" spellcheck="false" autocomplete="off" aria-label="Code de la couleur"></span></div>
+    <div class="field-title">Aperçu</div><div class="preview">${[['light', 'Thème clair'], ['dark', 'Thème sombre']].map(([k, l]) => `<div data-theme="${k}"><small>${l}</small><span></span></div>`).join('')}</div>`,
   { foot: '<button class="btn" data-close>Annuler</button><button class="btn primary" id="g-ok">Enregistrer</button>' });
+  const hex = $('#g-hex', m.root), pick = $('#g-pick', m.root), radio = (v) => $(`[name=g-color][value="${v}"]`, m.root);
+  const color = () => { const v = $('[name=g-color]:checked', m.root).value; return v === 'free' ? hex.value.trim() : v; };
+  const show = () => {
+    const c = color(), bad = radio('free').checked && !isHex(c);
+    hex.classList.toggle('bad', bad && !!c);
+    $('#g-ok', m.root).disabled = bad;
+    $$('.preview span', m.root).forEach((x) => (x.innerHTML = groupTag($('#g-name', m.root).value.trim() || 'Nom du groupe', c)));
+  };
+  hex.oninput = () => {
+    if (/^[0-9a-f]{6}$/i.test(hex.value.trim())) hex.value = `#${hex.value.trim()}`;
+    radio('free').checked = true;
+    if (isHex(hex.value.trim())) pick.value = hex.value.trim();
+    show();
+  };
+  pick.oninput = () => { hex.value = pick.value.toUpperCase(); radio('free').checked = true; show(); };
+  radio('free').onchange = () => { if (!hex.value) hex.value = pick.value.toUpperCase(); show(); };
+  $('#g-name', m.root).oninput = show;
+  $$('[name=g-color]:not([value=free])', m.root).forEach((x) => (x.onchange = show));
+  show();
   $('#g-ok', m.root).onclick = async () => {
-    const body = { name: $('#g-name', m.root).value, description: $('#g-desc', m.root).value, color: $('[name=g-color]:checked', m.root).value };
+    const body = { name: $('#g-name', m.root).value, description: $('#g-desc', m.root).value, color: color() };
     if (g) await run(() => api('PUT', `/groups/${g.id}`, body), 'Groupe modifié');
     else {
       const r = await run(() => api('POST', '/groups', body), 'Groupe créé');
@@ -1370,7 +1477,7 @@ async function pageGroup(id) {
   const [own, global] = sees ? await Promise.all([api('GET', `/policies/group/${id}`), api('GET', '/policies/global/0')]) : [];
   main().innerHTML = `
     <div class="page-head"><div><a class="back" href="#/groups">${ico('arrow-left', 's')}Groupes</a><h1>${groupTag(g.name, g.color)}</h1><div class="sub muted">${esc(g.description)}</div></div>
-      <div class="actions">${canOn(g, 'patches') || canOn(g, 'containers') ? '<button class="btn" data-gact="scan">Scanner tout</button>' : ''}${canOn(g, 'patches') ? '<button class="btn primary" data-gact="upgrade">Patcher tout</button>' : ''}
+      <div class="actions">${canOn(g, 'patches') || canOn(g, 'containers') ? '<button class="btn" data-gact="scan">Scanner tout</button>' : ''}${canOn(g, 'containers') && hosts.some((h) => h.os === 'debian') ? '<span id="g-ct"><button class="btn" data-gact="containers">Mettre à jour les conteneurs</button></span>' : ''}${canOn(g, 'patches') ? '<button class="btn primary" data-gact="upgrade">Patcher tout</button>' : ''}
         ${canOn(g, 'hosts') ? '<button class="btn" id="g-edit">Modifier</button>' : ''}${canAll('hosts') ? '<button class="btn danger" id="g-del">Supprimer</button>' : ''}</div></div>
     <div class="grid two">
       ${sees ? `<div class="panel"><h2>Politique du groupe</h2>${own ? '' : '<div class="alert">Le groupe hérite actuellement de la politique <b>globale</b>. Enregistrer crée une politique de groupe.</div>'}
@@ -1387,6 +1494,7 @@ async function pageGroup(id) {
     reset: own ? () => api('DELETE', `/policies/group/${id}`) : null,
     after: route,
   });
+  if ($('#g-ct')) dockerOnly($('#g-ct'), hosts);
   if ($('#g-add')) $('#g-add').onclick = () => addMembersModal(g, route);
   if ($('#g-edit')) $('#g-edit').onclick = () => groupModal(g);
   if ($('#g-del')) $('#g-del').onclick = async () => {
@@ -1396,9 +1504,10 @@ async function pageGroup(id) {
   };
   $$('[data-gact]').forEach((b) => (b.onclick = async () => {
     const action = b.dataset.gact;
+    if (action === 'containers' && !(await confirmBox('Mettre à jour les conteneurs', `Mettre à jour les conteneurs de ${plural(hosts.length, 'host')} du groupe ?`, false))) return;
     if (action === 'upgrade' && !(await confirmBox('Patcher le groupe', `Appliquer les mises à jour sur ${plural(hosts.length, 'host')} du groupe ?`, false))) return;
     const r = await run(() => api('POST', '/hosts/bulk', { group_id: +id, action }));
-    toast(`${plural(r.created.length, 'opération')} en file${r.skipped.length ? `, ${plural(r.skipped.length, 'host')} déjà au travail ou injoignable${r.skipped.length > 1 ? 's' : ''}` : ''}`, 'ok');
+    bulkToast(r);
   }));
 }
 
@@ -1455,15 +1564,47 @@ async function pageSoftware() {
 // ---------------------------------------------------------------------------
 // Jobs
 // ---------------------------------------------------------------------------
-function jobsTable(jobs, withHost = true) {
-  return jobs.length ? `<div class="panel flush"><div class="table-wrap"><table><thead><tr><th>#</th>${withHost ? '<th>Host</th>' : ''}<th>Opération</th><th>Déclenché</th>
-    <th>Résultat</th><th class="num">MAJ</th><th>Quand</th><th>Durée</th></tr></thead><tbody>
-    ${jobs.map((j) => `<tr class="clickable" data-job="${j.id}"><td><a class="${withHost ? 'muted' : 'lk'}" href="#/jobs/${j.id}">${j.id}</a></td>${withHost ? `<td><a class="lk" href="#/jobs/${j.id}">${esc(j.host_name)}</a></td>` : ''}
-      <td>${KIND[j.kind]}</td><td class="muted">${TRIGGER[j.trigger] || j.trigger}${j.requested_by && j.requested_by !== 'system' ? `, ${esc(j.requested_by)}` : ''}</td>
+function jobRow(j, withHost, inBatch = false) {
+  return `<tr class="clickable ${inBatch ? 'sub' : ''}" data-job="${j.id}"><td><a class="${withHost ? 'muted' : 'lk'}" href="#/jobs/${j.id}">${j.id}</a></td>${withHost ? `<td><a class="lk" href="#/jobs/${j.id}">${esc(j.host_name)}</a></td>` : ''}
+      <td>${KIND[j.kind]}</td><td class="muted">${jobOrigin(j)}</td>
       <td>${jobPill(j.status, j.progress)}${j.error ? `<div class="small muted clip" title="${esc(j.error)}">${esc(j.error)}</div>` : ''}</td>
       <td class="num">${j.progress ? j.progress[0] : j.applied_count || ''}${j.failed_count ? ` ${pill('err', '', j.failed_count, 'en échec')}` : ''}</td>
-      <td class="nowrap" title="${fmtDate(j.finished_at || j.created_at)}">${ago(j.finished_at || j.started_at || j.created_at)}</td><td class="muted nowrap">${j.finished_at && j.started_at ? duration(j.started_at, j.finished_at) : ''}</td></tr>`).join('')}
-    </tbody></table></div></div>` : '<div class="panel empty">Aucune opération</div>';
+      <td class="nowrap" title="${fmtDate(j.finished_at || j.created_at)}">${ago(j.finished_at || j.started_at || j.created_at)}</td><td class="muted nowrap">${j.finished_at && j.started_at ? duration(j.started_at, j.finished_at) : ''}</td></tr>`;
+}
+const jobOrigin = (j) => `${TRIGGER[j.trigger] || j.trigger}${j.requested_by && j.requested_by !== 'system' ? `, ${esc(j.requested_by)}` : ''}`;
+// Une action sur plusieurs hosts : une ligne, à déplier host par host.
+const BATCH = {
+  scan: (n) => `Scan de ${plural(n, 'host')}`, upgrade: (n) => `Patch de ${plural(n, 'host')}`, reboot: (n) => `Redémarrage de ${plural(n, 'host')}`,
+  containers: (n) => `Conteneurs de ${plural(n, 'host')}`, repair: (n) => `Réparation de ${plural(n, 'host')}`,
+};
+function batchRow(list, open) {
+  const n = (...s) => list.filter((j) => s.includes(j.status)).length;
+  const done = n('success'), live = n('running'), wait = n('queued', 'sent'), bad = n('failed'), off = n('cancelled');
+  const all = (k) => list.map((j) => j[k]).filter(Boolean).sort(), sum = (k) => list.reduce((a, j) => a + (j[k] || 0), 0);
+  const ended = !live && !wait, first = all('started_at')[0], last = all('finished_at').pop();
+  const state = [done && pill('ok', 'circle-check', `${done} terminé${done > 1 ? 's' : ''}`), live && `<span class="live">${live} en cours</span>`, wait && pill('', 'clock', `${wait} en file`),
+    bad && pill('err', 'circle-x', `${bad} en échec`), off && pill('', 'ban', `${off} annulé${off > 1 ? 's' : ''}`)].filter(Boolean).join(' ');
+  return `<tr class="clickable batch" data-batch="${list[0].batch}"><td><button class="icon-btn small" aria-expanded="${open}" aria-label="Voir le détail par host">${ico(open ? 'chevron-down' : 'chevron-right', 's')}</button></td>
+      <td colspan="2"><b>${BATCH[list[0].kind](list.length)}</b></td><td class="muted">${jobOrigin(list[0])}</td><td><span class="pills" style="margin:0">${state}</span></td>
+      <td class="num">${sum('applied_count') || ''}${sum('failed_count') ? ` ${pill('err', '', sum('failed_count'), 'en échec')}` : ''}</td>
+      <td class="nowrap">${ago(ended ? last : list[list.length - 1].created_at)}</td><td class="muted nowrap">${ended && first && last ? duration(first, last) : ''}</td></tr>`;
+}
+// open : lots dépliés, ou null pour une liste simple.
+function jobsTable(jobs, withHost = true, open = null) {
+  if (!jobs.length) return '<div class="panel empty">Aucune tâche</div>';
+  const lots = new Map();
+  if (open) jobs.forEach((j) => { if (j.batch) lots.set(j.batch, [...(lots.get(j.batch) || []), j]); });
+  const shown = new Set();
+  const rows = jobs.map((j) => {
+    const lot = lots.get(j.batch);
+    if (!lot || lot.length < 2) return jobRow(j, withHost);
+    if (shown.has(j.batch)) return '';
+    shown.add(j.batch);
+    const opened = open.has(j.batch);
+    return batchRow(lot, opened) + (opened ? lot.map((x) => jobRow(x, withHost, true)).join('') : '');
+  });
+  return `<div class="panel flush"><div class="table-wrap"><table><thead><tr><th>#</th>${withHost ? '<th>Host</th>' : ''}<th>Opération</th><th>Déclenché</th>
+    <th>Résultat</th><th class="num">MAJ</th><th>Quand</th><th>Durée</th></tr></thead><tbody>${rows.join('')}</tbody></table></div></div>`;
 }
 function bindJobRows(root) {
   $$('tr[data-job]', root).forEach((tr) => (tr.onclick = (e) => { if (!e.target.closest('a')) location.hash = `#/jobs/${tr.dataset.job}`; }));
@@ -1478,19 +1619,27 @@ function duration(a, b) {
 async function pageJobs() {
   const params = new URLSearchParams(location.hash.split('?')[1] || '');
   main().innerHTML = `
-    <div class="page-head"><div><h1>Patchs</h1><div class="sub muted">Patchs, conteneurs, scans, redémarrages et réparations, du plus récent au plus ancien</div></div></div>
+    <div class="page-head"><div><h1>Tâches</h1><div class="sub muted">Patchs, conteneurs, scans, redémarrages et réparations. En cours d'abord, puis du plus récent au plus ancien</div></div></div>
     <div class="toolbar">
       <select id="j-kind" aria-label="Opération"><option value="">Toutes les opérations</option><option value="upgrade">Patchs</option><option value="scan">Scans</option><option value="reboot">Redémarrages</option><option value="repair">Réparations</option><option value="containers">Conteneurs</option></select>
       <select id="j-status" aria-label="Résultat"><option value="">Tous les résultats</option>${Object.entries(JOB_STATUS).map(([k, [, , l]]) => `<option value="${k}">${l}</option>`).join('')}</select>
     </div><div id="j-list"></div>`;
   if (params.get('kind')) $('#j-kind').value = params.get('kind');
-  const load = async () => {
-    const q = new URLSearchParams({ status: $('#j-status').value, kind: $('#j-kind').value, limit: 300 });
-    const html = jobsTable(await api('GET', '/jobs?' + q));
+  const open = new Set(params.get('batch') ? [+params.get('batch')] : []);
+  let jobs = [];
+  const draw = () => {
+    // Avec un filtre sur le résultat, un lot n'aurait plus de total juste : liste simple.
+    const html = jobsTable(jobs, true, $('#j-status').value ? null : open);
     const top = $('#j-list .table-wrap')?.scrollTop || 0;
     $('#j-list').innerHTML = html;
     if (top) $('#j-list .table-wrap').scrollTop = top;
     bindJobRows($('#j-list'));
+    $$('tr[data-batch]').forEach((tr) => (tr.onclick = () => { const b = +tr.dataset.batch; if (!open.delete(b)) open.add(b); draw(); }));
+  };
+  const load = async () => {
+    const q = new URLSearchParams({ status: $('#j-status').value, kind: $('#j-kind').value, limit: 300 });
+    jobs = await api('GET', '/jobs?' + q);
+    if ($('#j-list')) draw();
   };
   $('#j-status').onchange = load;
   $('#j-kind').onchange = load;
@@ -1736,7 +1885,7 @@ const ROLES = {
 // Rubriques : [clé, libellé, ce que donne la modification, limitée aux hosts choisis]
 const AREAS = [
   ['hosts', 'Hosts, groupes, logiciels', 'ajouter, enrôler, classer, supprimer', true],
-  ['patches', 'Patchs', 'scanner, patcher, réparer, redémarrer', true],
+  ['patches', 'Tâches', 'scanner, patcher, réparer, redémarrer', true],
   ['containers', 'Conteneurs', 'activer Docker, mettre à jour', true],
   ['policies', 'Planification et bannissements', 'décider quoi et quand patcher', true],
   ['alerts', 'Alertes', 'marquer résolues', true],
@@ -2044,7 +2193,7 @@ function githubCard(el, g, again) {
   el.innerHTML = `${integrationHead('GitHub', g)}<p class="muted" style="margin:0 0 10px">Signale les versions publiées par un projet quand apt ne les propose pas encore. Rien n'est installé.</p>
     <dl class="dl"><dt>Dernier contact</dt><dd>${ago(g.last_ok)}</dd>
       ${g.last_error ? `<dt>Dernière erreur</dt><dd>${esc(g.last_error)} <span class="muted">${ago(g.error_at)}</span></dd>` : ''}
-      <dt>Homeostat</dt><dd>${g.homeostat.state === 'denied' ? 'dépôt privé : enregistrez un jeton qui peut le lire pour savoir si une version est sortie' : g.homeostat.state === 'off' ? 'dernière version non vérifiée' : versionText(g.homeostat)}</dd>
+      <dt>Homeostat</dt><dd>${versionText(g.homeostat)}</dd>
       <dt>Jeton</dt><dd>${g.has_token ? 'enregistré' : 'aucun, 60 demandes par heure'}</dd></dl>
     ${admin ? `<div class="actions" style="margin-top:12px">${g.enabled ? '' : '<button class="btn primary" id="gh-on">Activer</button>'}<button class="btn" id="gh-conf">Configurer</button><button class="btn" id="gh-test">Tester</button>${g.enabled ? '<button class="btn danger" id="gh-off">Désactiver</button>' : ''}</div>
       <div class="alert hidden" id="gh-res" role="status" style="margin:12px 0 0"></div>` : ''}`;

@@ -338,6 +338,7 @@ pub async fn login(
     g.login_user_ip
         .reset(&format!("{}|{ip}", username.to_lowercase()));
     let (token, csrf) = create_session(&st, user).await?;
+    crate::integrations::release::on_login(&st).await;
     db::audit(
         &st.db,
         &username,

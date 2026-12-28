@@ -27,7 +27,19 @@ async fn group_colors() {
     // Groupes créés avant : aucune couleur.
     assert_eq!(color(&app.get(&app.admin, "/groups").await.1, 1), "");
 
-    for bad in ["#ff0000", "Blue", "pink", "red;x"] {
+    for bad in [
+        "Blue",
+        "gold",
+        "red;x",
+        "#",
+        "#fff",
+        "#ff00000",
+        "#ff000g",
+        "ff0000",
+        "#ff0000;x",
+        "# f0000",
+        "#ff000é",
+    ] {
         let b = json!({"name": "prod", "color": bad});
         assert_eq!(app.call(a, "PUT", "/groups/1", b.clone()).await.0, 400);
         assert_eq!(app.call(a, "POST", "/groups", b).await.0, 400);
@@ -54,6 +66,11 @@ async fn group_colors() {
     let p = app.get(&app.admin, "/policies").await.1;
     let p = p.as_array().unwrap().iter().find(|p| p["label"] == "prod");
     assert_eq!(p.unwrap()["color"], "violet");
+    // Couleur libre, telle quelle.
+    let b = json!({"name": "prod", "color": "#Ff00aA"});
+    assert_eq!(app.call(a, "PUT", "/groups/1", b).await.0, 204);
+    let (_, h) = app.get(&app.admin, "/hosts/a").await;
+    assert_eq!(h["host"]["group_color"], "#Ff00aA");
     // Et se retire.
     let b = json!({"name": "prod", "color": ""});
     assert_eq!(app.call(a, "PUT", "/groups/1", b).await.0, 204);
@@ -67,7 +84,10 @@ async fn group_colors() {
         .into_iter()
         .map(|x| x.1)
         .collect();
-    assert_eq!(changes, ["couleur : violet", "", "sans couleur"]);
+    assert_eq!(
+        changes,
+        ["couleur : violet", "", "couleur : #Ff00aA", "sans couleur"]
+    );
 }
 
 #[tokio::test]
@@ -191,8 +211,7 @@ async fn ignored_services() {
     );
 }
 
-/// Version publiée d'Homeostat, demandée à GitHub par le serveur seulement si l'intégration est
-/// activée, avec un jeton qui voit le dépôt.
+/// Version publiée d'Homeostat : vérifiée à la connexion, avec un jeton qui voit le dépôt.
 #[tokio::test]
 async fn own_version() {
     #[derive(Clone)]
@@ -214,56 +233,157 @@ async fn own_version() {
     let r = Router::new().fallback(answer).with_state(hub.clone());
     tokio::spawn(async move { axum::serve(l, r).await });
     let app = App::with("version", |c| c.integrations.github_api = url).await;
+    let version = || async { app.get(&app.admin, "/version").await.1 };
     let release = || async { app.get(&app.admin, "/summary").await.1["release"].clone() };
-    let put = |b: Value| app.call(Some(&app.admin), "PUT", "/integrations/github", b);
-    let check = || {
+    let calls = || std::mem::take(&mut hub.0.lock().unwrap().1).len();
+    let login = || async {
+        let b = json!({"username": "chef", "password": PW});
+        assert_eq!(app.call(None, "POST", "/auth/login", b).await.0, 200);
+        // Le résultat arrive sans retarder la connexion.
+        for _ in 0..200 {
+            if release().await["checking"] == false {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("vérification sans fin");
+    };
+    let forget = || app.sql("UPDATE homeostat_release SET tried_at = '2026-01-01T00:00:00Z'");
+    let check = || async {
         let a = Some(&app.admin);
-        app.call(a, "POST", "/integrations/github/check", json!({}))
+        let (s, v) = app.call(a, "POST", "/version/check", json!({})).await;
+        assert_eq!(s, 200, "{v}");
+        v
     };
     let mine = env!("CARGO_PKG_VERSION");
 
-    let v = release().await;
+    let v = version().await;
     assert_eq!(
-        (v["version"].as_str(), v["state"].as_str()),
-        (Some(mine), Some("off"))
+        (v["version"].as_str(), v["state"].as_str(), &v["reason"]),
+        (Some(mine), Some("unknown"), &Value::Null)
     );
-    assert!(hub.0.lock().unwrap().1.is_empty());
+    assert_eq!(calls(), 0);
 
-    assert_eq!(put(json!({"enabled": true})).await.0, 204);
-    check().await;
-    assert_eq!(release().await["state"], "denied");
+    // Dès la première connexion, sans intégration GitHub activée. Dépôt privé, pas de jeton.
+    login().await;
+    let v = version().await;
     assert_eq!(
-        hub.0.lock().unwrap().1[0],
-        "/repos/Dii4s/Homeostat/releases/latest"
+        (v["state"].as_str(), v["reason"].as_str()),
+        (Some("unknown"), Some("private"))
     );
+    assert_eq!(v["has_token"], false);
+    assert!(calls() > 0);
+    // Une autre connexion aussitôt après réutilise le résultat.
+    login().await;
+    assert_eq!(calls(), 0);
 
+    // Jeton donné sur place : l'intégration reste désactivée.
     hub.0.lock().unwrap().0 = format!("v{mine}");
-    assert_eq!(put(json!({"token": "ghp_x"})).await.0, 204);
-    check().await;
-    assert_eq!(release().await["state"], "current");
+    let b = json!({"token": "ghp_x"});
+    let r = app
+        .call(Some(&app.admin), "PUT", "/integrations/github", b)
+        .await;
+    assert_eq!(r.0, 204);
+    let v = check().await;
+    assert_eq!(
+        (v["state"].as_str(), &v["reason"]),
+        (Some("current"), &Value::Null)
+    );
+    assert_eq!(v["has_token"], true);
+    assert!(!v.to_string().contains("ghp_x"));
+    assert_eq!(
+        v["notes"],
+        format!("https://github.com/Dii4s/Homeostat/releases/tag/v{mine}")
+    );
 
+    calls();
     hub.0.lock().unwrap().0 = "v99.0.1".into();
-    check().await;
-    let v = release().await;
+    forget().await;
+    login().await;
+    assert_eq!(calls(), 1);
+    let v = version().await;
     assert_eq!(
         (v["state"].as_str(), v["latest"].as_str()),
         (Some("behind"), Some("99.0.1"))
     );
-    assert_eq!(v["url"], "https://github.com/Dii4s/Homeostat/releases");
+    assert_eq!(v["notes"], "https://github.com/Dii4s/Homeostat/releases");
+
+    // Un compte sans droits peut vérifier, pas épuiser les demandes.
+    let u = app.user("vide", "custom", &[]).await;
+    forget().await;
+    for _ in 0..3 {
+        assert_eq!(
+            app.call(Some(&u), "POST", "/version/check", json!({}))
+                .await
+                .0,
+            200
+        );
+    }
+    assert_eq!(calls(), 1);
 
     // Plus de nouvelles de GitHub : « à jour » ne se dit plus.
     app.sql("UPDATE homeostat_release SET tag = 'v0.0.1', checked_at = '2026-01-01T00:00:00Z'")
         .await;
     assert_eq!(release().await["state"], "unknown");
-    // Désactivée : rien n'est affirmé.
-    app.sql("UPDATE homeostat_release SET tag = 'v99.0.1'")
-        .await;
-    put(json!({"enabled": false})).await;
-    let v = release().await;
+
+    // Arrêtée par l'administrateur : plus rien ne part à la connexion.
+    let b = json!({"automatic": false});
     assert_eq!(
-        (v["state"].as_str(), &v["latest"]),
-        (Some("off"), &Value::Null)
+        app.call(Some(&app.admin), "PUT", "/version", b).await.0,
+        204
     );
+    forget().await;
+    login().await;
+    assert_eq!(calls(), 0);
+    // La demande explicite marche toujours.
+    check().await;
+    assert_eq!(calls(), 1);
+}
+
+/// Une action sur plusieurs hosts forme un lot, retrouvé entier.
+#[tokio::test]
+async fn batches() {
+    let app = App::new("lots").await;
+    app.fleet().await;
+    app.sql("UPDATE jobs SET status = 'success' WHERE status = 'queued'")
+        .await;
+    let bulk = |ids: &[&str]| {
+        let b = json!({"action": "scan", "host_ids": ids});
+        app.call(Some(&app.admin), "POST", "/hosts/bulk", b)
+    };
+    let (_, one) = bulk(&["a"]).await;
+    assert_eq!(one["batch"], Value::Null);
+    app.sql("UPDATE jobs SET status = 'success'").await;
+    let (_, v) = bulk(&["a", "b", "c"]).await;
+    let batch = v["created"][0]["job_id"].as_i64().unwrap();
+    assert_eq!(v["batch"], batch);
+    let of = |v: &Value| -> Vec<i64> {
+        let mine = |j: &&Value| j["batch"] == batch;
+        let v = v.as_array().unwrap().iter().filter(mine);
+        v.map(|j| j["id"].as_i64().unwrap()).collect()
+    };
+    let list = |q: &'static str| app.get(&app.admin, q);
+    // Même quand la limite tombe au milieu.
+    assert_eq!(of(&list("/jobs?limit=1").await.1).len(), 3);
+    assert_eq!(of(&list("/jobs?kind=scan").await.1).len(), 3);
+    assert_eq!(of(&list("/jobs?kind=upgrade").await.1).len(), 0);
+    // Une tâche plus ancienne mais en cours passe devant.
+    app.sql("UPDATE jobs SET status = 'success'; UPDATE jobs SET status = 'running' WHERE id = 1")
+        .await;
+    let ids: Vec<i64> = list("/jobs")
+        .await
+        .1
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|j| j["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(ids[0], 1);
+    assert!(ids[1..].is_sorted_by(|a, b| a > b), "{ids:?}");
+    // Chacun ne voit que ses hosts.
+    let g = app.group(json!({"patches": "read"}), &[1]).await;
+    let u = app.user("vue", "custom", &[g]).await;
+    assert_eq!(of(&app.get(&u, "/jobs").await.1).len(), 1);
 }
 
 /// Un inventaire plus vieux que le rythme de la politique est signalé, même sans droit sur celle-ci.
