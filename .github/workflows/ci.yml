@@ -65,6 +65,10 @@ jobs:
           x86_64-w64-mingw32-strip target/x86_64-pc-windows-gnu/debug/homeostat-server.exe
           mkdir essai
           cp target/x86_64-pc-windows-gnu/release/homeostat-agent.exe target/x86_64-pc-windows-gnu/debug/homeostat-server.exe essai/
+          # Le même agent en version 0.0.1, à mettre à jour depuis l'interface.
+          sed -i 's/^version = .*/version = "0.0.1"/' Cargo.toml
+          cargo build --release -p homeostat-agent --target x86_64-pc-windows-gnu
+          cp target/x86_64-pc-windows-gnu/release/homeostat-agent.exe essai/homeostat-agent-ancien.exe
       - uses: actions/upload-artifact@v4
         with:
           name: essai-windows
@@ -88,7 +92,7 @@ jobs:
         run: gh release download v0.3.5 --pattern '*.exe' --dir publiee
       - name: Installation, mise à jour, retour en arrière
         shell: powershell
-        run: .\packaging\tests\agent-windows.ps1 -Agent essai\homeostat-agent.exe -ServerExe essai\homeostat-server.exe -Previous publiee\homeostat-agent-windows-amd64.exe
+        run: .\packaging\tests\agent-windows.ps1 -Agent essai\homeostat-agent.exe -ServerExe essai\homeostat-server.exe -Previous publiee\homeostat-agent-windows-amd64.exe -Old essai\homeostat-agent-ancien.exe
 
   # Compilé comme dans la Release (Debian 12), puis essayé sur de vraies machines : l'arm64
   # n'est sinon lancé nulle part avant d'arriver sur un Raspberry Pi.
@@ -112,6 +116,12 @@ jobs:
           for t in x86_64-unknown-linux-gnu:amd64 aarch64-unknown-linux-gnu:arm64; do
             cargo build --locked -p homeostat-server --target "${t%:*}"
             cp "target/${t%:*}/debug/homeostat-server" "essai/homeostat-server-${t#*:}"
+          done
+          # Les mêmes agents en version 0.0.1, à mettre à jour depuis l'interface.
+          sed -i 's/^version = .*/version = "0.0.1"/' Cargo.toml
+          for t in x86_64-unknown-linux-gnu:amd64 aarch64-unknown-linux-gnu:arm64; do
+            cargo build --release -p homeostat-agent --target "${t%:*}"
+            cp "target/${t%:*}/release/homeostat-agent" "essai/homeostat-agent-ancien-${t#*:}"
           done
       - uses: actions/upload-artifact@v4
         with:
@@ -138,5 +148,5 @@ jobs:
       - name: Installation, scan, patch, redémarrage, réinstallation
         run: |
           sudo systemctl stop apt-daily.service apt-daily-upgrade.service unattended-upgrades.service 2>/dev/null || true
-          chmod +x essai/homeostat-server-*
-          sudo bash packaging/tests/agent-linux.sh essai/agents essai/homeostat-server-${{ matrix.arch }}
+          chmod +x essai/homeostat-*
+          sudo bash packaging/tests/agent-linux.sh essai/agents essai/homeostat-server-${{ matrix.arch }} essai/homeostat-agent-ancien-${{ matrix.arch }}

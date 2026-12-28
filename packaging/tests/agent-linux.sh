@@ -3,10 +3,10 @@
 #  Essai réel de l'agent et de install-agent.sh sous Linux avec systemd, en root.
 #  Lancé par la CI en amd64 et en arm64 ; MACHINE JETABLE UNIQUEMENT : installe et
 #  désinstalle le service homeostat-agent, et ajoute un dépôt apt.
-#    agent-linux.sh <dossier des agents> <serveur compilé pour cette machine>
+#    agent-linux.sh <dossier des agents> <serveur compilé pour cette machine> <agent d'une version antérieure>
 # =============================================================================
 set -euo pipefail
-AGENTS="$(realpath "$1")" SERVER="$(realpath "$2")"
+AGENTS="$(realpath "$1")" SERVER="$(realpath "$2")" ANCIEN="$(realpath "$3")"
 ARCH="$(dpkg --print-architecture)"
 PKG=homeostat-essai
 [ "$(id -u)" = 0 ] || { echo "exécuter en root" >&2; exit 2; }
@@ -131,13 +131,8 @@ is active "$(systemctl is-active homeostat-agent)" "service"
 wait_for oui 60 "contact après la réinstallation" seen_since
 
 # --- Mise à jour depuis l'interface -------------------------------------------
-# Agent « plus ancien » : le même, avec un autre numéro de version (même longueur).
-OLD="$(sed -E 's/^([0-9]+)\.[0-9]+\./\1.0./' <<<"$VERSION")"
-[ ${#OLD} = ${#VERSION} ] && [ "$OLD" != "$VERSION" ] || fail "pas de version antérieure à $VERSION de même longueur"
-make_old() {
-  LC_ALL=C sed "s/${VERSION//./\\.}/$OLD/g" /usr/bin/homeostat-agent > "$W/old"; chmod 755 "$W/old"
-  mv "$W/old" /usr/bin/homeostat-agent; systemctl restart homeostat-agent
-}
+OLD="$("$ANCIEN" --version | cut -d' ' -f2)"
+make_old() { install -m 755 "$ANCIEN" /usr/bin/homeostat-agent; systemctl restart homeostat-agent; }
 # Paquet dont l'agent est le script donné.
 bad_deb() {
   rm -rf "$W/bad"; dpkg-deb -R "$AGENTS/homeostat-agent_$ARCH.deb" "$W/bad"
