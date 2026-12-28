@@ -3,7 +3,7 @@
 Ce fichier alimente la description des Releases GitHub : une section par version, la plus récente en haut.
 La CI refuse une version sans section.
 
-## À venir
+## 0.3.10
 
 - **Scan perdu** : un inventaire que l'agent n'a pas pu remettre (serveur arrêté, redémarrage simultané) repart dès que le contact revient, au lieu d'attendre l'intervalle suivant, parfois le lendemain. Après un démarrage, « Redémarrage requis » et la durée de marche se corrigent donc en quelques minutes. Si les dépôts ne répondaient pas encore, la recherche est refaite plusieurs fois.
 - La fiche d'un host signale un **inventaire en retard** par rapport au rythme prévu.
