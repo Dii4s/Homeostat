@@ -182,7 +182,7 @@ homeostat/
 
 | Port | Sens | Protocole | Usage |
 |---|---|---|---|
-| **7272/tcp** | navigateur → serveur | HTTPS (auto-signé par défaut) ou HTTP derrière reverse proxy | Interface web + API REST + `/install.*` + `/downloads/*` |
+| **7272/tcp** | navigateur → serveur | HTTPS (auto-signé par défaut) ou HTTP derrière reverse proxy | Interface web + API REST + `/install.*` + `/downloads/*` quand ils servent (§ 5.2) |
 | **7171/tcp** | agent → serveur | HTTPS **mTLS** (CA interne) | Enrôlement, long-poll, inventaire, résultats + scripts/binaires d'installation |
 | sortant agents | agent → Internet/WSUS | selon OS | dépôts Debian, Windows Update / WSUS, sources winget, registres d'images Docker |
 | sortant serveur (optionnel) | serveur → IdP / annuaire / contacts | HTTPS / LDAP(S) / SMTP | OIDC, LDAP, notifications |
@@ -241,6 +241,14 @@ Protections de l'enrôlement (route non authentifiée) :
 * le jeton est passé à l'agent par la variable **`HOMEOSTAT_ENROLL_TOKEN`** (scripts d'installation),
   donc absent de la liste des processus de l'agent.
 
+Fichiers d'installation (`/install.*`, `/downloads/*`, `/api/v1/downloads`, ports 7171 et 7272) :
+**404** sauf quand ils servent (`scripts::when_needed`).
+
+* Ouverts à tous si un host a un jeton valide et non utilisé, puis 30 min après son enrôlement, pour
+  finir ou relancer l'installation.
+* `/downloads/*` toujours ouvert à un agent enrôlé, par son certificat (mise à jour de l'agent, § 7.5).
+* Toujours ouverts à un administrateur connecté.
+
 ### 5.2 bis Renouvellement des certificats agents
 
 * Validité par défaut **365 jours** (`agents.cert_days`, avertissement au démarrage au-delà de 825).
@@ -257,7 +265,7 @@ Protections de l'enrôlement (route non authentifiée) :
 ### 5.3 Authentification des requêtes agents
 
 * Le port 7171 demande un certificat client (`WebPkiClientVerifier` avec
-  `allow_unauthenticated` pour que `/enroll`, `/ca`, `/install.*` restent accessibles).
+  `allow_unauthenticated` pour que `/enroll`, `/ca` et `/install.*` répondent avant l'enrôlement).
 * Chaque requête de l'API agents exige un certificat client dont l'**empreinte SHA-256** correspond
   à un host `active` en base (certificat courant, ou précédent pendant un renouvellement).
   Un job ne peut être démarré/clôturé que par **son** host, et un résultat n'est accepté que pour
@@ -373,9 +381,9 @@ Toutes les charges utiles sont en JSON ; les types sont définis dans `crates/co
 | POST | `/api/v1/jobs/{id}/start` | mTLS | 204, ou **409** si le job a été annulé entre-temps |
 | POST | `/api/v1/jobs/{id}/progress` | mTLS | `JobProgress{at, text, step?, done, total}` → `ProgressAck{resync}` ; **409** si le job n'est plus en cours |
 | POST | `/api/v1/jobs/{id}/result` | mTLS | `JobResult{outcome, output, applied[], failed[], reboot_required, rebooting}` → 204 |
-| GET | `/install.sh`, `/install.ps1` | aucune | scripts d'installation |
-| GET | `/downloads/{fichier}` | aucune | binaires/paquets agents de `downloads_dir` |
-| GET | `/api/v1/downloads` | aucune | liste des fichiers disponibles |
+| GET | `/install.sh`, `/install.ps1` | pendant une installation | scripts d'installation |
+| GET | `/downloads/{fichier}` | mTLS, ou pendant une installation | binaires/paquets agents de `downloads_dir` |
+| GET | `/api/v1/downloads` | pendant une installation | liste des fichiers disponibles |
 
 Types de jobs (`JobKind`, sérialisé avec `"type"`) :
 
@@ -976,10 +984,10 @@ l'arrête, et la CI vérifie que les fichiers correspondent.
 |---|---|
 | **Dashboard** | Hosts en ligne, MAJ en attente (dont sécurité), redémarrages requis, patchs réussis sur 30 jours ; répartition des hosts par état et par système ; courbe des MAJ en attente sur 30 jours (un relevé par jour, à partir de l'installation de la 0.2.0) ; derniers patchs ; alertes ouvertes. Chaque chiffre mène à la liste filtrée. |
 | **Hosts** | Liste filtrable (nom/IP, état, besoin : MAJ, sécurité ou redémarrage, OS, groupe), sélection multiple et actions groupées, dont **Changer de groupe**. **Ajouter un host** : architectures disponibles, commande d'installation, puis suivi en direct (agent connecté, inventaire reçu, prêt). Fiche host : état, problèmes à traiter, onglets **Mises à jour** (installation ciblée, **Bannir** / **Autoriser**, disques, réglage automatique), **Conteneurs** (si Docker est géré), **Système** (noyau, démarrage, groupe, notes), **Réseau**, **Applications**, **Patchs**, **Politique**. Actions : Scanner, Redémarrer, Réparer, Réenrôler, Supprimer, Patcher. |
-| **Groupes** | CRUD, couleur (dix proposées, une libre `#RRGGBB`, ou aucune), membres (*Ajouter des hosts*), politique de groupe, *Scanner tout* / *Mettre à jour les conteneurs* / *Patcher tout*. Déplacer des hosts vers un groupe qui a sa propre politique affiche un avertissement |
+| **Groupes** | CRUD, couleur (palette de 40, réglage fin ou code `#RRGGBB`, ou aucune ; celles des autres groupes sont marquées), membres (*Ajouter des hosts*), politique de groupe, *Scanner tout* / *Mettre à jour les conteneurs* / *Patcher tout*. Déplacer des hosts vers un groupe qui a sa propre politique affiche un avertissement |
 | **Planification** | Politique globale + tableau des politiques spécifiques avec prochaine exécution |
 | **Logiciels** | Inventaire transverse : un logiciel/paquet → versions présentes → hosts concernés |
-| **Tâches** | Historique filtrable des patchs, conteneurs, scans, redémarrages et réparations ; en cours d'abord. Une action sur plusieurs hosts est un lot : une ligne avec ses comptes, à déplier. Détail : étapes, avancement et **journal en direct**, MAJ appliquées, annulation ou abandon |
+| **Tâches** | Historique filtrable des patchs, conteneurs, scans, redémarrages et réparations ; en cours d'abord. Une action sur plusieurs hosts est un lot : une ligne avec ses comptes, à déplier. Détail : étapes, avancement et **journal en direct**, MAJ appliquées, annulation ou abandon. *Actualiser* garde filtres, lots dépliés et position |
 | **Alertes** | Ouvertes et résolues, avec gravité, durée et auteur de la résolution |
 | **Journaux** | Audit (filtrable) ; journal technique du serveur (admin) |
 | **Utilisateurs** | Comptes : rôle, groupes, activation, réinitialisation, retrait de la double authentification ; comptes LDAP/OIDC provisionnés automatiquement. Groupes d'utilisateurs et leurs droits (5.5) |
@@ -1067,7 +1075,7 @@ Droits : rubrique et niveau (5.5), « L » lecture, « M » modification, sur le
 | GET | `/backups` · PUT `/backups/config` · POST `/backups/run` · GET/DELETE `/backups/files/{nom}` | admin |
 | POST | `/backups/import` (fichier) → `/backups/open` `{name?, password}` → `/backups/restore` `{id}` · DELETE `/backups/restore` | admin |
 
-Hors `/api` : `/auth/oidc/login`, `/auth/oidc/callback`, `/healthz`, `/install.sh`, `/install.ps1`, `/downloads/*`.
+Hors `/api` : `/auth/oidc/login`, `/auth/oidc/callback`, `/healthz`, et `/install.sh`, `/install.ps1`, `/downloads/*`, `/api/v1/downloads` quand ils servent (§ 5.2).
 
 ---
 
@@ -1334,6 +1342,10 @@ docker compose exec homeostat cat /data/initial-admin-password
 
 ### 17.2 Manuelle / déploiement de masse
 
+Prendre le paquet dans la Release GitHub. Sur le serveur, `/downloads/*` ne répond qu'à un agent
+enrôlé, à un administrateur connecté (page **Paramètres**), ou pendant qu'un host attend son agent
+(après **Ajouter** ou **Réenrôler**).
+
 ```bash
 # Debian
 apt install ./homeostat-agent_<version>-1_amd64.deb     # ou _arm64.deb
@@ -1481,7 +1493,7 @@ bloquée, et garde le fichier en place.
   > c'est l'ancien code 0.1.0 (`systemd-run --pipe`) qui pilote dpkg : le postinst de l'agent
   > redémarre le service, le tube se ferme et dpkg est tué en pleine configuration (machine à
   > réparer). Installer d'abord la 0.1.1 avec `apt install` / `dpkg -i`, puis patcher.
-* **Windows** : relancer la commande d'installation (ou `install-agent.ps1`) ; la configuration et le
+* **Windows** : lancer une nouvelle commande d'installation (*Réenrôler*, ou `install-agent.ps1`) ; la configuration et le
   certificat sont conservés. Le nouvel exe est d'abord essayé (`--version`) à côté de l'ancien, sans
   arrêter le service. Si la suite échoue (jeton expiré, service qui ne démarre pas…), l'ancien exe est
   remis et son service relancé.
@@ -1502,6 +1514,7 @@ bloquée, et garde le fichier en place.
 | Agent « empreinte de la CA inattendue » | Mauvais serveur, proxy TLS intercepteur, ou CA régénérée : vérifier `homeostat-server info` |
 | Agent `403 agent inconnu ou révoqué` | Host supprimé ou réenrôlé ailleurs : *Réenrôler* et relancer la commande |
 | Agent `jeton d'enrôlement expiré/invalide` | Jeton déjà utilisé ou > 24 h (`enroll_token_hours`) : *Réenrôler* pour en générer un nouveau |
+| `curl: (22) … 404`, ou `(404)` sous Windows, à l'installation | Aucun host n'attend d'agent : le jeton a expiré ou a déjà servi (§ 5.2). *Réenrôler*, puis la nouvelle commande |
 | `curl: (90) SSL: public key does not match pinned public key` | La commande vient d'un autre serveur, ou `server.key` a changé : régénérer la commande dans l'UI |
 | Host « Hors ligne » | `systemctl status homeostat-agent` / service Windows ; pare-feu sur 7171 ; `public_host` résolu depuis l'agent ? |
 | Debian : `apt-get update a échoué` (avertissement) | Dépôt injoignable/clé GPG : voir le journal du job, `apt-get update` à la main |

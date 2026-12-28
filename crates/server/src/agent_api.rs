@@ -39,7 +39,7 @@ pub fn router(st: Shared) -> Router {
             post(job_progress).layer(axum::extract::DefaultBodyLimit::max(2 * 1024 * 1024)),
         )
         .route("/api/v1/jobs/{id}/result", post(job_result))
-        .merge(scripts::public_routes())
+        .merge(scripts::install_routes(&st))
         .layer(axum::middleware::from_fn_with_state(
             st.clone(),
             crate::i18n::translate,

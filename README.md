@@ -118,7 +118,7 @@ La commande vérifie l'empreinte du serveur, installe l'agent en service (`homeo
 
 Réglages associés : sécurité seulement ou tout, redémarrage (jamais / si requis / toujours), sources (apt, Windows Update, winget), exclusions (`linux-image-*`, `Mozilla.Firefox`…).
 
-**Groupes** : une couleur au choix, proposée ou libre, *Ajouter des hosts* depuis le groupe, ou *Changer de groupe* sur une sélection de hosts. Un host suit la politique de son groupe : l'interface prévient si elle change.
+**Groupes** : une couleur au choix dans la palette, ou réglée à la souris, *Ajouter des hosts* depuis le groupe, ou *Changer de groupe* sur une sélection de hosts. Un host suit la politique de son groupe : l'interface prévient si elle change.
 
 **Bannir des mises à jour** — dans la même politique (donc héritée global > groupe > host), cochez les catégories à ne jamais installer : bêta / pré-versions, préversions Windows, pilotes (coché par défaut), versions majeures, noyau Linux, backports / testing. Pour une MAJ précise sur un seul host : onglet **Mises à jour** → **Bannir** (réversible avec **Autoriser**). Les MAJ bannies restent affichées avec la raison, ne sont jamais installées (même sélectionnées) et ne comptent pas dans « MAJ en attente ».
 

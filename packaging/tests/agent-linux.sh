@@ -143,6 +143,17 @@ update_agent() { J="$(job '{"action":"agent"}')"; wait_for "$1" 480 "mise à jou
 said() { api GET "/jobs/$J" | jq -r '"\(.error // "")\n\(.output)"' | tee >(sed 's/^/  | /' >&2) | grep -qF "$1" || fail "« $1 » absent du bilan"; ok "bilan : $1"; }
 pid() { systemctl show -p MainPID --value homeostat-agent; }
 
+step "Fichiers d'installation refermés une fois l'agent installé"
+served() { # réponses des quatre adresses, sans certificat ni session
+  local p; for p in install.sh install.ps1 api/v1/downloads "downloads/homeostat-agent_$ARCH.deb"; do
+    curl -sk -o /dev/null -w '%{http_code} ' "$1/$p"; done
+}
+is "200 200 200 200 " "$(served https://localhost:7171)" "installation récente, port 7171"
+python3 -c "import sqlite3,sys; c=sqlite3.connect(sys.argv[1],timeout=20); c.execute('UPDATE hosts SET enrolled_at = ?', ('2026-01-01T00:00:00Z',)); c.commit()" "$W/data/homeostat.db"
+is "404 404 404 404 " "$(served https://localhost:7171)" "ensuite, port 7171"
+is "404 404 404 404 " "$(served http://127.0.0.1:7272)" "ensuite, port 7272"
+# Tout ce qui suit se fait fichiers fermés : seul le certificat de l'agent les ouvre.
+
 step "Agent $OLD : mise à jour refusée avant tout changement"
 make_old
 wait_for "$OLD true true" 240 "version, peut se mettre à jour, ancien" host '"\(.agent_version) \(.self_update) \(.agent_old)"'
@@ -172,8 +183,12 @@ step "Binaire seul, sans paquet"
 apt-get purge -y -q homeostat-agent >/dev/null
 rm "$W/agents/homeostat-agent_$ARCH.deb"
 CMD="$(api POST "/hosts/$ID/token" | jq -r '.commands[0].debian')"
+install_agent
+[ $CODE -ne 0 ] && grep -q 404 <<<"$OUT" || fail "l'ancienne commande aurait dû être refusée"
+ok "ancienne commande refusée"
+CMD="$(api POST "/hosts/$ID/token" '{}' | jq -r '.commands[0].debian')"
 SINCE="$(date +%s)"; install_agent
-is 0 $CODE "code de l'installation"
+is 0 $CODE "code de l'installation, après « Réenrôler »"
 wait_for oui 60 "contact" seen_since
 make_old
 wait_for "$OLD true" 240 "agent ancien" host '"\(.agent_version) \(.self_update)"'

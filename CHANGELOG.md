@@ -3,6 +3,14 @@
 Ce fichier alimente la description des Releases GitHub : une section par version, la plus récente en haut.
 La CI refuse une version sans section.
 
+## À venir
+
+- **Couleur d'un groupe** : une palette de 40 couleurs, visible dès l'ouverture de la fenêtre. Un clic suffit et l'aperçu suit. En dessous, un carré de nuances et une barre de teinte pour affiner à la souris ou au clavier. Le code `#RRGGBB` devient facultatif. Une couleur déjà prise porte un point, avec le nom du groupe au survol.
+- **Tâches** : bouton « Actualiser » et heure du dernier rafraîchissement, comme sur la page Hosts. Filtres, lots dépliés et position dans la liste sont gardés.
+- **Sécurité, fichiers d'installation** : `/install.sh`, `/install.ps1`, `/downloads/*` et `/api/v1/downloads` ne sont plus servis en permanence, ni sur 7171 ni sur 7272. Ils s'ouvrent quand un host attend son agent (jeton valide) et se referment 30 minutes après son enrôlement, ou à l'expiration du jeton. Le reste du temps : erreur 404. Un agent enrôlé peut toujours télécharger sa mise à jour, et un administrateur connecté les fichiers de la page Paramètres.
+
+**Mise à niveau** : rien à faire sur les agents 0.3.10. Une ancienne commande d'installation ne peut plus être relancée telle quelle : en prendre une nouvelle avec « Réenrôler », ou installer le paquet de la Release.
+
 ## 0.3.10
 
 - **Scan perdu** : un inventaire que l'agent n'a pas pu remettre (serveur arrêté, redémarrage simultané) repart dès que le contact revient, au lieu d'attendre l'intervalle suivant, parfois le lendemain. Après un démarrage, « Redémarrage requis » et la durée de marche se corrigent donc en quelques minutes. Si les dépôts ne répondaient pas encore, la recherche est refaite plusieurs fois.

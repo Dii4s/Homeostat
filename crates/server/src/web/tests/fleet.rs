@@ -507,12 +507,102 @@ async fn zabbix_templates() {
     assert_eq!(get("zabbix-8.0-de.yaml").await.0, 404);
 }
 
+/// Les fichiers d'installation n'existent que le temps d'installer, sauf pour un agent enrôlé
+/// et pour un administrateur connecté.
+#[tokio::test]
+async fn install_files_only_when_needed() {
+    let app = App::with("fichiers", |c| {
+        c.server.downloads_dir = c.server.data_dir.clone();
+    })
+    .await;
+    app.fleet().await;
+    std::fs::write(app.st.cfg.server.downloads_dir.join("agent.bin"), "x").unwrap();
+    let cert = b"certificat".to_vec();
+    sqlx::query("UPDATE hosts SET status = 'active', cert_fingerprint = ?, enroll_token_hash = NULL, enrolled_at = NULL WHERE id = 'a'")
+        .bind(crate::pki::client_fingerprint(&cert))
+        .execute(&app.st.db)
+        .await
+        .unwrap();
+    let agents = crate::agent_api::router(app.st.clone());
+    let paths = [
+        "/downloads/agent.bin",
+        "/api/v1/downloads",
+        "/install.sh",
+        "/install.ps1",
+    ];
+    // Réponses des quatre adresses, sur le port donné.
+    let ask = |port: &Router, cert: Option<&[u8]>, who: Option<&Who>| {
+        let port = port.clone();
+        let cert = crate::tlsserve::PeerCert(cert.map(<[u8]>::to_vec));
+        let cookie = who.map(|w| w.cookie.clone());
+        async move {
+            let mut got = vec![];
+            for path in paths {
+                let mut r = Request::builder().uri(path);
+                if let Some(c) = &cookie {
+                    r = r.header("cookie", c);
+                }
+                let mut r = r.body(Body::empty()).unwrap();
+                r.extensions_mut().insert(cert.clone());
+                got.push(port.clone().oneshot(r).await.unwrap().status().as_u16());
+            }
+            got
+        }
+    };
+    let (open, closed) = (vec![200; 4], vec![404; 4]);
+    let anyone = || async {
+        let (a, w) = (
+            ask(&agents, None, None).await,
+            ask(&app.router, None, None).await,
+        );
+        assert_eq!(a, w);
+        a
+    };
+
+    assert_eq!(anyone().await, closed);
+    // Un agent enrôlé lit les agents, pas les scripts. Révoqué ou inconnu : rien.
+    assert_eq!(ask(&agents, Some(&cert), None).await, [200, 404, 404, 404]);
+    assert_eq!(ask(&agents, Some(b"autre"), None).await, closed);
+    // Un administrateur connecté, pas un simple lecteur.
+    assert_eq!(ask(&app.router, None, Some(&app.admin)).await, open);
+    let reader = app.user("lecteur", "viewer", &[]).await;
+    assert_eq!(ask(&app.router, None, Some(&reader)).await, closed);
+
+    // Un jeton attend, puis expire.
+    let (s, _) = app
+        .call(Some(&app.admin), "POST", "/hosts/b/token", json!({}))
+        .await;
+    assert_eq!(s, 200);
+    assert_eq!(anyone().await, open);
+    app.sql("UPDATE hosts SET enroll_expires_at = '2026-01-01T00:00:00Z' WHERE id = 'b'")
+        .await;
+    assert_eq!(anyone().await, closed);
+
+    // Jeton consommé : le temps de finir l'installation.
+    app.sql("UPDATE hosts SET enroll_token_hash = NULL, enroll_expires_at = NULL, enroll_token_used_hash = 'u' WHERE id = 'b'")
+        .await;
+    for (ago, wanted) in [(29, &open), (31, &closed)] {
+        let at = crate::db::fmt(chrono::Utc::now() - chrono::Duration::minutes(ago));
+        sqlx::query("UPDATE hosts SET enrolled_at = ? WHERE id = 'b'")
+            .bind(at)
+            .execute(&app.st.db)
+            .await
+            .unwrap();
+        assert_eq!(&anyone().await, wanted, "{ago} min");
+    }
+    app.sql("UPDATE hosts SET status = 'pending' WHERE id = 'a'")
+        .await;
+    assert_eq!(ask(&agents, Some(&cert), None).await, closed);
+}
+
 /// La langue change pour toute l'application, sans redémarrage : page de connexion, erreurs,
 /// alertes déjà en base, scripts d'installation. Les noms et la base ne changent pas.
 #[tokio::test]
 async fn language_of_the_whole_application() {
     let app = App::new("langue").await;
     app.fleet().await;
+    app.sql("UPDATE hosts SET enroll_token_hash = 'x', enroll_expires_at = '2999-01-01T00:00:00Z' WHERE id = 'a'")
+        .await;
     app.sql("UPDATE hosts SET name = 'introuvable', failed_units = '[\"nginx.service\"]' WHERE id = 'b'")
         .await;
     crate::alerts::check_fleet(&app.st).await.unwrap();

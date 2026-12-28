@@ -1,12 +1,18 @@
 //! Scripts d'installation agents + téléchargement des binaires/paquets agents.
-//! Servis sur 7171 (épinglage du certificat) et 7272.
+//! Servis sur 7171 (épinglage du certificat) et 7272, le temps qu'ils servent.
 
+use crate::db;
+use crate::pki;
 use crate::state::{ApiError, ApiResult, AppState, Shared};
-use axum::extract::{Path, State};
-use axum::http::header;
-use axum::response::IntoResponse;
+use crate::tlsserve::PeerCert;
+use crate::web::auth::CurrentUser;
+use axum::extract::{FromRequestParts, Path, Request, State};
+use axum::http::{header, HeaderValue, StatusCode};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
+use chrono::{Duration, Utc};
 use homeostat_common::{older, sha256_hex, JobKind};
 use serde::Serialize;
 
@@ -15,7 +21,60 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const INSTALL_SH: &str = include_str!("../../../packaging/scripts/install-agent.sh");
 pub const INSTALL_PS1: &str = include_str!("../../../packaging/scripts/install-agent.ps1");
 
-pub fn public_routes() -> Router<Shared> {
+/// Après un enrôlement, les fichiers restent servis ce temps : l'installation peut se finir ou
+/// être relancée.
+const AFTER_ENROLL_MINUTES: i64 = 30;
+
+/// Un host attend son agent, ou vient de le recevoir.
+async fn installing(db: &db::Db) -> sqlx::Result<bool> {
+    let now = Utc::now();
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM hosts
+          WHERE (enroll_token_hash IS NOT NULL AND enroll_expires_at > ?)
+             OR (enroll_token_used_hash IS NOT NULL AND enrolled_at > ?))",
+    )
+    .bind(db::fmt(now))
+    .bind(db::fmt(now - Duration::minutes(AFTER_ENROLL_MINUTES)))
+    .fetch_one(db)
+    .await
+}
+
+/// Agent enrôlé, reconnu à son certificat.
+async fn enrolled(db: &db::Db, cert: &[u8]) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM hosts
+          WHERE (cert_fingerprint = ?1 OR cert_fingerprint_prev = ?1) AND status = 'active')",
+    )
+    .bind(pki::client_fingerprint(cert))
+    .fetch_one(db)
+    .await
+}
+
+/// Hors installation, ces fichiers n'existent que pour les agents enrôlés, qui se mettent à jour
+/// avec, et pour un administrateur connecté.
+async fn when_needed(State(st): State<Shared>, req: Request, next: Next) -> ApiResult<Response> {
+    let (mut parts, body) = req.into_parts();
+    let mut open = installing(&st.db).await?;
+    if !open && parts.uri.path().starts_with("/downloads/") {
+        if let Some(PeerCert(Some(cert))) = parts.extensions.get::<PeerCert>() {
+            open = enrolled(&st.db, cert).await?;
+        }
+    }
+    if !open {
+        let user = CurrentUser::from_request_parts(&mut parts, &st).await;
+        open = user.is_ok_and(|u| u.access.admin);
+    }
+    let mut r = if open {
+        next.run(Request::from_parts(parts, body)).await
+    } else {
+        StatusCode::NOT_FOUND.into_response()
+    };
+    r.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(r)
+}
+
+pub fn install_routes(st: &Shared) -> Router<Shared> {
     Router::new()
         .route(
             "/install.sh",
@@ -37,6 +96,10 @@ pub fn public_routes() -> Router<Shared> {
         )
         .route("/downloads/{file}", get(download))
         .route("/api/v1/downloads", get(list))
+        .route_layer(axum::middleware::from_fn_with_state(
+            st.clone(),
+            when_needed,
+        ))
 }
 
 #[derive(Serialize)]

@@ -131,10 +131,26 @@ const ico = (name, cls = '') => `<svg class="i ${cls}" aria-hidden="true"><use h
 const pill = (kind, icon, text, title = '') => `<span class="pill ${kind}"${title ? ` title="${esc(title)}"` : ''}>${icon ? ico(icon, 's') : ''}${text}</span>`;
 // Nom d'un groupe, dans sa couleur s'il en a une.
 const GROUP_COLOR = { gray: T('Gris'), blue: T('Bleu'), turquoise: T('Turquoise'), green: T('Vert'), yellow: T('Jaune'), orange: T('Orange'), brown: T('Marron'), red: T('Rouge'), pink: T('Rose'), violet: T('Violet') };
+// Leur code (style.css), dans l'ordre des teintes. Du clair au foncé : la quantité de blanc ou de noir ajoutée.
+const HUES = [['red', '#b32d3a'], ['orange', '#ad5010'], ['brown', '#7a4b2a'], ['yellow', '#f2c21a'], ['green', '#1c7a40'], ['turquoise', '#0b7a75'], ['blue', '#1f63bd'], ['violet', '#7446b8'], ['pink', '#b8327a'], ['gray', '#5c6776']];
+const SHADES = [[T('très clair'), 0.65], [T('clair'), 0.35], ['', 0], [T('foncé'), -0.4]];
+const toHex = (rgb) => '#' + rgb.map((v) => Math.round(v).toString(16).padStart(2, '0')).join('').toUpperCase();
+const toRgb = (hex) => [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16));
+const SWATCHES = SHADES.flatMap(([shade, k]) => HUES.map(([hue, hex]) => ({
+  hue, hex: toHex(toRgb(hex).map((v) => (k > 0 ? v + (255 - v) * k : v * (1 + k)))), name: GROUP_COLOR[hue] + (shade && `, ${shade}`),
+}))).map((x, i) => ({ ...x, value: SHADES[Math.floor(i / HUES.length)][1] ? x.hex : x.hue }));
+const hexOf = (c) => (isHex(c) ? c.toUpperCase() : SWATCHES.find((x) => x.value === c)?.hex || '');
+// Teinte (0 à 360), saturation et valeur (0 à 1).
+function toHsv(hex) {
+  const [r, g, b] = toRgb(hex).map((v) => v / 255), max = Math.max(r, g, b), d = max - Math.min(r, g, b);
+  const h = !d ? 0 : max === r ? (g - b) / d : max === g ? (b - r) / d + 2 : (r - g) / d + 4;
+  return [(h * 60 + 360) % 360, max ? d / max : 0, max];
+}
+const fromHsv = ([h, s, v]) => toHex([5, 3, 1].map((n) => { const k = (n + h / 60) % 6; return 255 * (v - v * s * Math.max(0, Math.min(k, 4 - k, 1))); }));
 const isHex = (c) => /^#[0-9a-f]{6}$/i.test(c || '');
 // Noir ou blanc, celui des deux qui contraste le plus avec ce fond (WCAG).
 function inkOn(hex) {
-  const [r, g, b] = [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255).map((v) => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4));
+  const [r, g, b] = toRgb(hex).map((v) => v / 255).map((v) => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4));
   const l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
   return (l + 0.05) / 0.05 > 1.05 / (l + 0.05) ? '#000' : '#fff';
 }
@@ -682,12 +698,24 @@ function bulkToast(r) {
     r.created.length ? 'ok' : 'err', r.created.length ? [`#/jobs${r.batch ? `?batch=${r.batch}` : ''}`, T('Voir les tâches')] : null);
 }
 
+// « Actualiser » et l'heure du dernier chargement, sur les listes suivies en direct.
+const refreshButton = () => T`<span class="small muted" id="fresh-at"></span><button class="btn" id="fresh">${ico('refresh-cw', 's')}Actualiser</button>`;
+const refreshed = () => { $('#fresh-at').textContent = T`Actualisé à ${new Date().toLocaleTimeString(I18N.locale)}`; };
+function bindRefresh(load) {
+  $('#fresh').onclick = async (e) => {
+    const b = e.currentTarget;
+    b.disabled = true;
+    await run(load).catch(() => {});
+    b.disabled = false;
+  };
+}
+
 async function pageHosts() {
   await loadGroups();
   const params = new URLSearchParams(location.hash.split('?')[1] || '');
   main().innerHTML = T`
     <div class="page-head"><div><h1>Hosts</h1><div class="sub muted" id="hosts-sub"></div></div>
-      <div class="actions"><span class="small muted" id="hosts-at"></span><button class="btn" id="hosts-refresh">${ico('refresh-cw', 's')}Actualiser</button>${can('hosts') ? T`<button class="btn primary" id="add-host">${ico('plus', 's')}Ajouter un host</button>` : ''}</div></div>
+      <div class="actions">${refreshButton()}${can('hosts') ? T`<button class="btn primary" id="add-host">${ico('plus', 's')}Ajouter un host</button>` : ''}</div></div>
     <div class="toolbar">
       <input type="search" id="f-search" placeholder="Filtrer par nom ou adresse IP" aria-label="Filtrer">
       <select id="f-state" aria-label="État"><option value="">Tous les états</option><option value="online">En ligne</option><option value="offline">Hors ligne</option><option value="error">En erreur</option><option value="pending">À enrôler</option></select>
@@ -711,7 +739,7 @@ async function pageHosts() {
     const all_ = await api('GET', '/hosts?' + q);
     if (!$('#hosts-table')) return;
     all_.forEach((h) => seen.set(h.id, h));
-    $('#hosts-at').textContent = T`Actualisé à ${new Date().toLocaleTimeString(I18N.locale)}`;
+    refreshed();
     const hosts = need ? all_.filter(need) : all_;
     const filtered = need || [...q.values()].some(Boolean);
     $('#hosts-sub').textContent = `${plural(hosts.length, 'host')}${filtered ? T(' avec ces filtres') : ''}`;
@@ -760,12 +788,7 @@ async function pageHosts() {
   }));
   if ($('#bulk-group')) $('#bulk-group').onclick = () => moveModal([...sel], () => { sel.clear(); render(); });
   if ($('#add-host')) $('#add-host').onclick = () => addHostModal(render);
-  $('#hosts-refresh').onclick = async (e) => {
-    const b = e.currentTarget;
-    b.disabled = true;
-    await run(render).catch(() => {});
-    b.disabled = false;
-  };
+  bindRefresh(render);
   await render();
   if (params.get('add') && can('hosts')) addHostModal(render);
   autoRefresh(render, 20000);
@@ -848,11 +871,14 @@ function drawEnroll(root, os, e, i) {
   $('#enroll-cmd', root).innerHTML = T`<div class="cmd-head"><span>Sur la machine, ${os === 'windows' ? T('dans PowerShell en administrateur') : T('en root ou avec sudo')}</span>${copyBtn(cmd)}</div>
     <div class="cmd">${esc(cmd)}</div>`;
   const { hostname, port } = new URL(c.server_url);
+  const late = T('Le jeton de cette commande a expiré ou a déjà servi : prenez-en une nouvelle avec « Réenrôler », sur la fiche du host.');
   $('#enroll-help', root).innerHTML = T`<details style="margin-top:10px"><summary class="small muted">La commande échoue ?</summary><dl class="dl small" style="margin-top:8px">
       ${os === 'windows' ? T`<dt>Nom introuvable</dt><dd>La machine ne résout pas <span class="mono">${esc(hostname)}</span> : corrigez son DNS, ou prenez l'adresse IP.</dd>
-      <dt>Connexion impossible</dt><dd>Le port ${esc(port)} n'est pas joignable depuis cette machine : ouvrez-le vers <span class="mono">${esc(hostname)}</span>.</dd>`
+      <dt>Connexion impossible</dt><dd>Le port ${esc(port)} n'est pas joignable depuis cette machine : ouvrez-le vers <span class="mono">${esc(hostname)}</span>.</dd>
+      <dt>(404)</dt><dd>${late}</dd>`
     : T`<dt class="mono">curl: (6)</dt><dd>La machine ne résout pas <span class="mono">${esc(hostname)}</span> : corrigez son DNS, ou prenez l'adresse IP.</dd>
-      <dt class="mono">curl: (7), (28)</dt><dd>Le port ${esc(port)} n'est pas joignable depuis cette machine : ouvrez-le vers <span class="mono">${esc(hostname)}</span>.</dd>`}</dl></details>`;
+      <dt class="mono">curl: (7), (28)</dt><dd>Le port ${esc(port)} n'est pas joignable depuis cette machine : ouvrez-le vers <span class="mono">${esc(hostname)}</span>.</dd>
+      <dt class="mono">curl: (22) … 404</dt><dd>${late}</dd>`}</dl></details>`;
   $('#enroll-manual', root).innerHTML = T`<details style="margin-top:18px"><summary class="small muted">Installation manuelle</summary>
       <dl class="dl small" style="margin-top:8px">
         <dt>Serveur</dt><dd class="mono">${esc(c.server_url)}</dd>
@@ -1473,36 +1499,76 @@ async function pageGroups() {
 }
 
 function groupModal(g) {
-  const now = g ? g.color : '', free = isHex(now) ? now.toUpperCase() : '';
+  let color = g ? g.color : '', hsv = toHsv(hexOf(color) || '#1F63BD');
+  // Groupes qui ont déjà cette couleur.
+  const takenBy = (hex) => S.groups.filter((x) => x.id !== g?.id && hex && hexOf(x.color) === hex).map((x) => x.name).join(', ');
+  const swatches = SWATCHES.map((x) => {
+    const by = takenBy(x.hex), title = by ? T`${x.name}, déjà pris par ${esc(by)}` : x.name;
+    return `<label class="${by ? 'taken' : ''}" title="${title}" style="background:${x.hex};color:${inkOn(x.hex)}"><input type="radio" name="g-color" value="${x.value}" aria-label="${title}"></label>`;
+  }).join('');
   const m = modal(g ? T('Modifier le groupe') : T('Nouveau groupe'), T`
     <label>Nom<input id="g-name" value="${esc(g ? g.name : '')}"></label>
     <label>Description<input id="g-desc" value="${esc(g ? g.description : '')}"></label>
-    <div class="field-title">Couleur</div><div class="colors">${['', ...Object.keys(GROUP_COLOR)].map((c) => `<label><input type="radio" name="g-color" value="${c}" ${c === now ? 'checked' : ''}>${c ? groupTag(GROUP_COLOR[c], c) : T('Aucune')}</label>`).join('')}
-      <span class="free"><label><input type="radio" name="g-color" value="free" ${free ? 'checked' : ''}>Autre</label>
-      <input type="color" id="g-pick" value="${free || '#1F6FD0'}" aria-label="Choisir une couleur"><input id="g-hex" class="mono" value="${free}" placeholder="#FF0000" maxlength="7" spellcheck="false" autocomplete="off" aria-label="Code de la couleur"></span></div>
-    <div class="field-title">Aperçu</div><div class="preview">${[['light', T('Thème clair')], ['dark', T('Thème sombre')]].map(([k, l]) => `<div data-theme="${k}"><small>${l}</small><span></span></div>`).join('')}</div>`,
+    <div class="field-title">Couleur</div>
+    <div class="palette" role="radiogroup" aria-label="Couleur">${swatches}</div>
+    <div class="palette-foot"><span id="g-said" class="small muted" aria-live="polite"></span><button type="button" class="link small" id="g-none">Aucune couleur</button></div>
+    <div class="tune"><div><div class="field-title">Réglage fin</div>
+        <div id="g-sv" tabindex="0" role="slider" aria-label="Nuance"><i></i></div>
+        <input type="range" id="g-hue" min="0" max="359" aria-label="Teinte"></div>
+      <div><div class="field-title">Aperçu</div><div class="preview">${[['light', T('Thème clair')], ['dark', T('Thème sombre')]].map(([k, l]) => `<div data-theme="${k}"><small>${l}</small><span></span></div>`).join('')}</div>
+        <label class="code">Code, facultatif<input id="g-hex" class="mono" placeholder="#1F63BD" maxlength="7" spellcheck="false" autocomplete="off"></label></div></div>`,
   { foot: T('<button class="btn" data-close>Annuler</button><button class="btn primary" id="g-ok">Enregistrer</button>') });
-  const hex = $('#g-hex', m.root), pick = $('#g-pick', m.root), radio = (v) => $(`[name=g-color][value="${v}"]`, m.root);
-  const color = () => { const v = $('[name=g-color]:checked', m.root).value; return v === 'free' ? hex.value.trim() : v; };
+  const code = $('#g-hex', m.root), sv = $('#g-sv', m.root), hue = $('#g-hue', m.root), radios = $$('[name=g-color]', m.root);
   const show = () => {
-    const c = color(), bad = radio('free').checked && !isHex(c);
-    hex.classList.toggle('bad', bad && !!c);
-    $('#g-ok', m.root).disabled = bad;
-    $$('.preview span', m.root).forEach((x) => (x.innerHTML = groupTag($('#g-name', m.root).value.trim() || T('Nom du groupe'), c)));
+    const hex = hexOf(color), same = SWATCHES.find((x) => x.hex === hex), by = takenBy(hex);
+    radios.forEach((x) => (x.checked = x.value === same?.value));
+    if (document.activeElement !== code) code.value = hex;
+    code.classList.remove('bad');
+    $('#g-ok', m.root).disabled = false;
+    const name = !color ? T('Aucune couleur choisie') : same ? same.name : hex;
+    $('#g-said', m.root).textContent = by ? T`${name}, déjà pris par ${by}` : name;
+    $('#g-none', m.root).classList.toggle('hidden', !color);
+    hue.value = Math.round(hsv[0]) % 360;
+    sv.style.setProperty('--hue', `hsl(${hsv[0]} 100% 50%)`);
+    sv.firstChild.style.cssText = `left:${hsv[1] * 100}%;top:${(1 - hsv[2]) * 100}%;background:${fromHsv(hsv)}`;
+    sv.setAttribute('aria-valuetext', hex || fromHsv(hsv));
+    sv.setAttribute('aria-valuenow', Math.round(hsv[2] * 100));
+    $$('.preview span', m.root).forEach((x) => (x.innerHTML = groupTag($('#g-name', m.root).value.trim() || T('Nom du groupe'), color)));
   };
-  hex.oninput = () => {
-    if (/^[0-9a-f]{6}$/i.test(hex.value.trim())) hex.value = `#${hex.value.trim()}`;
-    radio('free').checked = true;
-    if (isHex(hex.value.trim())) pick.value = hex.value.trim();
-    show();
+  // Un gris ou un noir n'a pas de teinte : la barre garde la sienne.
+  const pick = (c) => { color = c; const x = c && toHsv(hexOf(c)); if (x) hsv = x[1] ? x : [hsv[0], x[1], x[2]]; show(); };
+  const tune = (h, s, v) => { const in01 = (x) => Math.max(0, Math.min(1, x)); hsv = [h, in01(s), in01(v)]; color = fromHsv(hsv); show(); };
+  radios.forEach((x, i) => {
+    x.onchange = () => pick(x.value);
+    // Haut et bas changent de rang, pas de voisin.
+    x.onkeydown = (e) => {
+      const to = { ArrowUp: i - HUES.length, ArrowDown: i + HUES.length }[e.key];
+      if (to === undefined) return;
+      e.preventDefault();
+      if (radios[to]) { radios[to].focus(); pick(radios[to].value); }
+    };
+  });
+  $('#g-none', m.root).onclick = () => { pick(''); radios[0].focus(); };
+  const drag = (e) => { const b = sv.getBoundingClientRect(); tune(hsv[0], (e.clientX - b.left) / b.width, 1 - (e.clientY - b.top) / b.height); };
+  sv.onpointerdown = (e) => { sv.setPointerCapture(e.pointerId); drag(e); };
+  sv.onpointermove = (e) => { if (sv.hasPointerCapture(e.pointerId)) drag(e); };
+  sv.onkeydown = (e) => {
+    const step = e.shiftKey ? 0.1 : 0.02, d = { ArrowLeft: [-step, 0], ArrowRight: [step, 0], ArrowUp: [0, step], ArrowDown: [0, -step] }[e.key];
+    if (d) { e.preventDefault(); tune(hsv[0], hsv[1] + d[0], hsv[2] + d[1]); }
   };
-  pick.oninput = () => { hex.value = pick.value.toUpperCase(); radio('free').checked = true; show(); };
-  radio('free').onchange = () => { if (!hex.value) hex.value = pick.value.toUpperCase(); show(); };
+  // Sur un gris, changer de teinte ne se verrait pas.
+  hue.oninput = () => tune(+hue.value, hsv[1] || 0.7, hsv[2] || 0.7);
+  code.oninput = () => {
+    const v = code.value.trim().replace(/^#?/, '#');
+    if (v === '#' || isHex(v)) return pick(v === '#' ? '' : v.toUpperCase());
+    code.classList.add('bad');
+    $('#g-ok', m.root).disabled = true;
+  };
+  code.onblur = show;
   $('#g-name', m.root).oninput = show;
-  $$('[name=g-color]:not([value=free])', m.root).forEach((x) => (x.onchange = show));
   show();
   $('#g-ok', m.root).onclick = async () => {
-    const body = { name: $('#g-name', m.root).value, description: $('#g-desc', m.root).value, color: color() };
+    const body = { name: $('#g-name', m.root).value, description: $('#g-desc', m.root).value, color };
     if (g) await run(() => api('PUT', `/groups/${g.id}`, body), T('Groupe modifié'));
     else {
       const r = await run(() => api('POST', '/groups', body), T('Groupe créé'));
@@ -1664,7 +1730,8 @@ function duration(a, b) {
 async function pageJobs() {
   const params = new URLSearchParams(location.hash.split('?')[1] || '');
   main().innerHTML = T`
-    <div class="page-head"><div><h1>Tâches</h1><div class="sub muted">Patchs, conteneurs, scans, redémarrages et réparations. En cours d'abord, puis du plus récent au plus ancien</div></div></div>
+    <div class="page-head"><div><h1>Tâches</h1><div class="sub muted">Patchs, conteneurs, scans, redémarrages et réparations. En cours d'abord, puis du plus récent au plus ancien</div></div>
+      <div class="actions">${refreshButton()}</div></div>
     <div class="toolbar">
       <select id="j-kind" aria-label="Opération"><option value="">Toutes les opérations</option><option value="upgrade">Patchs</option><option value="scan">Scans</option><option value="reboot">Redémarrages</option><option value="repair">Réparations</option><option value="containers">Conteneurs</option></select>
       <select id="j-status" aria-label="Résultat"><option value="">Tous les résultats</option>${Object.entries(JOB_STATUS).map(([k, [, , l]]) => `<option value="${k}">${l}</option>`).join('')}</select>
@@ -1684,10 +1751,13 @@ async function pageJobs() {
   const load = async () => {
     const q = new URLSearchParams({ status: $('#j-status').value, kind: $('#j-kind').value, limit: 300 });
     jobs = await api('GET', '/jobs?' + q);
-    if ($('#j-list')) draw();
+    if (!$('#j-list')) return;
+    draw();
+    refreshed();
   };
   $('#j-status').onchange = load;
   $('#j-kind').onchange = load;
+  bindRefresh(load);
   await load();
   autoRefresh(load, 10000);
 }
@@ -2578,7 +2648,7 @@ async function pageSettings() {
       ${isAdmin() ? '<div class="panel" id="backup"></div>' : ''}
       <div class="panel" id="contacts"></div>
       <div class="panel"><h2>Agents disponibles au téléchargement</h2>${s.downloads.length ? `<table><tbody>${s.downloads.map((d) => `
-        <tr><td class="mono"><a href="/downloads/${encodeURIComponent(d.name)}">${esc(d.name)}</a></td><td class="num small muted">${fmtSize(d.size)}</td></tr>`).join('')}</tbody></table>`
+        <tr><td class="mono">${isAdmin() ? `<a href="/downloads/${encodeURIComponent(d.name)}">${esc(d.name)}</a>` : esc(d.name)}</td><td class="num small muted">${fmtSize(d.size)}</td></tr>`).join('')}</tbody></table>`
         : T`<div class="alert warn">Aucun binaire agent dans ${esc(s.paths?.downloads_dir || 'downloads_dir')}. Les scripts d'installation en ont besoin (voir docs/TECHNIQUE.md).</div>`}</div>
     </div><div class="stack">
       <div class="panel" id="agents"></div>

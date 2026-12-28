@@ -185,7 +185,7 @@ pub fn router(st: Shared) -> Router {
         .route("/auth/oidc/callback", get(auth::oidc_callback))
         .route("/healthz", get(|| async { "ok" }))
         .route("/lang.js", get(crate::i18n::script))
-        .merge(scripts::public_routes())
+        .merge(scripts::install_routes(&st))
         .fallback(static_handler)
         .layer(SetResponseHeaderLayer::overriding(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY")))
         .layer(SetResponseHeaderLayer::overriding(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")))

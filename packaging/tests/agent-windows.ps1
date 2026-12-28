@@ -168,6 +168,16 @@ try {
     Check (Running) 'le service tourne'
     Check (Wait-Online $id $version) "le host est en ligne en $version"
 
+    Step "Fichiers d'installation refermés une fois l'agent installé"
+    function Served { (@('install.ps1', 'api/v1/downloads', 'downloads/homeostat-agent-windows-amd64.exe') | ForEach-Object { & curl.exe -sk -o NUL -w '%{http_code}' "https://localhost:7171/$_" }) -join ' ' }
+    $got = Served
+    Check ($got -eq '200 200 200') "installation récente : $got"
+    Set-Content "$work\ferme.py" "import sqlite3,sys; c=sqlite3.connect(sys.argv[1],timeout=20); c.execute('UPDATE hosts SET enrolled_at = ?', ('2026-01-01T00:00:00Z',)); c.commit()"
+    & python "$work\ferme.py" "$work\data\homeostat.db"
+    $got = Served
+    Check ($got -eq '404 404 404') "ensuite : $got"
+
+    # Fichiers fermés : seul le certificat de l'agent les ouvre.
     Step "Mise à jour depuis l'interface"
     $was = ((& $Old --version) -join ' ').Split(' ')[1]
     Stop-Service HomeostatAgent -Force
