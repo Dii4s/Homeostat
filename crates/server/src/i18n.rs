@@ -356,6 +356,10 @@ mod tests {
             "srv: container update failed"
         );
         assert_eq!(
+            en.tr("l'agent 0.3.10 n'a pas joint le serveur en 120 s : l'agent 0.3.9 a été remis en place"),
+            "agent 0.3.10 did not reach the server within 120 s: agent 0.3.9 was put back"
+        );
+        assert_eq!(
             en.tr("lecture de /a/b: Permission denied (os error 13)"),
             "reading /a/b: Permission denied (os error 13)"
         );

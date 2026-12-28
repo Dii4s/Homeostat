@@ -188,7 +188,8 @@ try {
     Add-Type -OutputType ConsoleApplication -OutputAssembly "$work\muet.exe" -TypeDefinition ('class R { static int Main(string[] a) { if (a.Length > 0 && a[0] == "--version") System.Console.WriteLine("homeostat-agent VERSION"); return 0; } }'.Replace('VERSION', $version))
     Copy-Item -Force "$work\muet.exe" $served
     $j = Update-Agent 'failed'
-    Check ($j.error -match "l'agent $([regex]::Escape($was)) a été remis en place") 'le message le dit'
+    # Sans les accents : PowerShell 5.1 ne lit pas les réponses en UTF-8.
+    Check ($j.error -match "l'agent $([regex]::Escape($was)) a .+ remis en place") 'le message le dit'
     $script:since = [DateTimeOffset]::UtcNow
     Check-Kept $hash $id $was
 

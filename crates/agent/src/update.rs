@@ -311,16 +311,17 @@ pub async fn supervise(paths: &Paths) -> Result<()> {
     let error = match swap(paths, &plan, &say).await {
         Ok(()) => None,
         Err(e) => {
-            let why = format!("{e:#}");
-            say(format!("ERREUR : {why}"));
+            let cause = format!("{e:#}");
+            say(format!("ERREUR : {cause}"));
             let why = match put_back(paths, &plan).await {
-                Ok(()) => format!("{why} : l'agent {} a été remis en place", plan.from),
+                Ok(()) => format!("{cause} : l'agent {} a été remis en place", plan.from),
                 Err(e) => format!(
-                    "{why} : l'agent {} n'a pas pu être remis en place : {e:#}",
+                    "{cause} : l'agent {} n'a pas pu être remis en place : {e:#}",
                     plan.from
                 ),
             };
-            say(why.clone());
+            // La cause vient d'être écrite.
+            say(why[cause.len() + " : ".len()..].to_string());
             Some(why)
         }
     };
