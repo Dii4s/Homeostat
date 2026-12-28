@@ -418,6 +418,11 @@ fn payload(target: &Target, telegram_api: &str, n: &Notice) -> Option<(String, V
 }
 
 async fn send(st: &AppState, target: &Target, n: &Notice) -> Result<(), SendError> {
+    let mut n = n.clone();
+    n.title = st.language.tr(&n.title);
+    n.text = st.language.tr(&n.text);
+    st.language.json(&mut n.body);
+    let n = &n;
     let Some((url, body)) = payload(target, &st.cfg.notify.telegram_api, n) else {
         return email(target, n).await;
     };

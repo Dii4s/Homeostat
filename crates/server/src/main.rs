@@ -16,6 +16,7 @@ mod contacts;
 mod containers;
 mod db;
 mod health;
+mod i18n;
 mod integrations;
 mod live;
 mod logging;
@@ -447,6 +448,7 @@ async fn run(cfg: Config, cfg_path: PathBuf) -> anyhow::Result<bool> {
     let agent_tls = pki.agent_tls_config()?;
 
     let st = AppState::new(cfg.clone(), cfg_path, db, pki)?;
+    st.language.load(&st.db).await?;
     security_warnings(&st);
     bootstrap_admin(&st).await?;
     scheduler::spawn(st.clone());

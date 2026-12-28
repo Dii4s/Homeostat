@@ -251,6 +251,7 @@ const ROUTES: &[(&str, &str)] = &[
     ("POST", "/user-groups"),
     ("PUT", "/user-groups/1"),
     ("DELETE", "/user-groups/1"),
+    ("PUT", "/settings/language"),
     ("PUT", "/settings/mfa"),
     ("PUT", "/settings/addresses"),
     ("GET", "/backups"),
@@ -290,6 +291,7 @@ fn body(method: &str, path: &str) -> Value {
             json!({"username": "x", "password": "Nouveau-secret-42", "role": "admin"})
         }
         ("PUT", "/version") => json!({"automatic": false}),
+        ("PUT", "/settings/language") => json!({"language": "en"}),
         ("PUT", "/settings/mfa") => json!({"required": "all"}),
         ("PUT", "/settings/addresses") => json!({"fallbacks": []}),
         ("POST" | "PUT", "/user-groups" | "/user-groups/1") => {
@@ -615,7 +617,7 @@ async fn two_factor_login() {
     assert_eq!(step2(&t, &code(-1)).await.0, 401, "code déjà utilisé");
     let good = code(0);
     assert_eq!(step2(&t, &good).await.1["username"], "alice");
-    assert_eq!(step2(&t, &codes[0]).await.0, 401, "ticket déjà utilisé");
+    assert_eq!(step2(&t, &codes[0]).await.0, 410, "ticket déjà utilisé");
     let t = login().await.1["ticket"].as_str().unwrap().to_string();
     assert_eq!(step2(&t, &good).await.0, 401, "code rejoué");
     // Code de secours : une seule fois, casse et tirets indifférents.

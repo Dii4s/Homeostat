@@ -505,3 +505,73 @@ async fn zabbix_templates() {
     }
     assert_eq!(get("zabbix-8.0-de.yaml").await.0, 404);
 }
+
+/// La langue change pour toute l'application, sans redémarrage : page de connexion, erreurs,
+/// alertes déjà en base, scripts d'installation. Les noms et la base ne changent pas.
+#[tokio::test]
+async fn language_of_the_whole_application() {
+    let app = App::new("langue").await;
+    app.fleet().await;
+    app.sql("UPDATE hosts SET name = 'introuvable', failed_units = '[\"nginx.service\"]' WHERE id = 'b'")
+        .await;
+    crate::alerts::check_fleet(&app.st).await.unwrap();
+    let raw = |path: &'static str| {
+        let router = app.router.clone();
+        async move {
+            let r = Request::builder().uri(path).body(Body::empty()).unwrap();
+            let r = router.oneshot(r).await.unwrap();
+            let b = axum::body::to_bytes(r.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            String::from_utf8(b.to_vec()).unwrap()
+        }
+    };
+    let set = |code: &str| {
+        let b = json!({ "language": code });
+        app.call(Some(&app.admin), "PUT", "/settings/language", b)
+    };
+    let login = || {
+        app.call(
+            None,
+            "POST",
+            "/auth/login",
+            json!({"username": "x", "password": "y"}),
+        )
+    };
+    assert!(raw("/lang.js").await.contains(r#"code:"fr""#));
+    assert_eq!(login().await.1["error"], "identifiants invalides");
+
+    let reader = app.user("lecteur", "viewer", &[]).await;
+    let b = json!({ "language": "en" });
+    let (s, _) = app
+        .call(Some(&reader), "PUT", "/settings/language", b)
+        .await;
+    assert_eq!(s, 403);
+    assert_eq!(set("de").await.0, 400);
+
+    assert_eq!(set("es").await.0, 204);
+    let lang = raw("/lang.js").await;
+    assert!(lang.contains(r#"code:"es",locale:"es-ES""#) && lang.contains("Contraseña"));
+    assert_eq!(login().await.1["error"], "usuario o contraseña incorrectos");
+    let alerts = app.get(&app.admin, "/alerts").await.1.to_string();
+    assert!(
+        alerts.contains("Servicio con fallo: nginx.service") && alerts.contains("introuvable"),
+        "{alerts}"
+    );
+    assert_eq!(app.get(&app.admin, "/summary").await.1["language"], "es");
+    assert!(raw("/install.sh").await.contains("instalación del paquete"));
+    let stored: String = sqlx::query_scalar(
+        "SELECT message FROM alerts WHERE kind = 'failed_units' AND host_id = 'b'",
+    )
+    .fetch_one(&app.st.db)
+    .await
+    .unwrap();
+    assert_eq!(stored, "Service en échec : nginx.service");
+
+    // Relue au démarrage.
+    let after = crate::i18n::Language::default();
+    after.load(&app.st.db).await.unwrap();
+    assert_eq!(after.code(), "es");
+    assert_eq!(set("fr").await.0, 204);
+    assert!(raw("/lang.js").await.contains("ui:{}"));
+}

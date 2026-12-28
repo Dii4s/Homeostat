@@ -16,19 +16,19 @@ pub fn public_routes() -> Router<Shared> {
     Router::new()
         .route(
             "/install.sh",
-            get(|| async {
+            get(|State(st): State<Shared>| async move {
                 (
                     [(header::CONTENT_TYPE, "text/x-shellscript; charset=utf-8")],
-                    INSTALL_SH,
+                    st.language.script(INSTALL_SH),
                 )
             }),
         )
         .route(
             "/install.ps1",
-            get(|| async {
+            get(|State(st): State<Shared>| async move {
                 (
                     [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
-                    INSTALL_PS1,
+                    st.language.script(INSTALL_PS1),
                 )
             }),
         )

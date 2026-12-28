@@ -142,6 +142,7 @@ pub fn router(st: Shared) -> Router {
             "/user-groups/{id}",
             put(users::update_group).delete(users::delete_group),
         )
+        .route("/settings/language", put(crate::i18n::choose))
         .route("/settings/mfa", put(mfa::set_required))
         .route("/settings/addresses", put(addresses::save))
         .route("/backups", get(backup::web::list))
@@ -166,7 +167,11 @@ pub fn router(st: Shared) -> Router {
         .route(
             "/backups/import",
             post(backup::web::import).layer(axum::extract::DefaultBodyLimit::disable()),
-        );
+        )
+        .layer(axum::middleware::from_fn_with_state(
+            st.clone(),
+            crate::i18n::translate,
+        ));
 
     let hsts = if st.cfg.web.tls != crate::config::WebTls::Off || st.cfg.secure_cookies() {
         Some(HeaderValue::from_static("max-age=31536000"))
@@ -179,6 +184,7 @@ pub fn router(st: Shared) -> Router {
         .route("/auth/oidc/login", get(auth::oidc_login))
         .route("/auth/oidc/callback", get(auth::oidc_callback))
         .route("/healthz", get(|| async { "ok" }))
+        .route("/lang.js", get(crate::i18n::script))
         .merge(scripts::public_routes())
         .fallback(static_handler)
         .layer(SetResponseHeaderLayer::overriding(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY")))

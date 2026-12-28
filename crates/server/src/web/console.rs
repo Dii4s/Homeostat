@@ -40,7 +40,7 @@ pub async fn summary(State(st): State<Shared>, u: CurrentUser) -> ApiResult<Json
     let release = crate::integrations::release::describe(&st).await?;
     Ok(Json(json!({
         "hosts": hosts, "groups": groups, "running": running, "alerts": alerts, "critical": critical,
-        "release": release,
+        "release": release, "language": st.language.code(),
     })))
 }
 

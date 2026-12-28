@@ -60,6 +60,9 @@ h3 { font-size: 14px; font-weight: 600; margin: 0 0 8px; }
 #nav a:hover { background: var(--raise); color: var(--ink); text-decoration: none; }
 #nav a.active { background: var(--raise); color: var(--ink); font-weight: 550; }
 #nav a.active .i { color: var(--accent); }
+#nav label { display: flex; flex-direction: row; align-items: center; gap: 10px; margin: 0; padding: 4px 8px; font-weight: 400; color: var(--ink2); }
+#nav label.hidden { display: none; }
+#nav label select { width: auto; margin: 0 0 0 auto; padding: 3px 6px; font-size: 13px; }
 .count { margin-left: auto; font-size: 12px; color: var(--ink3); font-variant-numeric: tabular-nums; }
 .count.bad { color: var(--crit-t); background: var(--crit-b); padding: 0 6px; border-radius: 4px; font-weight: 600; }
 .count.mid { color: var(--warn-t); background: var(--warn-b); padding: 0 6px; border-radius: 4px; font-weight: 600; }
@@ -122,12 +125,12 @@ h3 { font-size: 14px; font-weight: 600; margin: 0 0 8px; }
 .facts dd { margin: 2px 0 0; font-weight: 570; overflow-wrap: anywhere; }
 
 /* Graphiques */
-.donut { display: flex; align-items: center; gap: 18px; }
-.donut svg { width: 132px; flex: none; }
+.donut { display: flex; align-items: center; gap: 8px; }
+.donut svg { width: 108px; flex: none; }
 .donut .num { font-size: 27px; font-weight: 620; letter-spacing: -.8px; fill: var(--ink); }
 .donut .unit { font-size: 12px; fill: var(--ink2); }
 .leg { flex: 1; min-width: 0; }
-.leg a { display: flex; align-items: center; gap: 8px; padding: 5px 6px; border-radius: 5px; color: var(--ink); }
+.leg a { display: flex; align-items: center; gap: 7px; white-space: nowrap; padding: 5px 2px; border-radius: 5px; color: var(--ink); }
 .leg a:hover { background: var(--raise); text-decoration: none; }
 .leg b { margin-left: auto; font-weight: 600; font-variant-numeric: tabular-nums; }
 .dot { width: 9px; height: 9px; border-radius: 3px; flex: none; }

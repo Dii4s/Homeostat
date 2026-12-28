@@ -13,6 +13,8 @@ La CI refuse une version sans section.
 - **Patchs devient Tâches** dans le menu et partout où il s'agit aussi de scans, de conteneurs ou de redémarrages. Une action sur plusieurs hosts forme une seule ligne, « Scan de 11 hosts : 8 terminés, 2 en cours, 1 en échec », à déplier. Les tâches en cours passent en premier, et le message affiché après une action mène à la tâche.
 - **Hosts** : bouton « Actualiser » et heure du dernier rafraîchissement, sans perdre filtres ni sélection. « Mettre à jour les conteneurs » est grisé si un des hosts choisis n'a pas la gestion Docker, avec leurs noms au survol. Le même bouton existe sur la page d'un groupe.
 - **Couleur des groupes** : jaune, turquoise, rose et marron en plus, et une couleur libre (`#FF0000`), avec un aperçu en thème clair et sombre.
+- **Langue** : français, anglais ou espagnol, dans la section Système du menu. Elle vaut pour toute l'application, page de connexion, alertes, notifications et scripts d'installation compris, sans redémarrer le serveur. Le journal d'une tâche reste tel que l'agent l'a écrit.
+- **Zabbix** : le modèle est proposé dans la langue de l'application, avec le choix des autres.
 - Le logo peut s'afficher depuis une autre page (Homepage, Dashy…). Tout le reste demeure réservé à Homeostat.
 - Journal du conteneur sans codes de couleur, et plus d'erreur `closed pool` à l'arrêt.
 

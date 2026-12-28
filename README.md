@@ -9,7 +9,7 @@ Gestion centralisée des mises à jour pour parcs **Debian 13** (amd64 et Raspbe
 - Agents légers (binaire unique) qui remontent **paquets / applications installées** et **mises à jour disponibles** (apt, Windows Update, winget)
 - Patch **automatique** (toutes les 5 min, 30 min, 1 h ou 1 jour, tout ou sécurité seulement), **planifié** (jours + heure + fuseau) ou **manuel**, par **host** ou **groupe**
 - **Conteneurs Docker Compose** : nouvelles images détectées, mise à jour, retour à l'ancienne si la nouvelle ne démarre pas
-- Interface web (port **7272**) : tableau de bord, hosts, planification, alertes, recherche globale (`Ctrl K`), thème clair ou sombre
+- Interface web (port **7272**) : tableau de bord, hosts, planification, alertes, recherche globale (`Ctrl K`), thème clair ou sombre, en français, anglais ou espagnol
 - **Journal en direct** des patchs : étape, avancement, sortie d'apt ou de winget
 - Canal agents **mTLS** (port **7171**) avec CA interne et enrôlement par jeton à usage unique
 - Authentification **locale**, **LDAP / Active Directory**, **OIDC**, avec **double authentification** par application

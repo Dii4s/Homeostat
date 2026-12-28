@@ -41,6 +41,10 @@ jobs:
           sudo apt-get install -y python3-yaml
           /usr/bin/python3 packaging/zabbix/generate.py
           git diff --exit-code --stat -- packaging/zabbix
+      - name: Aucun texte sans traduction (français, anglais, espagnol)
+        run: |
+          npm install --silent --no-audit --no-fund --prefix "$RUNNER_TEMP/js" acorn@8 acorn-walk@8
+          NODE_PATH="$RUNNER_TEMP/js/node_modules" python3 packaging/i18n/check.py
       - name: Scripts shell
         run: bash -n packaging/scripts/install-agent.sh && bash -n packaging/tests/agent-linux.sh && for f in packaging/debian/*/*; do sh -n "$f"; done
 

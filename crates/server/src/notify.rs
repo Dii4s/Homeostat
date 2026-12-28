@@ -5,7 +5,8 @@ use crate::contacts::{self, Level, Notice};
 use crate::state::AppState;
 use serde_json::{json, Value};
 
-fn post(st: &AppState, body: Value) {
+fn post(st: &AppState, mut body: Value) {
+    st.language.json(&mut body);
     let http = st.http.clone();
     let url = st.cfg.notify.webhook_url.clone();
     tokio::spawn(async move {

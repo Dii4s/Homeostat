@@ -961,11 +961,28 @@ l'arrête, et la CI vérifie que les fichiers correspondent.
 
 Le menu et les boutons suivent les droits du compte (5.5) ; l'API les vérifie de son côté.
 
+**Langue** (section Système du menu, droit de modification sur Paramètres) : français, anglais ou espagnol, pour toute
+l'application et tous les comptes, sans redémarrage. Les pages ouvertes ailleurs suivent en une quinzaine de secondes.
+
 Barre du haut : **recherche globale** (`Ctrl K`) dans les hosts, les paquets et les tâches, et bascule
 clair / sombre (choix gardé dans le navigateur, thème du système par défaut).
 
 Les polices (Inter, JetBrains Mono) et les icônes (Lucide) sont embarquées : l'interface ne contacte
 aucun site tiers. Licences : `crates/server/ui/LICENCES-TIERCES.txt`.
+
+### 10.1 bis Langues
+
+* Le texte français du code sert de clé. Les traductions sont dans `crates/server/lang/en.json` et `es.json` :
+  `ui` (interface), `server` (messages du serveur et des agents), `scripts` (installation). Sans traduction, le
+  français s'affiche.
+* **Interface** : tout texte passe par `` T`…` `` ou `T('…')` (`ui/i18n.js`). Dans la clé, `{0}` est une valeur et
+  `<1>…</1>` une balise de la phrase. Nombres accordés : `plural(n, 'tâche')`, ou `many(n) ? … : …`.
+* **Serveur** : les messages restent en français dans le code et en base. Ils sont traduits en sortant (`src/i18n.rs`) :
+  réponses de l'API, contacts, webhook. Ce qui est déjà enregistré suit donc aussi un changement de langue.
+* **Restent en français** : le journal d'une tâche, écrit par l'agent, les commandes `homeostat-server` et
+  `homeostat-agent`, et le journal technique. Liste : `packaging/i18n/untranslated.txt`.
+* **CI** : `packaging/i18n/check.py` échoue si un texte n'a pas sa traduction, ou si une traduction ne sert plus.
+* **Ajouter une langue** : un fichier dans `crates/server/lang/`, une ligne dans `LANGUAGES` et `CATALOGS` (`src/i18n.rs`).
 
 ### 10.2 API REST
 
@@ -1007,6 +1024,7 @@ Droits : rubrique et niveau (5.5), « L » lecture, « M » modification, sur le
 | POST/DELETE | `/monitoring/token` | admin |
 | GET | `/monitoring/templates/zabbix-{7.0\|8.0}[-en\|-es].yaml` | connecté |
 | GET | `/integrations` (projets GitHub : admin seulement) | paramètres L |
+| PUT | `/settings/language` `{language: fr\|en\|es}` | paramètres M |
 | GET/PUT/POST | `/version` · `/version` `{automatic}` (admin) · `/version/check` | connecté |
 | PUT | `/integrations/github` `{enabled?, token?}` · POST `/integrations/github/test` · POST `/integrations/github/check` | admin |
 | POST | `/integrations/github/projects` `{repo, packages, prereleases}` · PUT/DELETE `…/projects/{id}` · POST `…/projects/{id}/ignore` `{tag}` | admin |

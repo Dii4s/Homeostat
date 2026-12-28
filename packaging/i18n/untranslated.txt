@@ -1,0 +1,125 @@
+#: Textes laissés en français : journal des tâches écrit par l'agent, ligne de commande, erreurs de démarrage,
+#: et morceaux de phrase traduits avec la phrase entière. Un par ligne, retours à la ligne notés \n.
+ERREUR :
+Redémarrage
+Homeostat vérifie avec ce fichier que le partage est monté. À garder.
+{} (déjà en échec avant)
+=== Vérification après redémarrage ===\nMachine revenue et contrôlée en {} min (noyau {}).\nServices en échec : {}
+%d/%m à %H:%M
+Le serveur Homeostat s'est arrêté pendant l'opération : état réel relu dans Portainer.
+ERREUR : {}
+Redéploiement demandé à Portainer (nouvelles images, dépôt Git relu).
+Pas de réponse : {}
+Portainer n'a rien remplacé : déjà à jour.
+Échec : {}.
+Retour aux anciennes images.
+AVERTISSEMENT : en marche, mais le contrôle de santé n'a pas encore répondu.
+--- fin du journal de {} ---\n{}\n---
+{} passe par ce réseau : redéployée à son tour, plus loin.
+{} passe par ce réseau : redéployée aussi, avec ses images actuelles.
+Anciennes images gardées : Portainer ne répond plus.
+Image gardée : encore utilisée par {}.
+Image inutile supprimée.
+Image gardée : {}
+Image gardée sous {}.
+Serveur Homeostat (gestion centralisée des mises à jour)
+compte « {} » introuvable
+mot de passe trop court ({} caractères au moins)
+redémarrage
+redémarrage demandé
+changement de propriétaire
+compte initial
+restauration de la sauvegarde
+web.cert_file requis avec tls = "files"
+web.key_file requis avec tls = "files"
+écoute agents {}
+écoute web {}
+réparation
+mise à jour des conteneurs
+sans erreur
+en échec
+aucun certificat PEM
+clé privée PEM introuvable
+web.trusted_proxies : « {} » n'est ni une IP ni un CIDR
+certificat renouvelé vide
+aucun jeton d'enrôlement (--token)
+connexion à {}
+empreinte de la CA inattendue !\n  attendue : {}\n  reçue    : {}\nConnexion interrompue (possible interception).
+CA absente de la réponse
+la CA renvoyée à l'enrôlement diffère de la CA épinglée
+# Homeostat agent — généré automatiquement\n{}
+Ignoré : {}
+Aucun conteneur à mettre à jour.
+$ (unité {})\n{}
+Reprise de la mise à jour des conteneurs.
+Registre injoignable, mais la nouvelle image est déjà sur la machine.
+Image déjà à jour.
+Ancienne image supprimée.
+Ancienne image gardée : {}
+Ancienne image gardée sous {}
+La nouvelle image ne démarre pas : {}
+Retour à l'ancienne image.
+Image refusée supprimée.
+Image refusée gardée : {}
+{} utilise le réseau de {} : recréé aussi.
+--description=Homeostat : mise à jour
+L'unité {} a continué sans l'agent ; attente de sa fin…
+AVERTISSEMENT : nettoyage (apt-get autoremove) en échec, code {}
+Code de sortie inconnu : bilan établi d'après l'état des paquets.
+Réparation interrompue avant apt-get -f install : reprise de la réparation.
+Autres paquets installés ou mis à jour ({}) : {}
+Paquets supprimés ({}) : {}
+$ dpkg --configure -a (installation précédente inachevée)\n{}
+Aucune mise à jour éligible.
+État dpkg (dpkg --audit) : {}
+cohérent
+Réparation prévue : {} paquet(s) à configurer, {} à réinstaller{}, {} à installer ou mettre à jour, {} à SUPPRIMER{}
+Rien à réparer.
+Réparation terminée : système de paquets cohérent (dpkg --audit vide, apt-get check OK).
+Homeostat : redémarrage après mises à jour
+[WU] téléchargement terminé
+Nettoyage après patch : sans objet sous Windows.
+agent non enrôlé : lancez `homeostat-agent enroll --server … --token … --ca-fingerprint …` (commande fournie par l'interface web, menu Hosts → Ajouter)
+agent déjà enrôlé (utilisez --force pour réenrôler)
+cette machine est déjà enrôlée (hôte {}) et garde son certificat ; pour la réenrôler, utilisez une nouvelle commande (bouton « Réenrôler »)
+enrôlement
+Redémarrage demandé depuis la console.
+Inventaire : {} logiciel(s)/paquet(s), {} mise(s) à jour disponible(s), redémarrage requis : {}\n{}{}{}
+ERREUR : liste des MAJ non rafraîchie : {}
+L'agent s'est arrêté pendant ce job (démarré le {}).
+Résultat (repris après le redémarrage de l'agent) : {} appliquée(s), {} en échec, redémarrage requis : {}
+Paquets incohérents (dpkg --audit) :\n{}
+Redémarrage non lancé : fenêtre de maintenance dépassée — à lancer depuis la console.
+Redémarrage programmé dans 60 secondes.
+Redémarrage requis : à lancer depuis la console.
+État des paquets : cohérent (dpkg --audit).
+État des paquets : INCOHÉRENT — lancez « Réparer » :\n{}
+Résultat : {} conteneur(s) mis à jour, {} en échec
+Patch démarré {} — portée={} redémarrage={} exclusions={} sources={} bannies={}{}
+sélection={}
+ERREUR : {}\nPatch annulé : la liste des mises à jour n'a pas pu être rafraîchie.
+{} mise(s) à jour éligible(s), {} ignorée(s) dont {} bannie(s) et {} retenue(s) sur la machine
+✗ retenue sur la machine (apt-mark hold) : {}
+(sécurité)
+Résultat : {} appliquée(s), {} en échec, redémarrage requis : {}
+Nettoyage : aucun paquet inutile.
+Nettoyage : {} paquet(s) supprimé(s) : {}
+AVERTISSEMENT : nettoyage en échec : {}
+trouvé
+NON TROUVÉ
+AVERTISSEMENT : conteneurs non gérés, Docker inutilisable\n{}
+Conteneurs : {}, dont {} avec une mise à jour disponible
+Redémarrage annulé : le patch a échoué.
+Redémarrage annulé : paquets dans un état incohérent.
+Aucune mise à jour appliquée : pas de redémarrage (à lancer depuis la console si nécessaire).
+Inventaire logiciel et application des mises à jour (Windows Update, winget) — Homeostat
+aucun certificat dans le PEM
+clé privée absente
+== Windows Update : {} mise(s) à jour ==
+ERREUR Windows Update : {}
+Homeostat : redemarrage apres mises a jour
+[… {} octets tronqués …]\n{}
+Français
+absent
+server_url manquant (--server)
+empreinte de CA manquante (--ca-fingerprint)

@@ -28,6 +28,7 @@
         <a href="#/users" data-route="users" data-ico="users" data-area="users">Utilisateurs</a>
         <a href="#/integrations" data-route="integrations" data-area="settings" data-ico="plug">Intégrations</a>
         <a href="#/settings" data-route="settings" data-area="settings" data-ico="settings">Paramètres</a>
+        <label id="lang-box" class="hidden" title="Langue de toute l'application, pour tous les comptes" data-ico="globe">Langue<select id="lang"></select></label>
       </nav>
       <div class="who"><a id="whoami" href="#/account" title="Mon compte : mot de passe et double authentification"></a><button id="logout" class="icon-btn" title="Déconnexion" aria-label="Déconnexion" data-ico="log-out"></button></div>
     </aside>
@@ -69,6 +70,8 @@
 
   <div id="modal-root"></div>
   <div id="toasts" class="toasts" role="status"></div>
+  <script src="lang.js"></script>
+  <script src="i18n.js?v={{v}}"></script>
   <script src="app.js?v={{v}}"></script>
 </body>
 </html>

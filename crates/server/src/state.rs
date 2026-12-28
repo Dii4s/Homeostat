@@ -31,6 +31,7 @@ pub struct AppState {
     pub github_lock: tokio::sync::Mutex<()>,
     pub github_wake: Notify,
     pub release: crate::integrations::release::Checker,
+    pub language: crate::i18n::Language,
     /// Un relevé de Portainer à la fois, et réveil de la tâche qui lance ses jobs.
     pub portainer_lock: tokio::sync::Mutex<()>,
     pub portainer_wake: Notify,
@@ -81,6 +82,7 @@ impl AppState {
             github_lock: Default::default(),
             github_wake: Notify::new(),
             release: Default::default(),
+            language: Default::default(),
             portainer_lock: Default::default(),
             portainer_wake: Notify::new(),
             started_at: chrono::Utc::now(),

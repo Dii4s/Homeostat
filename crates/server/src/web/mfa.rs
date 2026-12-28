@@ -294,7 +294,7 @@ pub async fn login(
     }
     let Some((user, username, method)) = st.tickets.attempt(&req.ticket) else {
         return Err(ApiError(
-            StatusCode::UNAUTHORIZED,
+            StatusCode::GONE,
             "délai dépassé, recommencez la connexion".into(),
         ));
     };

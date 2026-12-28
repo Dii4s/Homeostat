@@ -813,7 +813,11 @@ pub async fn oidc_callback(
         },
         Err(e) => {
             tracing::warn!("OIDC: {e:#}");
-            Redirect::to(&format!("/#/login?error={}", urlencode(&e.to_string()))).into_response()
+            Redirect::to(&format!(
+                "/#/login?error={}",
+                urlencode(&st.language.tr(&format!("{e:#}")))
+            ))
+            .into_response()
         }
     }
 }
