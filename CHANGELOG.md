@@ -3,6 +3,17 @@
 Ce fichier alimente la description des Releases GitHub : une section par version, la plus récente en haut.
 La CI refuse une version sans section.
 
+## À venir
+
+- **Scan perdu** : un inventaire que l'agent n'a pas pu remettre (serveur arrêté, redémarrage simultané) repart dès que le contact revient, au lieu d'attendre l'intervalle suivant, parfois le lendemain. Après un démarrage, « Redémarrage requis » et la durée de marche se corrigent donc en quelques minutes. Si les dépôts ne répondaient pas encore, la recherche est refaite plusieurs fois.
+- La fiche d'un host signale un **inventaire en retard** par rapport au rythme prévu.
+- **Zabbix, sécurité** : l'adresse d'exemple du modèle menait vers un vrai domaine, qui aurait pu recevoir le jeton de supervision. Elle est remplacée par une adresse qui ne mène nulle part, et une alerte « Adresse Homeostat non réglée » demande de la remplir.
+- « Ajouter un host » prévient quand aucune adresse IP de secours n'est réglée, et explique les erreurs `curl: (6)`, `(7)` et `(28)`.
+- Le logo peut s'afficher depuis une autre page (Homepage, Dashy…). Tout le reste demeure réservé à Homeostat.
+- Journal du conteneur sans codes de couleur, et plus d'erreur `closed pool` à l'arrêt.
+
+**Mise à niveau** : mettre à jour le serveur **et les agents**, à la main : la correction des scans perdus est dans l'agent. Un ancien agent continue de fonctionner. Réimporter le modèle Zabbix : une macro déjà remplie sur le host garde sa valeur. Si le jeton a été créé avant que l'adresse soit réglée dans Zabbix, le remplacer par précaution.
+
 ## 0.3.9
 
 - **Agent arm64** : Raspberry Pi et autres Debian 64 bits. La commande d'installation choisit toute seule entre amd64 et arm64, et « Ajouter un host » montre les architectures disponibles. Si le serveur n'a pas l'agent de la machine, l'installation le dit clairement.

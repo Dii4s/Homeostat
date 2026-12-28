@@ -491,6 +491,7 @@ async fn run(cfg: Config, cfg_path: PathBuf) -> anyhow::Result<bool> {
             again = true;
         }
     }
+    st.stop_background().await;
     st.db.close().await;
     Ok(again)
 }

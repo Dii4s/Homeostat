@@ -16,16 +16,22 @@ use serde_json::{json, Value};
 
 const TOKEN_KEY: &str = "monitoring_token";
 
-/// Un fichier par version de Zabbix : le format d'export y est propre.
-const TEMPLATES: [(&str, &str); 2] = [
-    (
-        "zabbix-7.0.yaml",
-        include_str!("../../../packaging/zabbix/homeostat-zabbix-7.0.yaml"),
-    ),
-    (
-        "zabbix-8.0.yaml",
-        include_str!("../../../packaging/zabbix/homeostat-zabbix-8.0.yaml"),
-    ),
+macro_rules! template {
+    ($name:literal) => {
+        (
+            $name,
+            include_str!(concat!("../../../packaging/zabbix/homeostat-", $name)),
+        )
+    };
+}
+/// Un fichier par version de Zabbix, dont le format d'export est propre, et par langue.
+const TEMPLATES: [(&str, &str); 6] = [
+    template!("zabbix-7.0.yaml"),
+    template!("zabbix-7.0-en.yaml"),
+    template!("zabbix-7.0-es.yaml"),
+    template!("zabbix-8.0.yaml"),
+    template!("zabbix-8.0-en.yaml"),
+    template!("zabbix-8.0-es.yaml"),
 ];
 
 pub async fn enabled(st: &AppState) -> sqlx::Result<bool> {

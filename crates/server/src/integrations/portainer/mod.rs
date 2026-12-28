@@ -470,7 +470,7 @@ pub struct TestInput {
 
 /// Adresse sans `/` final ni `/api`.
 fn clean_url(url: &str) -> ApiResult<String> {
-    let bad = || ApiError::bad("adresse invalide (https://portainer.exemple.lan:9443)");
+    let bad = || ApiError::bad("adresse invalide (https://portainer.example.lan:9443)");
     let u = reqwest::Url::parse(url.trim()).map_err(|_| bad())?;
     if !matches!(u.scheme(), "http" | "https")
         || u.host_str().is_none()

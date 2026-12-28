@@ -362,6 +362,8 @@ pub fn init_logging(paths: &Paths, level: &str, stdout: bool) -> Option<WorkerGu
             .ok()
     });
     let reg = tracing_subscriber::registry().with(filter);
+    // Couleurs dans un terminal seulement, pas dans le journal de systemd.
+    let color = std::io::IsTerminal::is_terminal(&std::io::stdout());
     match file {
         Some(f) => {
             let (nb, guard) = tracing_appender::non_blocking(f);
@@ -371,7 +373,7 @@ pub fn init_logging(paths: &Paths, level: &str, stdout: bool) -> Option<WorkerGu
                 .with_writer(nb);
             if stdout {
                 reg.with(file_layer)
-                    .with(fmt::layer().with_target(false))
+                    .with(fmt::layer().with_target(false).with_ansi(color))
                     .init();
             } else {
                 reg.with(file_layer).init();
@@ -379,7 +381,8 @@ pub fn init_logging(paths: &Paths, level: &str, stdout: bool) -> Option<WorkerGu
             Some(guard)
         }
         None => {
-            reg.with(fmt::layer().with_target(false)).init();
+            reg.with(fmt::layer().with_target(false).with_ansi(color))
+                .init();
             None
         }
     }

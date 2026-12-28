@@ -51,7 +51,7 @@ Homeostat centralise l'**inventaire logiciel** et l'**application des mises à j
 | Déploiement | Image Docker **ou** paquet `.deb` natif qui crée le service automatiquement |
 | Journaux | stdout + fichiers à rotation quotidienne (serveur et agents), audit en base, sortie complète de chaque job |
 | Notifications | E-mail (SMTP), Discord, Telegram, ntfy, Gotify et webhook JSON (Slack, Mattermost, Teams Workflows, n8n…), avec choix des événements par contact |
-| Supervision | Modèles **Zabbix** 7.0 LTS et 8.0, pour un serveur natif ou en conteneur |
+| Supervision | Modèles **Zabbix** 7.0 LTS et 8.0, en trois langues, pour un serveur natif ou en conteneur |
 | Intégrations | **GitHub** : versions publiées et pas encore dans apt, signalées sans rien installer. **Portainer** : mise à jour des stacks qu'il a déployées depuis Git |
 
 **Ce que Homeostat n'est pas** : un miroir de paquets (les agents téléchargent depuis leurs
@@ -163,7 +163,7 @@ homeostat/
 │   ├── debian/                   # unités systemd + scripts mainteneur (postinst…)
 │   ├── scripts/                  # install-agent.sh / install-agent.ps1 (servis par le serveur)
 │   ├── tests/                    # essais réels de l'agent sous Windows et sous Linux (CI)
-│   ├── zabbix/                   # modèles 7.0 et 8.0, produits par generate.py
+│   ├── zabbix/                   # modèles 7.0 et 8.0 en fr/en/es, produits par generate.py
 │   ├── build-agents.sh           # agents de toutes les architectures (aussi pour le Dockerfile)
 │   └── build-release.sh          # construit dist/ (debs + agents)
 ├── Dockerfile, docker-compose.yml
@@ -924,8 +924,17 @@ chaque host Homeostat est découvert et suivi (en ligne, MAJ, sécurité, conten
 dernier patch, Docker). Avec la sauvegarde automatique, la réponse contient `backup` (`enabled`, `failed`, `last_ok`). Après un démarrage du serveur, chaque host garde son état d'avant l'arrêt pendant
 `offline_after_secs`, le temps que les agents rappellent. Remplacer ou révoquer le jeton coupe l'accès tout de suite.
 
-Modifier un modèle : éditer `packaging/zabbix/generate.py`, puis le lancer (`python3-yaml`) ; il écrit les deux
-fichiers, embarqués dans le serveur.
+Tant que `{$HOMEOSTAT.URL}` garde sa valeur d'origine (`https://homeostat.invalid:7272`, un domaine réservé qui ne mène
+nulle part), une alerte « Adresse Homeostat non réglée » le dit. Le modèle ne vérifie pas le certificat, celui d'origine
+étant auto-signé. S'il est public : dans le modèle, élément « État du parc (brut) », cocher **SSL verify peer** et
+**SSL verify host** ; à refaire après chaque import du modèle.
+
+Les modèles existent en français, anglais et espagnol. Identifiants, clés, macros et noms techniques sont les mêmes :
+importer une autre langue par-dessus change les textes et garde l'historique.
+
+Modifier un modèle : éditer `packaging/zabbix/generate.py` (textes français) et `lang.json` (traductions), puis lancer
+`generate.py` (`python3-yaml`) ; il écrit les six fichiers, embarqués dans le serveur. Un texte sans traduction
+l'arrête, et la CI vérifie que les fichiers correspondent.
 
 ---
 
@@ -994,7 +1003,7 @@ Droits : rubrique et niveau (5.5), « L » lecture, « M » modification, sur le
 | GET/POST | `/contacts` · PUT/DELETE `/contacts/{id}` · POST `/contacts/test` | paramètres L · M |
 | GET | `/monitoring` (état du parc) | jeton Zabbix |
 | POST/DELETE | `/monitoring/token` | admin |
-| GET | `/monitoring/templates/{zabbix-7.0.yaml\|zabbix-8.0.yaml}` | connecté |
+| GET | `/monitoring/templates/zabbix-{7.0\|8.0}[-en\|-es].yaml` | connecté |
 | GET | `/integrations` (projets GitHub : admin seulement) | paramètres L |
 | PUT | `/integrations/github` `{enabled?, token?}` · POST `/integrations/github/test` · POST `/integrations/github/check` | admin |
 | POST | `/integrations/github/projects` `{repo, packages, prereleases}` · PUT/DELETE `…/projects/{id}` · POST `…/projects/{id}/ignore` `{tag}` | admin |

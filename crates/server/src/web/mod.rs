@@ -197,7 +197,7 @@ pub fn router(st: Shared) -> Router {
             header::HeaderName::from_static("cross-origin-opener-policy"),
             HeaderValue::from_static("same-origin"),
         ))
-        .layer(SetResponseHeaderLayer::overriding(
+        .layer(SetResponseHeaderLayer::if_not_present(
             header::HeaderName::from_static("cross-origin-resource-policy"),
             HeaderValue::from_static("same-origin"),
         ))
@@ -229,14 +229,22 @@ async fn static_handler(uri: Uri) -> Response {
             } else {
                 f.data
             };
-            (
+            let mut r = (
                 [
                     (header::CONTENT_TYPE, mime.as_ref().to_string()),
                     (header::CACHE_CONTROL, cache.to_string()),
                 ],
                 data,
             )
-                .into_response()
+                .into_response();
+            // Le logo, et lui seul, s'affiche depuis une autre page (Homepage, Dashy…).
+            if path == "favicon.svg" {
+                r.headers_mut().insert(
+                    header::HeaderName::from_static("cross-origin-resource-policy"),
+                    HeaderValue::from_static("cross-origin"),
+                );
+            }
+            r
         }
         None => (StatusCode::NOT_FOUND, "not found").into_response(),
     }

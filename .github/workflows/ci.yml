@@ -36,6 +36,11 @@ jobs:
         run: cargo clippy -p homeostat-agent --target x86_64-pc-windows-gnu --locked -- -D warnings -A clippy::too_many_arguments
       - name: Version décrite dans CHANGELOG.md
         run: sh packaging/release-notes.sh "$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+      - name: Modèles Zabbix à jour et traduits
+        run: |
+          sudo apt-get install -y python3-yaml
+          /usr/bin/python3 packaging/zabbix/generate.py
+          git diff --exit-code --stat -- packaging/zabbix
       - name: Scripts shell
         run: bash -n packaging/scripts/install-agent.sh && bash -n packaging/tests/agent-linux.sh && for f in packaging/debian/*/*; do sh -n "$f"; done
 

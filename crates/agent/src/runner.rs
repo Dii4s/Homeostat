@@ -25,6 +25,10 @@ pub struct Agent {
     scan_interval: AtomicU32,
     /// Signale un nouvel intervalle à la boucle des scans.
     interval_changed: tokio::sync::Notify,
+    /// Le serveur répond de nouveau après une coupure : un scan non remis peut repartir.
+    contact_back: tokio::sync::Notify,
+    /// Un inventaire n'a pas pu être remis hors de la boucle des scans (après un patch).
+    scan_due: tokio::sync::Notify,
     /// Le serveur demande de suivre les conteneurs de cette machine.
     docker: AtomicBool,
     docker_cache: DockerCache,
@@ -32,6 +36,25 @@ pub struct Agent {
     last_renewal: std::sync::Mutex<Option<std::time::Instant>>,
     /// Jobs reçus dont le résultat n'est pas encore envoyé.
     jobs: std::sync::Mutex<BTreeSet<i64>>,
+}
+
+/// Ce qui a manqué à un scan périodique.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Missed {
+    /// Inventaire non remis au serveur.
+    Report,
+    /// Inventaire remis, mais dépôts ou Windows Update injoignables (réseau pas encore prêt).
+    Updates,
+}
+
+/// Délai avant de refaire un scan raté, sans attendre l'intervalle (jusqu'à 7 jours). `failures` :
+/// échecs de suite. Un dépôt en panne n'est redemandé que quelques fois.
+fn retry_in(missed: Missed, failures: u32) -> Option<Duration> {
+    let mins = 1u64 << failures.saturating_sub(1).min(5);
+    match missed {
+        Missed::Report => Some(Duration::from_secs(60 * mins.min(30))),
+        Missed::Updates => (failures <= 4).then(|| Duration::from_secs(60 * mins)),
+    }
 }
 
 impl Agent {
@@ -54,6 +77,8 @@ impl Agent {
             work: Mutex::new(()),
             scan_interval: AtomicU32::new(interval),
             interval_changed: Default::default(),
+            contact_back: Default::default(),
+            scan_due: Default::default(),
             docker: AtomicBool::new(known.is_some_and(|s| s.docker)),
             docker_cache: Default::default(),
             last_renewal: std::sync::Mutex::new(None),
@@ -123,18 +148,31 @@ impl Agent {
         let me = self.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(20)).await;
+            let mut failures = 0;
             loop {
                 let start = tokio::time::Instant::now();
-                if let Err(e) = me.scan_and_report(true, false).await {
-                    tracing::warn!("scan périodique: {e:#}");
+                let missed = match me.scan_and_report(true, false).await {
+                    Ok(inv) => inv.update_error.map(|_| Missed::Updates),
+                    Err(e) => {
+                        tracing::warn!("scan périodique: {e:#}");
+                        Some(Missed::Report)
+                    }
+                };
+                failures = if missed.is_some() { failures + 1 } else { 0 };
+                let retry = missed.and_then(|m| retry_in(m, failures));
+                if let Some(d) = retry {
+                    tracing::info!("nouveau scan dans {} min au plus", d.as_secs() / 60);
                 }
                 // Un intervalle raccourci compte depuis le dernier scan.
                 loop {
                     let mins = me.scan_interval.load(Ordering::Relaxed).max(5);
-                    let next = start + Duration::from_secs(mins as u64 * 60);
+                    let wait = Duration::from_secs(mins as u64 * 60);
+                    let next = start + retry.map_or(wait, |r| r.min(wait));
                     tokio::select! {
                         _ = tokio::time::sleep_until(next) => break,
                         _ = me.interval_changed.notified() => {}
+                        _ = me.scan_due.notified() => break,
+                        _ = me.contact_back.notified(), if missed == Some(Missed::Report) => break,
                     }
                 }
             }
@@ -145,6 +183,7 @@ impl Agent {
         // Premier contact, ou retour après une coupure : réponse immédiate, pour avoir
         // tout de suite les réglages (adresses de secours comprises).
         let mut wait = 0;
+        let mut lost = false;
         loop {
             let known: Vec<i64> = self.jobs.lock().unwrap().iter().copied().collect();
             if let Some(first) = self.servers.first_to_check() {
@@ -158,8 +197,13 @@ impl Agent {
             }
             let base = self.servers.current();
             let polled = self.api().poll(&base, wait, &known).await;
-            if polled.is_err() {
-                wait = 0;
+            match &polled {
+                Err(_) => {
+                    wait = 0;
+                    lost = true;
+                }
+                Ok(_) if std::mem::take(&mut lost) => self.contact_back.notify_one(),
+                Ok(_) => {}
             }
             match polled {
                 Ok(resp) => {
@@ -421,6 +465,7 @@ impl Agent {
         ) {
             if let Err(e) = self.scan_and_report(false, false).await {
                 tracing::warn!("inventaire post-patch: {e:#}");
+                self.scan_due.notify_one();
             }
         }
         if reboot_after {
@@ -565,6 +610,7 @@ impl Agent {
         crate::clear_job_files(&self.paths, m.id);
         if let Err(e) = self.scan_and_report(false, false).await {
             tracing::warn!("inventaire après interruption: {e:#}");
+            self.scan_due.notify_one();
         }
     }
 
@@ -951,6 +997,22 @@ fn select_updates(
         }
     }
     (eligible, banned)
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+
+    /// Scan perdu pendant un redémarrage du serveur : refait en minutes, pas le lendemain.
+    #[test]
+    fn a_missed_scan_is_retried_soon() {
+        let mins = |m, n| retry_in(m, n).map(|d| d.as_secs() / 60);
+        let report: Vec<_> = (1..=7).map(|n| mins(Missed::Report, n)).collect();
+        assert_eq!(report, [1, 2, 4, 8, 16, 30, 30].map(Some));
+        let updates: Vec<_> = (1..=5).map(|n| mins(Missed::Updates, n)).collect();
+        assert_eq!(updates, [Some(1), Some(2), Some(4), Some(8), None]);
+        assert_eq!(mins(Missed::Report, u32::MAX), Some(30));
+    }
 }
 
 #[cfg(test)]

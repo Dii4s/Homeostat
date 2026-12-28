@@ -14,7 +14,8 @@ use std::time::Duration as StdDuration;
 const SCHEDULE_WINDOW_MIN: i64 = 59;
 
 pub fn spawn(st: Shared) {
-    tokio::spawn(async move {
+    let server = st.clone();
+    server.spawn(async move {
         let mut tick = tokio::time::interval(StdDuration::from_secs(30));
         let mut n: u64 = 0;
         loop {

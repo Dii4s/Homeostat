@@ -713,17 +713,27 @@ async function addMembersModal(g, done) {
 }
 
 // Commande d'installation, puis suivi de l'enrôlement jusqu'au premier inventaire.
+// Un nom, et aucune adresse IP pour le remplacer si la machine ne le résout pas.
+const onlyByName = (e) => { const n = new URL(e.commands[0].server_url).hostname; return e.commands.length === 1 && !/^[\d.]+$|^\[/.test(n) ? n : ''; };
 function enrollView(os, e) {
   const seg = e.commands.length > 1 ? `<div class="field-title">Joindre le serveur par</div><div class="seg" id="via">${e.commands.map((c, i) => {
     const host = c.server_url.replace('https://', '').replace(/:\d+$/, '');
     return `<label><input type="radio" name="via" value="${i}" ${i ? '' : 'checked'}>${esc(host)}</label>`;
   }).join('')}</div><p class="small muted">Prenez l'adresse IP si la machine ne résout pas le nom. L'agent connaît ensuite les deux et passe de l'une à l'autre.</p>` : '';
-  return `${seg}<div id="enroll-cmd"></div><ol class="prog" id="enroll-steps"></ol><div id="enroll-manual"></div>`;
+  const name = onlyByName(e);
+  const alone = name ? `<div class="alert warn">Aucune adresse de secours : la machine doit résoudre le nom <b>${esc(name)}</b>. ${can('settings') ? 'Pour proposer aussi une adresse IP, ajoutez-la dans <a href="#/settings" data-close>Paramètres, Canal agents</a>.' : 'Un administrateur peut ajouter une adresse IP dans Paramètres, Canal agents.'}</div>` : '';
+  return `${seg}${alone}<div id="enroll-cmd"></div><div id="enroll-help"></div><ol class="prog" id="enroll-steps"></ol><div id="enroll-manual"></div>`;
 }
 function drawEnroll(root, os, e, i) {
   const c = e.commands[i], cmd = os === 'windows' ? c.windows : c.debian;
   $('#enroll-cmd', root).innerHTML = `<div class="cmd-head"><span>Sur la machine, ${os === 'windows' ? 'dans PowerShell en administrateur' : 'en root ou avec sudo'}</span>${copyBtn(cmd)}</div>
     <div class="cmd">${esc(cmd)}</div>`;
+  const { hostname, port } = new URL(c.server_url);
+  $('#enroll-help', root).innerHTML = `<details style="margin-top:10px"><summary class="small muted">La commande échoue ?</summary><dl class="dl small" style="margin-top:8px">
+      ${os === 'windows' ? `<dt>Nom introuvable</dt><dd>La machine ne résout pas <span class="mono">${esc(hostname)}</span> : corrigez son DNS, ou prenez l'adresse IP.</dd>
+      <dt>Connexion impossible</dt><dd>Le port ${esc(port)} n'est pas joignable depuis cette machine : ouvrez-le vers <span class="mono">${esc(hostname)}</span>.</dd>`
+    : `<dt class="mono">curl: (6)</dt><dd>La machine ne résout pas <span class="mono">${esc(hostname)}</span> : corrigez son DNS, ou prenez l'adresse IP.</dd>
+      <dt class="mono">curl: (7), (28)</dt><dd>Le port ${esc(port)} n'est pas joignable depuis cette machine : ouvrez-le vers <span class="mono">${esc(hostname)}</span>.</dd>`}</dl></details>`;
   $('#enroll-manual', root).innerHTML = `<details style="margin-top:18px"><summary class="small muted">Installation manuelle</summary>
       <dl class="dl small" style="margin-top:8px">
         <dt>Serveur</dt><dd class="mono">${esc(c.server_url)}</dd>
@@ -832,12 +842,13 @@ function uptime(boot) {
 }
 
 // Tout ce qui demande une action sur ce host.
-function hostProblems(h) {
+function hostProblems(h, late) {
   const v = [];
   if (h.status === 'pending') v.push(todo(false, '<b class="strong">Agent pas encore enrôlé</b>', 'Lancez la commande d\'installation sur la machine.'));
   if (h.last_patch_status === 'failed') v.push(todo(true, `<a class="lk" href="#/jobs/${h.last_patch_id}">Dernier patch en échec</a>`, esc(h.last_patch_error || 'Voir le journal'), ago(h.last_patch_at)));
   if (h.reboot_late) v.push(todo(true, '<b class="strong">Redémarrage non confirmé</b>', `${h.state === 'offline' ? 'La machine n\'est pas revenue' : 'La machine répond, mais n\'a pas redémarré'}${h.reboot_job_id ? ` (<a href="#/jobs/${esc(h.reboot_job_id)}">patch #${esc(h.reboot_job_id)}</a>)` : ''}`, ago(h.reboot_pending_since)));
   if (h.update_error) v.push(todo(true, '<b class="strong">Liste des mises à jour non rafraîchie</b>', `${esc(h.update_error)}<br>La dernière liste connue reste affichée.`, ago(h.update_error_since)));
+  if (late && h.state !== 'offline') v.push(todo(false, '<b class="strong">Inventaire en retard</b>', `Dernier inventaire reçu ${ago(h.last_inventory_at)}, plus que ce que prévoit la politique : mises à jour, redémarrage requis et durée de marche affichés peuvent être dépassés.${canOn(h, 'patches') || canOn(h, 'containers') ? ' <button class="link" data-scan>Scanner maintenant</button>' : ''}`));
   if (h.disk_alerts && h.disk_alerts.length) v.push(todo(false, '<b class="strong">Disque presque plein</b>', `Un patch risque d'échouer faute de place. ${h.disk_alerts.map(esc).join('<br>')}`));
   if (failedUnits(h).length) v.push(todo(false, '<b class="strong">Services en échec</b>', failedUnits(h).map((x) => `<span class="mono">${esc(x)}</span>${canOn(h, 'alerts') ? ` <button class="link" data-unit="${esc(x)}" data-off="1">Ignorer sur ce host</button>` : ''}`).join('<br>')));
   if (h.docker_issue) v.push(todo(false, `<b class="strong">${DOCKER_ISSUE[h.docker_issue]}</b>`, 'La gestion des conteneurs est activée sur ce host, mais l\'agent ne peut pas les suivre. <button class="link" data-go="containers">Voir ce qui manque et la solution</button>'));
@@ -882,7 +893,7 @@ async function pageHost(id) {
   if (!TABS.includes(tab)) tab = 'updates';
   let policyHtml = '', policyNow = null;
   const render = async () => {
-    const [{ host: h, policy, policy_source, next_run }, releases] = await Promise.all([api('GET', `/hosts/${id}`), api('GET', `/releases?host=${id}`)]);
+    const [{ host: h, policy, policy_source, next_run, inventory_late }, releases] = await Promise.all([api('GET', `/hosts/${id}`), api('GET', `/releases?host=${id}`)]);
     // Page quittée pendant le chargement : ne pas recouvrir la suivante.
     if (S.route !== `#/hosts/${id}`) return;
     policyNow = policy;
@@ -909,7 +920,7 @@ async function pageHost(id) {
           ${patch && active ? btn('upgrade', 'play', 'Patcher', 'primary') : ''}</div></div>
       <dl class="panel strip facts"><div><dt>Système</dt><dd>${h.os_name ? esc(h.os_name) : `${osFamily(h.os)}, inventaire non reçu`}</dd></div><div><dt>En marche depuis</dt><dd>${h.state === 'offline' ? 'hors ligne' : uptime(h.boot_time)}</dd></div>
         <div><dt>Adresse IP</dt><dd>${esc(ips.find((x) => !x.includes(':')) || ips[0] || '—')}</dd></div><div><dt>Groupe</dt><dd>${h.group_id ? `<a href="#/groups/${h.group_id}">${groupTag(h.group_name, h.group_color)}</a>` : 'aucun'}</dd></div><div><dt>Dernier contact</dt><dd>${ago(h.last_seen)}</dd></div></dl>
-      ${hostProblems(h)}${releaseNotes(releases)}
+      ${hostProblems(h, inventory_late)}${releaseNotes(releases)}
       <div class="tabs">${tabBtn('updates', 'package', 'Mises à jour', h.pending_updates)}${tabBtn('containers', 'container', 'Conteneurs', (h.docker && !h.docker_issue) || h.container_count ? h.container_count : '')}${tabBtn('system', 'cpu', 'Système')}${tabBtn('network', 'network', 'Réseau')}${tabBtn('packages', 'hard-drive', 'Applications', h.package_count)}${tabBtn('jobs', 'history', 'Patchs')}${tabBtn('policy', 'calendar-clock', 'Politique')}</div>
       <div id="tab" data-tab="${tab}">${kept}</div>`;
     $('.tabs').scrollLeft = scroll;
@@ -920,6 +931,7 @@ async function pageHost(id) {
     main().onclick = (e) => {
       const unit = e.target.closest('[data-unit]');
       if (unit) return void run(() => api('POST', `/hosts/${id}/units`, { unit: unit.dataset.unit, ignored: !!unit.dataset.off }), unit.dataset.off ? 'Ignoré sur ce host, à retrouver dans l\'onglet Système' : 'De nouveau signalé').then(() => { refreshCounts(); render(); });
+      if (e.target.closest('[data-scan]')) return void hostAction(h, 'scan', render);
       const go = e.target.closest('[data-go]'); if (go) { $(`.tabs [data-tab=${go.dataset.go}]`)?.click(); $('.tabs')?.scrollIntoView({ block: 'nearest' }); }
     };
     $$('[data-act]').forEach((b) => (b.onclick = () => hostAction(h, b.dataset.act, render)));
@@ -1932,12 +1944,12 @@ const TOPICS = [['patch_failed', 'Patch en échec', 'système ou conteneurs'], [
 // Champ : [clé, libellé, type, exemple, aide]
 const SECRET = 'password';
 const CONTACT = {
-  email: { name: 'E-mail', icon: 'mail', fields: [['host', 'Serveur SMTP', 'text', 'smtp.exemple.fr'], ['security', 'Chiffrement', 'security'], ['port', 'Port', 'number', '587'], ['username', 'Utilisateur', 'text', 'facultatif'],
-    ['password', 'Mot de passe', SECRET], ['from', 'Expéditeur', 'text', 'homeostat@exemple.fr'], ['to', 'Destinataires', 'text', 'moi@exemple.fr, equipe@exemple.fr']] },
+  email: { name: 'E-mail', icon: 'mail', fields: [['host', 'Serveur SMTP', 'text', 'smtp.example.com'], ['security', 'Chiffrement', 'security'], ['port', 'Port', 'number', '587'], ['username', 'Utilisateur', 'text', 'facultatif'],
+    ['password', 'Mot de passe', SECRET], ['from', 'Expéditeur', 'text', 'homeostat@example.com'], ['to', 'Destinataires', 'text', 'moi@example.com, equipe@example.com']] },
   discord: { name: 'Discord', icon: 'send', fields: [['url', 'URL du webhook', SECRET, 'https://discord.com/api/webhooks/…', 'Paramètres du salon, Intégrations, Webhooks, Copier l\'URL']] },
   telegram: { name: 'Telegram', icon: 'send', fields: [['token', 'Jeton du bot', SECRET, '123456:ABC…', 'Donné par @BotFather'], ['chat_id', 'Identifiant de la conversation', 'text', '-1001234567890', 'Écrivez d\'abord au bot, ou ajoutez-le au groupe']] },
   ntfy: { name: 'ntfy', icon: 'bell', fields: [['url', 'Serveur', 'text', 'https://ntfy.sh'], ['topic', 'Sujet', 'text', 'homeostat-a8f3'], ['token', 'Jeton d\'accès', SECRET, 'facultatif', 'Sur ntfy.sh sans compte, quiconque connaît le sujet lit les messages']] },
-  gotify: { name: 'Gotify', icon: 'bell', fields: [['url', 'Serveur', 'text', 'https://gotify.exemple.fr'], ['token', 'Jeton d\'application', SECRET, '', 'Dans Gotify : Apps, Create application']] },
+  gotify: { name: 'Gotify', icon: 'bell', fields: [['url', 'Serveur', 'text', 'https://gotify.example.com'], ['token', 'Jeton d\'application', SECRET, '', 'Dans Gotify : Apps, Create application']] },
   webhook: { name: 'Webhook', icon: 'network', fields: [['url', 'URL', SECRET, 'https://…', 'Reçoit un POST JSON']] },
 };
 const SMTP_PORT = { starttls: 587, tls: 465, none: 25 };
@@ -2011,7 +2023,7 @@ async function contactsPanel(el) {
 // Intégrations
 // ---------------------------------------------------------------------------
 async function pageIntegrations() {
-  main().innerHTML = `<div class="page-head"><div><h1>Intégrations</h1><div class="sub muted">Services reliés à ce serveur. Une intégration désactivée ne contacte rien.</div></div></div>
+  main().innerHTML = `<div class="page-head"><div><h1>Intégrations</h1><div class="sub muted">Services reliés à ce serveur.</div></div></div>
     <div class="grid half"><div class="panel" id="github"></div><div class="panel" id="zabbix"></div></div><div class="panel flush" id="portainer"></div><div id="gh-projects"></div>`;
   const load = async () => {
     const d = await api('GET', '/integrations');
@@ -2123,7 +2135,7 @@ function githubProject(p, done) {
 }
 
 function zabbixCard(el, z, again) {
-  el.innerHTML = `${integrationHead('Zabbix', z)}<p class="muted" style="margin:0 0 10px">Importez le modèle de votre version, liez « Homeostat natif » ou « Homeostat conteneur » au host du serveur, puis remplissez ses deux macros.</p>
+  el.innerHTML = `${integrationHead('Zabbix', z)}<p class="muted" style="margin:0 0 10px">Importez le modèle de votre version, liez « Homeostat natif » ou « Homeostat conteneur » au host du serveur, puis remplissez ses deux macros. Zabbix lit cette adresse depuis son serveur ou son proxy : le port 7272 doit leur être ouvert.</p>
     <dl class="dl"><dt class="mono small">{$HOMEOSTAT.URL}</dt><dd class="mono small">${esc(z.url.replace(/\/api\/monitoring$/, ''))}</dd>
       <dt class="mono small">{$HOMEOSTAT.TOKEN}</dt><dd>${z.enabled ? 'créé' : 'pas de jeton'}</dd>
       <dt>Dernière lecture</dt><dd>${z.last_read ? ago(z.last_read) : '<span class="muted">aucune depuis le démarrage du serveur</span>'}</dd></dl>
@@ -2177,7 +2189,7 @@ async function portainerForm(p, again) {
   const m = modal(p ? `Configurer ${p.name}` : 'Ajouter un Portainer', `<form id="po-form">
       <label>Nom<input name="name" required maxlength="60" value="${esc(p?.name || '')}"></label>
       <label>Host où il tourne<select name="host" required>${hosts.map((h) => `<option value="${h.id}" ${p?.host_id === h.id ? 'selected' : ''}>${esc(h.name)}</option>`).join('')}</select></label>
-      <label>Adresse<input name="url" required placeholder="https://portainer.exemple.lan:9443" value="${esc(p?.url || '')}"></label>
+      <label>Adresse<input name="url" required placeholder="https://portainer.example.lan:9443" value="${esc(p?.url || '')}"></label>
       <label>Clé API<input name="key" type="password" autocomplete="new-password" placeholder="${p ? 'inchangée si vide' : ''}" ${p ? '' : 'required'}>
         <span class="muted small" style="font-weight:400">Dans Portainer : Mon compte, Jetons d'accès. Elle est chiffrée ici et n'est plus jamais affichée.</span></label>
       <div class="hidden" id="po-env"></div><div class="hidden" id="po-res" role="status" style="margin:14px 0 0"></div></form>`,

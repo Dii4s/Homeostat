@@ -874,8 +874,8 @@ mod tests {
             security: Security::None,
             username: String::new(),
             password: String::new(),
-            from: "h@exemple.fr".into(),
-            to: "a@exemple.fr".into(),
+            from: "h@example.com".into(),
+            to: "a@example.com".into(),
         };
         let e = email(&t, &notice(Level::Good)).await.unwrap_err();
         assert!(e.retry);

@@ -1,0 +1,386 @@
+{
+ "1. Dans Homeostat, Intégrations, Zabbix : créez le jeton de supervision.\n2. Liez ce modèle au host Zabbix de la machine qui héberge Homeostat.\n3. Sur ce host, remplissez les macros {$HOMEOSTAT.URL} et {$HOMEOSTAT.TOKEN}. L'adresse et son port, 7272 par défaut, doivent être joignables depuis le serveur ou le proxy Zabbix.\n4. La machine doit avoir Zabbix agent 2 (état du service systemd).": {
+  "en": "1. In Homeostat, Integrations, Zabbix: create the monitoring token.\n2. Link this template to the Zabbix host of the machine that runs Homeostat.\n3. On that host, fill in the macros {$HOMEOSTAT.URL} and {$HOMEOSTAT.TOKEN}. The address and its port, 7272 by default, must be reachable from the Zabbix server or proxy.\n4. The machine must have Zabbix agent 2 (systemd service status).",
+  "es": "1. En Homeostat, Integraciones, Zabbix: cree el token de supervisión.\n2. Vincule esta plantilla al host Zabbix de la máquina que aloja Homeostat.\n3. En ese host, rellene las macros {$HOMEOSTAT.URL} y {$HOMEOSTAT.TOKEN}. La dirección y su puerto, 7272 por defecto, deben ser accesibles desde el servidor o el proxy Zabbix.\n4. La máquina debe tener Zabbix agent 2 (estado del servicio systemd)."
+ },
+ "1. Dans Homeostat, Intégrations, Zabbix : créez le jeton de supervision.\n2. Liez ce modèle au host Zabbix de la machine qui héberge Homeostat.\n3. Sur ce host, remplissez les macros {$HOMEOSTAT.URL} et {$HOMEOSTAT.TOKEN}. L'adresse et son port, 7272 par défaut, doivent être joignables depuis le serveur ou le proxy Zabbix.\n4. La machine doit avoir Zabbix agent 2, et son utilisateur accès à Docker : « usermod -aG docker zabbix », puis redémarrage de l'agent.": {
+  "en": "1. In Homeostat, Integrations, Zabbix: create the monitoring token.\n2. Link this template to the Zabbix host of the machine that runs Homeostat.\n3. On that host, fill in the macros {$HOMEOSTAT.URL} and {$HOMEOSTAT.TOKEN}. The address and its port, 7272 by default, must be reachable from the Zabbix server or proxy.\n4. The machine must have Zabbix agent 2, and its user access to Docker: \"usermod -aG docker zabbix\", then restart the agent.",
+  "es": "1. En Homeostat, Integraciones, Zabbix: cree el token de supervisión.\n2. Vincule esta plantilla al host Zabbix de la máquina que aloja Homeostat.\n3. En ese host, rellene las macros {$HOMEOSTAT.URL} y {$HOMEOSTAT.TOKEN}. La dirección y su puerto, 7272 por defecto, deben ser accesibles desde el servidor o el proxy Zabbix.\n4. La máquina debe tener Zabbix agent 2, y su usuario acceso a Docker: «usermod -aG docker zabbix», y después reinicie el agente."
+ },
+ "Adresse Homeostat non réglée": {
+  "en": "Homeostat address not set",
+  "es": "Dirección de Homeostat sin configurar"
+ },
+ "Adresse d'Homeostat": {
+  "en": "Homeostat address",
+  "es": "Dirección de Homeostat"
+ },
+ "Adresse de la console, sans / à la fin.": {
+  "en": "Address of the console, without a trailing /.",
+  "es": "Dirección de la consola, sin / al final."
+ },
+ "Alertes critiques ouvertes": {
+  "en": "Open critical alerts",
+  "es": "Alertas críticas abiertas"
+ },
+ "Alertes ouvertes": {
+  "en": "Open alerts",
+  "es": "Alertas abiertas"
+ },
+ "Conteneur (brut)": {
+  "en": "Container (raw)",
+  "es": "Contenedor (en bruto)"
+ },
+ "Conteneurs à mettre à jour": {
+  "en": "Containers to update",
+  "es": "Contenedores por actualizar"
+ },
+ "Disque des données d'Homeostat presque plein": {
+  "en": "Homeostat data disk almost full",
+  "es": "Disco de datos de Homeostat casi lleno"
+ },
+ "Disque des données, espace utilisé": {
+  "en": "Data disk, space used",
+  "es": "Disco de datos, espacio usado"
+ },
+ "Disque des données, maximum (%)": {
+  "en": "Data disk, maximum (%)",
+  "es": "Disco de datos, máximo (%)"
+ },
+ "Docker attendu mais inutilisable": {
+  "en": "Docker expected but unusable",
+  "es": "Docker esperado pero inutilizable"
+ },
+ "Dossier des données": {
+  "en": "Data folder",
+  "es": "Carpeta de datos"
+ },
+ "Dossier des données (data_dir).": {
+  "en": "Data folder (data_dir).",
+  "es": "Carpeta de datos (data_dir)."
+ },
+ "Délai avant d'alerter sur des mises à jour de sécurité en attente.": {
+  "en": "Delay before alerting on pending security updates.",
+  "es": "Plazo antes de alertar sobre actualizaciones de seguridad pendientes."
+ },
+ "Délai avant d'alerter sur un redémarrage requis.": {
+  "en": "Delay before alerting on a required reboot.",
+  "es": "Plazo antes de alertar sobre un reinicio necesario."
+ },
+ "Délai, mises à jour de sécurité": {
+  "en": "Delay, security updates",
+  "es": "Plazo, actualizaciones de seguridad"
+ },
+ "Délai, redémarrage requis": {
+  "en": "Delay, reboot required",
+  "es": "Plazo, reinicio necesario"
+ },
+ "Démarré depuis": {
+  "en": "Uptime",
+  "es": "En marcha desde hace"
+ },
+ "Filtres": {
+  "en": "Filters",
+  "es": "Filtros"
+ },
+ "Homeostat": {
+  "en": "Homeostat",
+  "es": "Homeostat"
+ },
+ "Homeostat : mises à jour en attente": {
+  "en": "Homeostat: pending updates",
+  "es": "Homeostat: actualizaciones pendientes"
+ },
+ "Homeostat : état des hosts": {
+  "en": "Homeostat: host status",
+  "es": "Homeostat: estado de los hosts"
+ },
+ "Homeostat conteneur": {
+  "en": "Homeostat container",
+  "es": "Homeostat contenedor"
+ },
+ "Homeostat natif": {
+  "en": "Homeostat native",
+  "es": "Homeostat nativo"
+ },
+ "Homeostat ne répond pas à Zabbix": {
+  "en": "Homeostat does not answer Zabbix",
+  "es": "Homeostat no responde a Zabbix"
+ },
+ "Hosts": {
+  "en": "Hosts",
+  "es": "Hosts"
+ },
+ "Hosts au disque presque plein": {
+  "en": "Hosts with an almost full disk",
+  "es": "Hosts con el disco casi lleno"
+ },
+ "Hosts en ligne": {
+  "en": "Hosts online",
+  "es": "Hosts en línea"
+ },
+ "Hosts hors ligne": {
+  "en": "Hosts offline",
+  "es": "Hosts sin conexión"
+ },
+ "Hosts suivis par Homeostat": {
+  "en": "Hosts tracked by Homeostat",
+  "es": "Hosts seguidos por Homeostat"
+ },
+ "Hosts à enrôler": {
+  "en": "Hosts to enroll",
+  "es": "Hosts por inscribir"
+ },
+ "Hosts à ignorer": {
+  "en": "Hosts to ignore",
+  "es": "Hosts que ignorar"
+ },
+ "Hosts à redémarrer": {
+  "en": "Hosts to reboot",
+  "es": "Hosts por reiniciar"
+ },
+ "Hosts à suivre": {
+  "en": "Hosts to track",
+  "es": "Hosts que seguir"
+ },
+ "Image du conteneur": {
+  "en": "Container image",
+  "es": "Imagen del contenedor"
+ },
+ "Jeton de supervision": {
+  "en": "Monitoring token",
+  "es": "Token de supervisión"
+ },
+ "Jeton de supervision, créé dans Homeostat, Intégrations, Zabbix.": {
+  "en": "Monitoring token, created in Homeostat, Integrations, Zabbix.",
+  "es": "Token de supervisión, creado en Homeostat, Integraciones, Zabbix."
+ },
+ "La base et les journaux d'Homeostat ne pourront bientôt plus être écrits.": {
+  "en": "Homeostat will soon be unable to write its database and logs.",
+  "es": "Homeostat pronto no podrá escribir su base de datos ni sus registros."
+ },
+ "La fiche du host, onglet Conteneurs, dit ce qui manque et comment y remédier.": {
+  "en": "The host page, Containers tab, says what is missing and how to fix it.",
+  "es": "La ficha del host, pestaña Contenedores, indica qué falta y cómo solucionarlo."
+ },
+ "Le conteneur Homeostat n'est pas en marche": {
+  "en": "The Homeostat container is not running",
+  "es": "El contenedor de Homeostat no está en marcha"
+ },
+ "Le conteneur Homeostat redémarre en boucle": {
+  "en": "The Homeostat container keeps restarting",
+  "es": "El contenedor de Homeostat se reinicia en bucle"
+ },
+ "Le journal complet est dans Homeostat, sur la fiche du host.": {
+  "en": "The full log is in Homeostat, on the host page.",
+  "es": "El registro completo está en Homeostat, en la ficha del host."
+ },
+ "Le service Homeostat est arrêté": {
+  "en": "The Homeostat service is stopped",
+  "es": "El servicio Homeostat está detenido"
+ },
+ "Lu par le serveur ou le proxy Zabbix, avec le jeton créé dans Homeostat, Intégrations. Le certificat n'est pas vérifié, Homeostat étant livré avec un certificat auto-signé : s'il est public, cochez « SSL verify peer » et « SSL verify host » ici, et de nouveau après chaque import du modèle.": {
+  "en": "Read by the Zabbix server or proxy, with the token created in Homeostat, Integrations. The certificate is not verified, because Homeostat ships with a self-signed one: if yours is public, tick \"SSL verify peer\" and \"SSL verify host\" here, and again after each import of the template.",
+  "es": "Leído por el servidor o el proxy Zabbix, con el token creado en Homeostat, Integraciones. El certificado no se verifica, porque Homeostat viene con uno autofirmado: si el suyo es público, marque «SSL verify peer» y «SSL verify host» aquí, y de nuevo después de cada importación de la plantilla."
+ },
+ "Machine": {
+  "en": "Machine",
+  "es": "Máquina"
+ },
+ "Machine éteinte, réseau coupé ou agent arrêté.": {
+  "en": "Machine off, network down or agent stopped.",
+  "es": "Máquina apagada, red cortada o agente detenido."
+ },
+ "Mise en place": {
+  "en": "Setup",
+  "es": "Puesta en marcha"
+ },
+ "Mises à jour de sécurité en attente": {
+  "en": "Pending security updates",
+  "es": "Actualizaciones de seguridad pendientes"
+ },
+ "Mises à jour en attente": {
+  "en": "Pending updates",
+  "es": "Actualizaciones pendientes"
+ },
+ "Mémoire utilisée": {
+  "en": "Memory used",
+  "es": "Memoria usada"
+ },
+ "Nom du conteneur": {
+  "en": "Container name",
+  "es": "Nombre del contenedor"
+ },
+ "Nom du conteneur (container_name).": {
+  "en": "Name of the container (container_name).",
+  "es": "Nombre del contenedor (container_name)."
+ },
+ "Noms des hosts à ignorer (expression régulière).": {
+  "en": "Names of the hosts to ignore (regular expression).",
+  "es": "Nombres de los hosts que ignorar (expresión regular)."
+ },
+ "Noms des hosts à suivre (expression régulière).": {
+  "en": "Names of the hosts to track (regular expression).",
+  "es": "Nombres de los hosts que seguir (expresión regular)."
+ },
+ "Non": {
+  "en": "No",
+  "es": "No"
+ },
+ "Occupation du disque des données à partir de laquelle alerter, en %.": {
+  "en": "Data disk usage from which to alert, in %.",
+  "es": "Ocupación del disco de datos a partir de la cual alertar, en %."
+ },
+ "Opérations en cours": {
+  "en": "Tasks running",
+  "es": "Tareas en curso"
+ },
+ "Opérations en file": {
+  "en": "Tasks queued",
+  "es": "Tareas en cola"
+ },
+ "Opérations en échec en 24 h": {
+  "en": "Tasks failed in 24 h",
+  "es": "Tareas fallidas en 24 h"
+ },
+ "Opérations réussies en 24 h": {
+  "en": "Tasks succeeded in 24 h",
+  "es": "Tareas correctas en 24 h"
+ },
+ "Oui": {
+  "en": "Yes",
+  "es": "Sí"
+ },
+ "Oui / non": {
+  "en": "Yes / no",
+  "es": "Sí / no"
+ },
+ "Processeur utilisé": {
+  "en": "CPU used",
+  "es": "CPU usada"
+ },
+ "Redémarrages du conteneur": {
+  "en": "Container restarts",
+  "es": "Reinicios del contenedor"
+ },
+ "Ressources du conteneur (brut)": {
+  "en": "Container resources (raw)",
+  "es": "Recursos del contenedor (en bruto)"
+ },
+ "Rien reçu depuis 5 minutes. Service arrêté, adresse {$HOMEOSTAT.URL} fausse, ou jeton {$HOMEOSTAT.TOKEN} remplacé ou révoqué : le détail est sur l'élément « État du parc (brut) ».": {
+  "en": "Nothing received for 5 minutes. Service stopped, wrong address in {$HOMEOSTAT.URL}, or token {$HOMEOSTAT.TOKEN} replaced or revoked: the item \"Fleet status (raw)\" has the details.",
+  "es": "Nada recibido desde hace 5 minutos. Servicio detenido, dirección {$HOMEOSTAT.URL} incorrecta, o token {$HOMEOSTAT.TOKEN} sustituido o revocado: el detalle está en el elemento «Estado del parque (en bruto)»."
+ },
+ "Serveur Homeostat installé avec le paquet Debian : service, ressources, et état de tout le parc.": {
+  "en": "Homeostat server installed from the Debian package: service, resources, and status of the whole fleet.",
+  "es": "Servidor Homeostat instalado con el paquete Debian: servicio, recursos y estado de todo el parque."
+ },
+ "Serveur Homeostat lancé avec Docker : conteneur, ressources, et état de tout le parc.": {
+  "en": "Homeostat server run with Docker: container, resources, and status of the whole fleet.",
+  "es": "Servidor Homeostat ejecutado con Docker: contenedor, recursos y estado de todo el parque."
+ },
+ "Service systemd": {
+  "en": "systemd service",
+  "es": "Servicio systemd"
+ },
+ "Seuils": {
+  "en": "Thresholds",
+  "es": "Umbrales"
+ },
+ "Sur le host qui porte ce modèle, donnez à la macro {$HOMEOSTAT.URL} l'adresse de la console, et à {$HOMEOSTAT.TOKEN} le jeton créé dans Homeostat, Intégrations.": {
+  "en": "On the host linked to this template, set the macro {$HOMEOSTAT.URL} to the address of the console, and {$HOMEOSTAT.TOKEN} to the token created in Homeostat, Integrations.",
+  "es": "En el host vinculado a esta plantilla, ponga en la macro {$HOMEOSTAT.URL} la dirección de la consola, y en {$HOMEOSTAT.TOKEN} el token creado en Homeostat, Integraciones."
+ },
+ "Un jeu d'éléments et d'alertes par host enrôlé.": {
+  "en": "One set of items and triggers per enrolled host.",
+  "es": "Un conjunto de elementos y alertas por host inscrito."
+ },
+ "Un patch risque d'échouer faute de place.": {
+  "en": "A patch may fail for lack of space.",
+  "es": "Un parche puede fallar por falta de espacio."
+ },
+ "Unité systemd du serveur.": {
+  "en": "systemd unit of the server.",
+  "es": "Unidad systemd del servidor."
+ },
+ "Version d'Homeostat": {
+  "en": "Homeostat version",
+  "es": "Versión de Homeostat"
+ },
+ "Voir « docker logs {$HOMEOSTAT.CONTAINER} » sur la machine.": {
+  "en": "See \"docker logs {$HOMEOSTAT.CONTAINER}\" on the machine.",
+  "es": "Vea «docker logs {$HOMEOSTAT.CONTAINER}» en la máquina."
+ },
+ "Voir « journalctl -u homeostat-server -n 50 » sur la machine.": {
+  "en": "See \"journalctl -u homeostat-server -n 50\" on the machine.",
+  "es": "Vea «journalctl -u homeostat-server -n 50» en la máquina."
+ },
+ "alertes critiques ouvertes": {
+  "en": "open critical alerts",
+  "es": "alertas críticas abiertas"
+ },
+ "alertes ouvertes": {
+  "en": "open alerts",
+  "es": "alertas abiertas"
+ },
+ "conteneurs à mettre à jour": {
+  "en": "containers to update",
+  "es": "contenedores por actualizar"
+ },
+ "dernier patch en échec": {
+  "en": "last patch failed",
+  "es": "último parche fallido"
+ },
+ "disque presque plein": {
+  "en": "disk almost full",
+  "es": "disco casi lleno"
+ },
+ "en ligne": {
+  "en": "online",
+  "es": "en línea"
+ },
+ "mises à jour de sécurité en attente": {
+  "en": "pending security updates",
+  "es": "actualizaciones de seguridad pendientes"
+ },
+ "mises à jour en attente": {
+  "en": "pending updates",
+  "es": "actualizaciones pendientes"
+ },
+ "redémarrage requis": {
+  "en": "reboot required",
+  "es": "reinicio necesario"
+ },
+ "{#NAME} : Docker introuvable ou arrêté": {
+  "en": "{#NAME}: Docker missing or stopped",
+  "es": "{#NAME}: Docker no encontrado o detenido"
+ },
+ "{#NAME} : dernier patch en échec": {
+  "en": "{#NAME}: last patch failed",
+  "es": "{#NAME}: último parche fallido"
+ },
+ "{#NAME} : disque presque plein": {
+  "en": "{#NAME}: disk almost full",
+  "es": "{#NAME}: disco casi lleno"
+ },
+ "{#NAME} : mises à jour de sécurité en attente depuis {$HOMEOSTAT.SECURITY.DELAY}": {
+  "en": "{#NAME}: security updates pending for {$HOMEOSTAT.SECURITY.DELAY}",
+  "es": "{#NAME}: actualizaciones de seguridad pendientes desde hace {$HOMEOSTAT.SECURITY.DELAY}"
+ },
+ "{#NAME} : redémarrage requis depuis {$HOMEOSTAT.REBOOT.DELAY}": {
+  "en": "{#NAME}: reboot required for {$HOMEOSTAT.REBOOT.DELAY}",
+  "es": "{#NAME}: reinicio necesario desde hace {$HOMEOSTAT.REBOOT.DELAY}"
+ },
+ "{#NAME} ne contacte plus Homeostat": {
+  "en": "{#NAME} no longer contacts Homeostat",
+  "es": "{#NAME} ya no contacta con Homeostat"
+ },
+ "État du conteneur": {
+  "en": "Container status",
+  "es": "Estado del contenedor"
+ },
+ "État du parc (brut)": {
+  "en": "Fleet status (raw)",
+  "es": "Estado del parque (en bruto)"
+ }
+}

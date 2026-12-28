@@ -399,10 +399,14 @@ pub async fn get_host(
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
     let h = host_for(&st, &u, &id, Area::Hosts, Right::Read).await?;
-    if u.access.on(Area::Policies, h.group_id) < Right::Read {
-        return Ok(Json(json!({ "host": h, "policy": null })));
-    }
     let eff = policy::effective(&st.db, &h.id, h.group_id).await?;
+    let late =
+        h.status == "active" && inventory_late(h.last_inventory_at.as_deref(), eff.scan_interval);
+    if u.access.on(Area::Policies, h.group_id) < Right::Read {
+        return Ok(Json(
+            json!({ "host": h, "policy": null, "inventory_late": late }),
+        ));
+    }
     let own = policy::get(&st.db, "host", &h.id).await?;
     let inherited_from = if own.is_some() {
         "host"
@@ -417,7 +421,15 @@ pub async fn get_host(
         "policy": eff,
         "policy_source": inherited_from,
         "next_run": next,
+        "inventory_late": late,
     })))
+}
+
+/// Inventaire plus vieux que le rythme prévu, avec de quoi laisser un scan se terminer.
+fn inventory_late(last: Option<&str>, interval: i64) -> bool {
+    let margin = (interval / 4).max(30);
+    last.and_then(db::parse)
+        .is_some_and(|t| t < Utc::now() - Duration::minutes(interval + margin))
 }
 
 /// Champ présent, même à `null` : `Some(None)`. Sans cela, serde confond « retirer du groupe »

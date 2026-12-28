@@ -10,13 +10,13 @@ zabbix_export:
     description: |
       Serveur Homeostat lancé avec Docker : conteneur, ressources, et état de tout le parc.
 
-      1. Dans Homeostat, Paramètres, Zabbix : créez le jeton de supervision.
+      1. Dans Homeostat, Intégrations, Zabbix : créez le jeton de supervision.
       2. Liez ce modèle au host Zabbix de la machine qui héberge Homeostat.
-      3. Sur ce host, remplissez les macros {$HOMEOSTAT.URL} et {$HOMEOSTAT.TOKEN}. L'adresse doit être joignable depuis le serveur ou le proxy Zabbix.
+      3. Sur ce host, remplissez les macros {$HOMEOSTAT.URL} et {$HOMEOSTAT.TOKEN}. L'adresse et son port, 7272 par défaut, doivent être joignables depuis le serveur ou le proxy Zabbix.
       4. La machine doit avoir Zabbix agent 2, et son utilisateur accès à Docker : « usermod -aG docker zabbix », puis redémarrage de l'agent.
     vendor:
       name: Homeostat
-      version: 7.0-1
+      version: 7.0-2
     groups:
     - name: Templates/Applications
     items:
@@ -32,7 +32,7 @@ zabbix_export:
       headers:
       - name: Authorization
         value: Bearer {$HOMEOSTAT.TOKEN}
-      description: Lu par le serveur ou le proxy Zabbix, avec le jeton créé dans Homeostat, Paramètres.
+      description: 'Lu par le serveur ou le proxy Zabbix, avec le jeton créé dans Homeostat, Intégrations. Le certificat n''est pas vérifié, Homeostat étant livré avec un certificat auto-signé : s''il est public, cochez « SSL verify peer » et « SSL verify host » ici, et de nouveau après chaque import du modèle.'
       tags:
       - tag: component
         value: raw
@@ -71,8 +71,16 @@ zabbix_export:
         value: homeostat
       units: uptime
       triggers:
+      - uuid: caefae5a101b4ab3b3bb3671ccef4d5f
+        expression: nodata(/Homeostat conteneur/homeostat.uptime,5m)=1 and "{$HOMEOSTAT.URL}"="https://homeostat.invalid:7272"
+        name: Adresse Homeostat non réglée
+        priority: WARNING
+        description: Sur le host qui porte ce modèle, donnez à la macro {$HOMEOSTAT.URL} l'adresse de la console, et à {$HOMEOSTAT.TOKEN} le jeton créé dans Homeostat, Intégrations.
+        tags:
+        - tag: scope
+          value: notice
       - uuid: 42c6d686aba04ca4b06dd3fe268c636d
-        expression: nodata(/Homeostat conteneur/homeostat.uptime,5m)=1
+        expression: nodata(/Homeostat conteneur/homeostat.uptime,5m)=1 and "{$HOMEOSTAT.URL}"<>"https://homeostat.invalid:7272"
         name: Homeostat ne répond pas à Zabbix
         priority: HIGH
         description: 'Rien reçu depuis 5 minutes. Service arrêté, adresse {$HOMEOSTAT.URL} fausse, ou jeton {$HOMEOSTAT.TOKEN} remplacé ou révoqué : le détail est sur l''élément « État du parc (brut) ».'
@@ -641,11 +649,11 @@ zabbix_export:
       value: homeostat
     macros:
     - macro: '{$HOMEOSTAT.URL}'
-      value: https://homeostat.exemple.fr:7272
+      value: https://homeostat.invalid:7272
       description: Adresse de la console, sans / à la fin.
     - macro: '{$HOMEOSTAT.TOKEN}'
       type: SECRET_TEXT
-      description: Jeton de supervision, créé dans Homeostat, Paramètres, Zabbix.
+      description: Jeton de supervision, créé dans Homeostat, Intégrations, Zabbix.
     - macro: '{$HOMEOSTAT.CONTAINER}'
       value: homeostat
       description: Nom du conteneur (container_name).
@@ -705,13 +713,13 @@ zabbix_export:
     description: |
       Serveur Homeostat installé avec le paquet Debian : service, ressources, et état de tout le parc.
 
-      1. Dans Homeostat, Paramètres, Zabbix : créez le jeton de supervision.
+      1. Dans Homeostat, Intégrations, Zabbix : créez le jeton de supervision.
       2. Liez ce modèle au host Zabbix de la machine qui héberge Homeostat.
-      3. Sur ce host, remplissez les macros {$HOMEOSTAT.URL} et {$HOMEOSTAT.TOKEN}. L'adresse doit être joignable depuis le serveur ou le proxy Zabbix.
+      3. Sur ce host, remplissez les macros {$HOMEOSTAT.URL} et {$HOMEOSTAT.TOKEN}. L'adresse et son port, 7272 par défaut, doivent être joignables depuis le serveur ou le proxy Zabbix.
       4. La machine doit avoir Zabbix agent 2 (état du service systemd).
     vendor:
       name: Homeostat
-      version: 7.0-1
+      version: 7.0-2
     groups:
     - name: Templates/Applications
     items:
@@ -727,7 +735,7 @@ zabbix_export:
       headers:
       - name: Authorization
         value: Bearer {$HOMEOSTAT.TOKEN}
-      description: Lu par le serveur ou le proxy Zabbix, avec le jeton créé dans Homeostat, Paramètres.
+      description: 'Lu par le serveur ou le proxy Zabbix, avec le jeton créé dans Homeostat, Intégrations. Le certificat n''est pas vérifié, Homeostat étant livré avec un certificat auto-signé : s''il est public, cochez « SSL verify peer » et « SSL verify host » ici, et de nouveau après chaque import du modèle.'
       tags:
       - tag: component
         value: raw
@@ -766,8 +774,16 @@ zabbix_export:
         value: homeostat
       units: uptime
       triggers:
+      - uuid: 593802069d0c4c14810a5cdf849ee551
+        expression: nodata(/Homeostat natif/homeostat.uptime,5m)=1 and "{$HOMEOSTAT.URL}"="https://homeostat.invalid:7272"
+        name: Adresse Homeostat non réglée
+        priority: WARNING
+        description: Sur le host qui porte ce modèle, donnez à la macro {$HOMEOSTAT.URL} l'adresse de la console, et à {$HOMEOSTAT.TOKEN} le jeton créé dans Homeostat, Intégrations.
+        tags:
+        - tag: scope
+          value: notice
       - uuid: c178e965605a46f7a9487d4acf10dc74
-        expression: nodata(/Homeostat natif/homeostat.uptime,5m)=1
+        expression: nodata(/Homeostat natif/homeostat.uptime,5m)=1 and "{$HOMEOSTAT.URL}"<>"https://homeostat.invalid:7272"
         name: Homeostat ne répond pas à Zabbix
         priority: HIGH
         description: 'Rien reçu depuis 5 minutes. Service arrêté, adresse {$HOMEOSTAT.URL} fausse, ou jeton {$HOMEOSTAT.TOKEN} remplacé ou révoqué : le détail est sur l''élément « État du parc (brut) ».'
@@ -1273,11 +1289,11 @@ zabbix_export:
       value: homeostat
     macros:
     - macro: '{$HOMEOSTAT.URL}'
-      value: https://homeostat.exemple.fr:7272
+      value: https://homeostat.invalid:7272
       description: Adresse de la console, sans / à la fin.
     - macro: '{$HOMEOSTAT.TOKEN}'
       type: SECRET_TEXT
-      description: Jeton de supervision, créé dans Homeostat, Paramètres, Zabbix.
+      description: Jeton de supervision, créé dans Homeostat, Intégrations, Zabbix.
     - macro: '{$HOMEOSTAT.SERVICE}'
       value: homeostat-server.service
       description: Unité systemd du serveur.

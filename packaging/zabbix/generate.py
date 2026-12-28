@@ -1,16 +1,27 @@
 #!/usr/bin/env python3
-"""Écrit les deux modèles Zabbix (7.0 LTS et 8.0) à partir d'une seule description.
+"""Écrit les modèles Zabbix (7.0 LTS et 8.0, en trois langues) à partir d'une seule description.
 
 Usage : python3 packaging/zabbix/generate.py   (paquet python3-yaml)
+
+Les textes sont écrits ici en français, leurs traductions dans lang.json : un texte non traduit
+arrête la génération. Les identifiants viennent des clés et des libellés français, dans toutes
+les langues : importer le modèle dans une autre langue change ses textes, sans doublon.
 """
 import hashlib
+import json
 import pathlib
+import sys
 
 import yaml
 
 HERE = pathlib.Path(__file__).parent
 URL, TOKEN = "{$HOMEOSTAT.URL}", "{$HOMEOSTAT.TOKEN}"
 STATUS = "homeostat.status"
+# Domaine réservé (RFC 2606) : il ne mène nulle part, donc le jeton non plus.
+UNSET = "https://homeostat.invalid:7272"
+LANGS = ("fr", "en", "es")
+TEXTS = json.loads((HERE / "lang.json").read_text(encoding="utf-8"))
+used, missing = set(), set()
 
 
 def uid(*parts):
@@ -41,8 +52,17 @@ def tags(component, **more):
     ]
 
 
-def build(version):
+def build(version, lang):
     v8 = version == "8.0"
+    colon = " : " if lang == "fr" else ": "
+
+    def tr(text):
+        used.add(text)
+        if lang == "fr" or not text:
+            return text
+        if not TEXTS.get(text, {}).get(lang):
+            missing.add((lang, text))
+        return TEXTS.get(text, {}).get(lang, text)
 
     def template(name, title, intro, setup, own_items, macros):
         def key(k):
@@ -52,17 +72,17 @@ def build(version):
             t = {
                 "uuid": uid(name, "trigger", label),
                 "expression": expression,
-                "name": label,
+                "name": tr(label),
                 "priority": priority,
             }
             if text:
-                t["description"] = text
+                t["description"] = tr(text)
             return t | more | {"tags": [{"tag": "scope", "value": "availability" if priority in ("HIGH", "AVERAGE") else "notice"}]}
 
-        def dependent(k, label, path, master=STATUS, component="homeostat", steps=None, triggers=None, item_tags=None, **more):
+        def dependent(k, label, path, master=STATUS, component="homeostat", steps=None, triggers=None, item_tags=None, before="", **more):
             i = {
                 "uuid": uid(name, "item", k),
-                "name": label,
+                "name": before + tr(label),
                 "type": "DEPENDENT",
                 "key": k,
                 "delay": "0",
@@ -78,12 +98,12 @@ def build(version):
 
         changed = [step("DISCARD_UNCHANGED_HEARTBEAT", "1h")]
         daily = [step("DISCARD_UNCHANGED_HEARTBEAT", "1d")]
-        yes_no = {"valuemap": {"name": "Oui / non"}}
+        yes_no = {"valuemap": {"name": tr("Oui / non")}}
 
         items = [
             {
                 "uuid": uid(name, "item", STATUS),
-                "name": "État du parc (brut)",
+                "name": tr("État du parc (brut)"),
                 "type": "HTTP_AGENT",
                 "key": STATUS,
                 "history": "0",
@@ -92,7 +112,7 @@ def build(version):
                 "timeout": "15s",
                 "url": f"{URL}/api/monitoring",
                 "headers": [{"name": "Authorization", "value": f"Bearer {TOKEN}"}],
-                "description": "Lu par le serveur ou le proxy Zabbix, avec le jeton créé dans Homeostat, Paramètres.",
+                "description": tr("Lu par le serveur ou le proxy Zabbix, avec le jeton créé dans Homeostat, Intégrations. Le certificat n'est pas vérifié, Homeostat étant livré avec un certificat auto-signé : s'il est public, cochez « SSL verify peer » et « SSL verify host » ici, et de nouveau après chaque import du modèle."),
                 "tags": tags("raw"),
             },
             dependent("homeostat.version", "Version d'Homeostat", "$.version", steps=daily, value_type="CHAR", trends="0"),
@@ -100,7 +120,11 @@ def build(version):
                 "homeostat.uptime", "Démarré depuis", "$.uptime", units="uptime",
                 triggers=[
                     trigger(
-                        "Homeostat ne répond pas à Zabbix", f"nodata({key('homeostat.uptime')},5m)=1", "HIGH",
+                        "Adresse Homeostat non réglée", f"nodata({key('homeostat.uptime')},5m)=1 and \"{URL}\"=\"{UNSET}\"", "WARNING",
+                        f"Sur le host qui porte ce modèle, donnez à la macro {URL} l'adresse de la console, et à {TOKEN} le jeton créé dans Homeostat, Intégrations.",
+                    ),
+                    trigger(
+                        "Homeostat ne répond pas à Zabbix", f"nodata({key('homeostat.uptime')},5m)=1 and \"{URL}\"<>\"{UNSET}\"", "HIGH",
                         f"Rien reçu depuis 5 minutes. Service arrêté, adresse {URL} fausse, ou jeton {TOKEN} remplacé ou révoqué : le détail est sur l'élément « État du parc (brut) ».",
                     ),
                 ],
@@ -130,9 +154,9 @@ def build(version):
 
         def proto(field, label, triggers=None, flag=False, **more):
             return dependent(
-                f'homeostat.host.{field}["{{#ID}}"]', f"{{#NAME}} : {label}",
+                f'homeostat.host.{field}["{{#ID}}"]', label,
                 f"$.fleet[?(@.id == '{{#ID}}')].{field}.first()",
-                steps=changed, item_tags=host_tags,
+                steps=changed, item_tags=host_tags, before=f"{{#NAME}}{colon}",
                 **(yes_no if flag else {}), **more,
             ) | ({"trigger_prototypes": triggers} if triggers else {})
 
@@ -146,7 +170,7 @@ def build(version):
 
         rule = {
             "uuid": uid(name, "lld", "homeostat.fleet"),
-            "name": "Hosts suivis par Homeostat",
+            "name": tr("Hosts suivis par Homeostat"),
             "type": "DEPENDENT",
             "key": "homeostat.fleet",
             "delay": "0",
@@ -157,7 +181,7 @@ def build(version):
                     {"macro": "{#NAME}", "value": "{$HOMEOSTAT.HOST.NOT_MATCHES}", "operator": "NOT_MATCHES_REGEX", "formulaid": "B"},
                 ],
             },
-            "description": "Un jeu d'éléments et d'alertes par host enrôlé.",
+            "description": tr("Un jeu d'éléments et d'alertes par host enrôlé."),
             "item_prototypes": [
                 proto("online", "en ligne", flag=True, triggers=[
                     trigger("{#NAME} ne contacte plus Homeostat", last("online", "=0"), "AVERAGE", "Machine éteinte, réseau coupé ou agent arrêté."),
@@ -195,8 +219,8 @@ def build(version):
             del rule["delay"]
 
         fields = [
-            (URL, "https://homeostat.exemple.fr:7272", "Adresse de la console, sans / à la fin.", "Adresse d'Homeostat", "Homeostat", {}),
-            (TOKEN, "", "Jeton de supervision, créé dans Homeostat, Paramètres, Zabbix.", "Jeton de supervision", "Homeostat", {"type": "SECRET_TEXT"}),
+            (URL, UNSET, "Adresse de la console, sans / à la fin.", "Adresse d'Homeostat", "Homeostat", {}),
+            (TOKEN, "", "Jeton de supervision, créé dans Homeostat, Intégrations, Zabbix.", "Jeton de supervision", "Homeostat", {"type": "SECRET_TEXT"}),
             *macros,
             ("{$HOMEOSTAT.SECURITY.DELAY}", "3d", "Délai avant d'alerter sur des mises à jour de sécurité en attente.", "Délai, mises à jour de sécurité", "Seuils", {}),
             ("{$HOMEOSTAT.REBOOT.DELAY}", "7d", "Délai avant d'alerter sur un redémarrage requis.", "Délai, redémarrage requis", "Seuils", {}),
@@ -208,9 +232,9 @@ def build(version):
             m = {"macro": macro, **more}
             if value:
                 m["value"] = value
-            m["description"] = text
+            m["description"] = tr(text)
             if v8:
-                m["config"] = {"type": "TEXT", "priority": str(n + 1), "section_name": section, "label": label, "description": text}
+                m["config"] = {"type": "TEXT", "priority": str(n + 1), "section_name": tr(section), "label": tr(label), "description": tr(text)}
                 if section == "Homeostat":
                     m["config"]["required"] = "YES"
             macro_list.append(m)
@@ -219,7 +243,7 @@ def build(version):
             colors = ["257DE0", "F47230", "0AAC23"]
             return {
                 "uuid": uid(name, "graph", label),
-                "name": label,
+                "name": tr(label),
                 "graph_items": [
                     {"sortorder": str(n), "color": colors[n], "item": {"host": name, "key": k}} if n else {"color": colors[n], "item": {"host": name, "key": k}}
                     for n, k in enumerate(series)
@@ -244,17 +268,18 @@ def build(version):
                 del w["x"]
             return w
 
+        intro, setup = tr(intro), tr(setup)
         t = {
             "uuid": uid(name, "template"),
             "template": name,
-            "name": title,
+            "name": tr(title),
             "description": Text(f"{intro}\n\n{setup}\n"),
         }
         if v8:
             t["wizard_ready"] = "YES"
-            t["readme"] = Text(f"## {title}\n\n{intro}\n\n### Mise en place\n\n{setup}\n")
+            t["readme"] = Text(f"## {tr(title)}\n\n{intro}\n\n### {tr('Mise en place')}\n\n{setup}\n")
         t |= {
-            "vendor": {"name": "Homeostat", "version": f"{version}-1"},
+            "vendor": {"name": "Homeostat", "version": f"{version}-2"},
             "groups": [{"name": "Templates/Applications"}],
             "items": items,
             "discovery_rules": [rule],
@@ -267,14 +292,14 @@ def build(version):
             }],
             "valuemaps": [{
                 "uuid": uid(name, "valuemap", "yes_no"),
-                "name": "Oui / non",
-                "mappings": [{"value": "0", "newvalue": "Non"}, {"value": "1", "newvalue": "Oui"}],
+                "name": tr("Oui / non"),
+                "mappings": [{"value": "0", "newvalue": tr("Non")}, {"value": "1", "newvalue": tr("Oui")}],
             }],
         }
         return t, graphs
 
     def agent_item(name, k, label, **more):
-        return {"uuid": uid(name, "item", k), "name": label, "key": k} | more
+        return {"uuid": uid(name, "item", k), "name": tr(label), "key": k} | more
 
     def native(dependent, trigger, key):
         n = "Homeostat natif"
@@ -311,9 +336,9 @@ def build(version):
         ]
 
     common = (
-        "1. Dans Homeostat, Paramètres, Zabbix : créez le jeton de supervision.\n"
+        "1. Dans Homeostat, Intégrations, Zabbix : créez le jeton de supervision.\n"
         "2. Liez ce modèle au host Zabbix de la machine qui héberge Homeostat.\n"
-        f"3. Sur ce host, remplissez les macros {URL} et {TOKEN}. L'adresse doit être joignable depuis le serveur ou le proxy Zabbix.\n"
+        f"3. Sur ce host, remplissez les macros {URL} et {TOKEN}. L'adresse et son port, 7272 par défaut, doivent être joignables depuis le serveur ou le proxy Zabbix.\n"
     )
     a, ga = template(
         "Homeostat natif", "Homeostat natif",
@@ -341,6 +366,16 @@ def build(version):
     }
 
 
+files = {}
 for v in ("7.0", "8.0"):
-    text = yaml.safe_dump(build(v), sort_keys=False, allow_unicode=True, width=10**6, indent=2)
-    (HERE / f"homeostat-zabbix-{v}.yaml").write_text(text, encoding="utf-8")
+    for lang in LANGS:
+        name = f"homeostat-zabbix-{v}{'' if lang == 'fr' else '-' + lang}.yaml"
+        files[name] = yaml.safe_dump(build(v, lang), sort_keys=False, allow_unicode=True, width=10**6, indent=2)
+for lang, text in sorted(missing):
+    print(f"lang.json : pas de « {lang} » pour : {json.dumps(text, ensure_ascii=False)}", file=sys.stderr)
+for text in sorted(set(TEXTS) - used):
+    print(f"lang.json : texte inutilisé : {json.dumps(text, ensure_ascii=False)}", file=sys.stderr)
+if missing or set(TEXTS) - used:
+    sys.exit(1)
+for name, text in files.items():
+    (HERE / name).write_text(text, encoding="utf-8")

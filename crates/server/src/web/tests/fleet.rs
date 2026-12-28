@@ -265,3 +265,123 @@ async fn own_version() {
         (Some("off"), &Value::Null)
     );
 }
+
+/// Un inventaire plus vieux que le rythme de la politique est signalé, même sans droit sur celle-ci.
+#[tokio::test]
+async fn late_inventory() {
+    let app = App::new("retard").await;
+    app.fleet().await;
+    let g = app.group(json!({"hosts": "read"}), &[]).await;
+    let see = app.user("vue", "custom", &[g]).await;
+    let late = |min: i64| {
+        let (app, see) = (&app, &see);
+        async move {
+            sqlx::query("UPDATE hosts SET last_inventory_at = ? WHERE id = 'a'")
+                .bind(crate::db::fmt(
+                    chrono::Utc::now() - chrono::Duration::minutes(min),
+                ))
+                .execute(&app.st.db)
+                .await
+                .unwrap();
+            let v = app.get(see, "/hosts/a").await.1;
+            assert_eq!(v["policy"], Value::Null);
+            assert_eq!(
+                v["inventory_late"],
+                app.get(&app.admin, "/hosts/a").await.1["inventory_late"]
+            );
+            v["inventory_late"].as_bool().unwrap()
+        }
+    };
+    // Jamais reçu : la fiche le dit déjà autrement.
+    let v = app.get(&app.admin, "/hosts/a").await.1;
+    assert_eq!(v["inventory_late"], false);
+    // Toutes les heures par défaut.
+    assert!(!late(80).await);
+    assert!(late(95).await);
+    let daily = json!({"mode": "instant", "scan_interval": 1440});
+    let r = app
+        .call(Some(&app.admin), "PUT", "/policies/group/1", daily)
+        .await;
+    assert!(r.0 < 300, "{r:?}");
+    assert!(!late(1700).await);
+    assert!(late(1900).await);
+}
+
+/// Seul le logo se lit depuis une autre page.
+#[tokio::test]
+async fn only_the_logo_is_shared() {
+    let app = App::new("logo").await;
+    for (path, want) in [
+        ("/favicon.svg", "cross-origin"),
+        ("/", "same-origin"),
+        ("/app.js", "same-origin"),
+        ("/icons.svg", "same-origin"),
+        ("/api/auth/providers", "same-origin"),
+        ("/api/summary", "same-origin"),
+        ("/favicon.svg/x", "same-origin"),
+    ] {
+        let r = Request::builder().uri(path).body(Body::empty()).unwrap();
+        let r = app.router.clone().oneshot(r).await.unwrap();
+        assert_eq!(r.headers()["cross-origin-resource-policy"], want, "{path}");
+    }
+}
+
+/// Les tâches de fond s'arrêtent avant la base.
+#[tokio::test]
+async fn background_stops_before_the_database() {
+    let app = App::new("arret").await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let hold = tx.clone();
+    app.st.spawn(async move {
+        let _tx = hold;
+        std::future::pending::<()>().await
+    });
+    drop(tx);
+    app.st.stop_background().await;
+    // La tâche est finie : elle a rendu tout ce qu'elle tenait.
+    assert!(rx.recv().await.is_none());
+    // Rien ne démarre plus ensuite.
+    app.st.spawn(async { panic!("tâche lancée après l'arrêt") });
+    tokio::task::yield_now().await;
+}
+
+/// Adresse d'exemple des modèles Zabbix : elle ne doit mener nulle part, sinon le jeton y part.
+#[tokio::test]
+async fn zabbix_templates() {
+    let app = App::new("modeles").await;
+    let get = |f: &str| {
+        let r = Request::builder()
+            .uri(format!("/api/monitoring/templates/{f}"))
+            .header("cookie", &app.admin.cookie)
+            .body(Body::empty())
+            .unwrap();
+        let app = &app;
+        async move {
+            let r = app.router.clone().oneshot(r).await.unwrap();
+            let s = r.status().as_u16();
+            let b = axum::body::to_bytes(r.into_body(), 10 << 20).await.unwrap();
+            (s, String::from_utf8(b.to_vec()).unwrap())
+        }
+    };
+    // Identifiants, clés et noms techniques, dans l'ordre : pareils dans toutes les langues.
+    let ids = |t: &str| {
+        let keep = ["uuid:", "key:", "template:", "macro:"];
+        t.lines()
+            .map(|l| l.trim().trim_start_matches("- ").to_string())
+            .filter(|l| keep.iter().any(|k| l.starts_with(k)))
+            .collect::<Vec<_>>()
+    };
+    for v in ["7.0", "8.0"] {
+        let (s, fr) = get(&format!("zabbix-{v}.yaml")).await;
+        assert_eq!(s, 200);
+        assert!(ids(&fr).len() > 150);
+        for lang in ["", "-en", "-es"] {
+            let (s, t) = get(&format!("zabbix-{v}{lang}.yaml")).await;
+            assert_eq!(s, 200);
+            assert_eq!(ids(&t), ids(&fr), "{v}{lang}");
+            assert!(t.contains("value: https://homeostat.invalid:7272"));
+            assert_eq!(t.contains("Mémoire utilisée"), lang.is_empty());
+        }
+    }
+    assert_eq!(get("zabbix-8.0-de.yaml").await.0, 404);
+}

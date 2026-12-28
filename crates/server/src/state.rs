@@ -46,6 +46,8 @@ pub struct AppState {
     pub restore_lock: tokio::sync::Mutex<()>,
     /// Redémarrage demandé par l'interface (restauration).
     pub restart: Notify,
+    /// Tâches de fond, arrêtées avant la fermeture de la base. `None` : arrêt en cours.
+    background: Mutex<Option<tokio::task::JoinSet<()>>>,
 }
 
 impl AppState {
@@ -87,7 +89,24 @@ impl AppState {
             backup_lock: Default::default(),
             restore_lock: Default::default(),
             restart: Notify::new(),
+            background: Mutex::new(Some(Default::default())),
         }))
+    }
+
+    /// Lance une tâche de fond, arrêtée avec le serveur.
+    pub fn spawn(&self, task: impl std::future::Future<Output = ()> + Send + 'static) {
+        if let Some(set) = self.background.lock().unwrap().as_mut() {
+            while set.try_join_next().is_some() {}
+            set.spawn(task);
+        }
+    }
+
+    /// Arrête les tâches de fond et attend qu'elles aient rendu la base.
+    pub async fn stop_background(&self) {
+        let set = self.background.lock().unwrap().take();
+        if let Some(mut set) = set {
+            set.shutdown().await;
+        }
     }
 }
 

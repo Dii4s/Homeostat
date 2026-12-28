@@ -261,7 +261,8 @@ async fn start(
 
 /// Reprend ce que l'arrêt du serveur a coupé, puis relève chaque Portainer et lance ses jobs.
 pub fn spawn(st: Shared) {
-    tokio::spawn(async move {
+    let server = st.clone();
+    server.spawn(async move {
         let cut: Vec<i64> = sqlx::query_scalar(
             "SELECT id FROM jobs WHERE portainer_id IS NOT NULL AND status = 'running'",
         )
@@ -302,7 +303,8 @@ async fn tick(st: &Shared, read: &mut BTreeMap<i64, Instant>) -> anyhow::Result<
         read.insert(id, Instant::now());
         // Chacun dans sa tâche : un Portainer muet ne retarde ni les autres, ni les jobs.
         let st = st.clone();
-        tokio::spawn(async move {
+        let server = st.clone();
+        server.spawn(async move {
             if let Err(e) = refresh(&st, id, false).await {
                 tracing::error!(portainer = id, "relevé : {e:#}");
             }
@@ -330,7 +332,8 @@ async fn claim(st: &AppState) -> sqlx::Result<Option<i64>> {
 
 fn launch(st: &Shared, id: i64, resumed: bool) {
     let st = st.clone();
-    tokio::spawn(async move {
+    let server = st.clone();
+    server.spawn(async move {
         if let Err(e) = execute(&st, id, resumed).await {
             tracing::error!(job = id, "job Portainer : {e:#}");
             let lost: Result<crate::policy::LostJob, _> =

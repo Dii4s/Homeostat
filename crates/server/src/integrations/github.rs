@@ -668,7 +668,8 @@ enum Which {
 
 /// Tâche à part : GitHub lent ou muet ne retarde pas les patchs.
 pub fn spawn(st: Shared) {
-    tokio::spawn(async move {
+    let server = st.clone();
+    server.spawn(async move {
         loop {
             if let Err(e) = round(&st, Which::Due).await {
                 tracing::error!("intégration GitHub : {e:#}");

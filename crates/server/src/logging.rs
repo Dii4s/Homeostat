@@ -31,7 +31,9 @@ pub fn init(cfg: &LogSection) -> anyhow::Result<Option<WorkerGuard>> {
     };
 
     let registry = tracing_subscriber::registry().with(filter);
-    let stdout = fmt::layer().with_target(false);
+    // Couleurs dans un terminal seulement : `docker logs` garderait les codes tels quels.
+    let color = std::io::IsTerminal::is_terminal(&std::io::stdout());
+    let stdout = fmt::layer().with_target(false).with_ansi(color);
 
     match (file_layer_and_guard, cfg.json) {
         (Some((nb, guard)), true) => {

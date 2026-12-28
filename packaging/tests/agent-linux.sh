@@ -35,10 +35,15 @@ trap finish EXIT
 
 # --- Serveur local ------------------------------------------------------------
 mkdir "$W/data" "$W/log" "$W/agents"
-HOMEOSTAT_CONFIG="$W/absent.toml" HOMEOSTAT_SERVER__DATA_DIR="$W/data" HOMEOSTAT_SERVER__DOWNLOADS_DIR="$W/agents" \
-  HOMEOSTAT_SERVER__PUBLIC_HOST=localhost HOMEOSTAT_SERVER__WEB_LISTEN=127.0.0.1:7272 HOMEOSTAT_WEB__TLS=off \
-  HOMEOSTAT_LOG__DIR="$W/log" "$SERVER" run >"$W/server.txt" 2>&1 &
-SRV_PID=$!
+start_server() {
+  HOMEOSTAT_CONFIG="$W/absent.toml" HOMEOSTAT_SERVER__DATA_DIR="$W/data" HOMEOSTAT_SERVER__DOWNLOADS_DIR="$W/agents" \
+    HOMEOSTAT_SERVER__PUBLIC_HOST=localhost HOMEOSTAT_SERVER__WEB_LISTEN=127.0.0.1:7272 HOMEOSTAT_WEB__TLS=off \
+    HOMEOSTAT_LOG__DIR="$W/log" "$SERVER" run >>"$W/server.txt" 2>&1 &
+  SRV_PID=$!
+  for _ in $(seq 60); do curl -fsS http://127.0.0.1:7272/healthz >/dev/null 2>&1 && return; sleep 1; done
+  fail "le serveur ne démarre pas"
+}
+start_server
 API=http://127.0.0.1:7272/api CSRF=
 api() { # méthode chemin [corps]
   curl -fsS -b "$W/jar" -c "$W/jar" -H "x-csrf-token: $CSRF" -H 'content-type: application/json' -X "$1" "$API$2" ${3:+-d "$3"}
@@ -58,7 +63,6 @@ job() { # corps → identifiant
 seen_since() { [ "$(date -d "$(host .last_seen)" +%s)" -gt "$SINCE" ] && echo oui || echo non; }
 install_agent() { set +e; OUT="$(bash -c "${CMD/sudo bash/bash}" 2>&1)"; CODE=$?; set -e; echo "$OUT" | sed 's/^/  | /'; }
 
-for _ in $(seq 60); do curl -fsS http://127.0.0.1:7272/healthz >/dev/null 2>&1 && break; sleep 1; done
 FIRST="$(cat "$W/data/initial-admin-password")"
 login "$FIRST"
 api POST /me/password "$(jq -n --arg c "$FIRST" '{current:$c,new:"Essai-linux-42-ok"}')" >/dev/null
@@ -109,6 +113,16 @@ is 1.1 "$(dpkg-query -W -f '${Version}' "$PKG")" "version installée"
 step "Redémarrage du service"
 SINCE="$(date +%s)"; systemctl restart homeostat-agent
 wait_for oui 60 "contact après le redémarrage" seen_since
+
+step "Scan non remis : renvoyé dès le retour du serveur"
+newer_inventory() { [ "$(date -d "$(host .last_inventory_at)" +%s)" -gt "$SINCE" ] && echo oui || echo non; }
+lost_scan() { journalctl -u homeostat-agent --since "@$SINCE" --no-pager | grep -q "scan périodique" && echo oui || echo non; }
+kill "$SRV_PID"; wait "$SRV_PID" 2>/dev/null || true
+if grep -q "closed pool" "$W/server.txt"; then fail "erreurs de base à l'arrêt du serveur"; fi
+SINCE="$(date +%s)"; systemctl restart homeostat-agent
+wait_for oui 180 "scan perdu pendant l'arrêt" lost_scan
+start_server
+wait_for oui 150 "inventaire reçu, sans attendre l'intervalle" newer_inventory
 
 step "Même commande relancée par-dessus"
 SINCE="$(date +%s)"; install_agent
