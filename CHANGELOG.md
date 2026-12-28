@@ -15,10 +15,14 @@ La CI refuse une version sans section.
 - **Couleur des groupes** : jaune, turquoise, rose et marron en plus, et une couleur libre (`#FF0000`), avec un aperçu en thème clair et sombre.
 - **Langue** : français, anglais ou espagnol, dans la section Système du menu. Elle vaut pour toute l'application, page de connexion, alertes, notifications et scripts d'installation compris, sans redémarrer le serveur. Le journal d'une tâche reste tel que l'agent l'a écrit.
 - **Zabbix** : le modèle est proposé dans la langue de l'application, avec le choix des autres.
+- **Mettre à jour l'agent** depuis la fiche d'un host, ou pour plusieurs depuis la liste. Un agent plus ancien que le serveur porte la mention « Agent ancien ». Rien n'est automatique.
+  - Le fichier vient du serveur Homeostat ; son empreinte est vérifiée et il est essayé avant de remplacer quoi que ce soit. Une tâche en cours se termine d'abord.
+  - Si le nouvel agent ne joint pas le serveur en deux minutes, l'ancien revient tout seul.
+  - Sur plusieurs hosts, un seul par système passe d'abord. Les autres attendent qu'il réussisse.
 - Le logo peut s'afficher depuis une autre page (Homepage, Dashy…). Tout le reste demeure réservé à Homeostat.
 - Journal du conteneur sans codes de couleur, et plus d'erreur `closed pool` à l'arrêt.
 
-**Mise à niveau** : mettre à jour le serveur **et les agents**, à la main : la correction des scans perdus est dans l'agent. Un ancien agent continue de fonctionner. Réimporter le modèle Zabbix : une macro déjà remplie sur le host garde sa valeur. Si le jeton a été créé avant que l'adresse soit réglée dans Zabbix, le remplacer par précaution.
+**Mise à niveau** : mettre à jour le serveur, puis **les agents, une dernière fois à la main** : la correction des scans perdus est dans l'agent, et le bouton « Mettre à jour l'agent » ne marche qu'à partir d'un agent 0.3.10. Les agents 0.3.9 et antérieurs continuent de fonctionner, mais leur bouton renvoie à la commande d'installation (« Réenrôler »). Sous Debian, `apt install ./homeostat-agent_0.3.10_<architecture>.deb` suffit. Réimporter le modèle Zabbix : une macro déjà remplie sur le host garde sa valeur. Si le jeton a été créé avant que l'adresse soit réglée dans Zabbix, le remplacer par précaution.
 
 ## 0.3.9
 

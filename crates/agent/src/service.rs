@@ -3,9 +3,10 @@
 use crate::config::{AgentConfig, Paths};
 use anyhow::{Context, Result};
 use std::ffi::OsString;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 use windows_service::service::{
-    ServiceAccess, ServiceAction, ServiceActionType, ServiceControl, ServiceControlAccept,
+    Service, ServiceAccess, ServiceAction, ServiceActionType, ServiceControl, ServiceControlAccept,
     ServiceErrorControl, ServiceExitCode, ServiceFailureActions, ServiceFailureResetPeriod,
     ServiceInfo, ServiceStartType, ServiceState, ServiceStatus, ServiceType,
 };
@@ -15,6 +16,13 @@ use windows_service::{define_windows_service, service_dispatcher};
 
 pub const SERVICE_NAME: &str = "HomeostatAgent";
 const DISPLAY_NAME: &str = "Homeostat Agent";
+
+static AS_SERVICE: AtomicBool = AtomicBool::new(false);
+
+/// Ce processus est celui du service.
+pub fn running_as_service() -> bool {
+    AS_SERVICE.load(Ordering::Relaxed)
+}
 
 define_windows_service!(ffi_service_main, service_main);
 
@@ -30,6 +38,7 @@ fn service_main(_args: Vec<OsString>) {
 }
 
 fn run_service() -> Result<()> {
+    AS_SERVICE.store(true, Ordering::Relaxed);
     let paths = Paths::default_for_os();
     let cfg = AgentConfig::load(&paths.config).unwrap_or_default();
     let _guard = crate::init_logging(&paths, &cfg.log_level, false);
@@ -141,6 +150,44 @@ pub fn uninstall() -> Result<()> {
     svc.delete()?;
     println!("Service {SERVICE_NAME} supprimé.");
     Ok(())
+}
+
+fn wait_state(svc: &Service, wanted: ServiceState, limit: Duration) -> Result<()> {
+    let start = Instant::now();
+    loop {
+        let state = svc.query_status()?.current_state;
+        if state == wanted {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            start.elapsed() < limit,
+            "le service {SERVICE_NAME} est resté dans l'état {state:?}"
+        );
+        std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
+fn open_service(access: ServiceAccess) -> Result<Service> {
+    let mgr = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
+    Ok(mgr.open_service(SERVICE_NAME, access | ServiceAccess::QUERY_STATUS)?)
+}
+
+pub fn stop_and_wait(limit: Duration) -> Result<()> {
+    let svc = open_service(ServiceAccess::STOP)?;
+    if svc.query_status()?.current_state != ServiceState::Stopped {
+        // Refusé si le service est déjà en train de s'arrêter : l'attente tranche.
+        let _ = svc.stop();
+    }
+    wait_state(&svc, ServiceState::Stopped, limit)
+}
+
+pub fn start_and_wait(limit: Duration) -> Result<()> {
+    let svc = open_service(ServiceAccess::START)?;
+    if svc.query_status()?.current_state == ServiceState::Stopped {
+        svc.start::<&str>(&[])
+            .context("démarrage du service refusé par Windows")?;
+    }
+    wait_state(&svc, ServiceState::Running, limit)
 }
 
 pub fn start() -> Result<()> {

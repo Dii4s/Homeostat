@@ -158,7 +158,7 @@ const jobPill = (s, progress) => {
   const [c, i, l] = JOB_STATUS[s] || ['', '', s];
   return pill(c, i, l);
 };
-const KIND = { scan: T('Scan'), upgrade: T('Patch'), reboot: T('Redémarrage'), repair: T('Réparation'), containers: T('Conteneurs') };
+const KIND = { scan: T('Scan'), upgrade: T('Patch'), reboot: T('Redémarrage'), repair: T('Réparation'), containers: T('Conteneurs'), agent: T('Mise à jour de l\'agent') };
 const TRIGGER = { manual: T('Manuel'), instant: T('Automatique'), schedule: T('Planifié'), system: T('Système') };
 const MODE = { manual: T('Manuel'), instant: T('Automatique'), scheduled: T('Planifié') };
 const SOURCE = { apt: 'APT', windows_update: T('Windows Update'), winget: 'winget', registry: T('Registre') };
@@ -698,7 +698,7 @@ async function pageHosts() {
     <div id="bulk" class="bulkbar hidden"><b id="bulk-n"></b>
       ${canScan() ? T('<button class="btn small" data-bulk="scan">Scanner</button>') : ''}${can('patches') ? T('<button class="btn small primary" data-bulk="upgrade">Patcher</button>') : ''}
       ${can('containers') ? T('<span id="bulk-ct"><button class="btn small" data-bulk="containers">Mettre à jour les conteneurs</button></span>') : ''}
-      ${can('patches') ? T('<button class="btn small danger" data-bulk="reboot">Redémarrer</button>') : ''}
+      ${can('patches') ? T('<button class="btn small" data-bulk="agent" id="bulk-agent">Mettre à jour l\'agent</button><button class="btn small danger" data-bulk="reboot">Redémarrer</button>') : ''}
       ${can('hosts') ? T('<button class="btn small" id="bulk-group">Changer de groupe</button>') : ''}</div>
     <div class="panel flush"><div class="table-wrap" id="hosts-table"></div></div>`;
   if (params.get('filter')) $('#f-need').value = params.get('filter');
@@ -724,6 +724,7 @@ async function pageHosts() {
         h.reboot_late && pill('err', 'rotate-cw', T('Pas revenue'), T('Redémarrage lancé, machine pas revenue dans le délai')),
         h.disk_alerts && h.disk_alerts.length && pill('warn', 'hard-drive', T('Disque'), h.disk_alerts.join(' ; ')),
         failedUnits(h).length && pill('warn', 'triangle-alert', T('Services'), failedUnits(h).join(', ')),
+        h.agent_old && pill('', 'circle-arrow-up', T('Agent ancien'), agentOldWhy(h)),
         h.docker_issue && pill('warn', 'container', 'Docker', DOCKER_ISSUE[h.docker_issue]),
         h.container_faults && pill('err', 'container', T('Conteneurs'), h.container_faults),
         !h.container_faults && h.last_containers_status === 'failed' && pill(h.broken_containers ? 'err' : 'warn', 'container', T('Conteneurs'), h.last_containers_error || ''),
@@ -740,7 +741,7 @@ async function pageHosts() {
       : `<div class="empty">${filtered ? T('Aucun host ne correspond à ces filtres') : can('hosts') ? T('Aucun host. Ajoutez-en un pour obtenir sa commande d\'installation.') : T('Aucun host visible avec vos droits.')}</div>`;
     $('#hosts-table').scrollTop = top;
     bindRows($('#hosts-table'));
-    const upd = () => { $('#bulk').classList.toggle('hidden', !sel.size); $('#bulk-n').textContent = many(sel.size) ? T`${sel.size} hosts sélectionnés` : T`${sel.size} host sélectionné`; if ($('#bulk-ct')) dockerOnly($('#bulk-ct'), [...sel].map((x) => seen.get(x)).filter(Boolean)); };
+    const upd = () => { $('#bulk').classList.toggle('hidden', !sel.size); $('#bulk-n').textContent = many(sel.size) ? T`${sel.size} hosts sélectionnés` : T`${sel.size} host sélectionné`; if ($('#bulk-agent')) $('#bulk-agent').classList.toggle('hidden', ![...sel].some((x) => seen.get(x)?.agent_old)); if ($('#bulk-ct')) dockerOnly($('#bulk-ct'), [...sel].map((x) => seen.get(x)).filter(Boolean)); };
     $$('.sel').forEach((c) => c.addEventListener('change', () => { c.checked ? sel.add(c.value) : sel.delete(c.value); upd(); }));
     const all = $('#sel-all');
     if (all) all.addEventListener('change', () => { $$('.sel:not(:disabled)').forEach((c) => { c.checked = all.checked; all.checked ? sel.add(c.value) : sel.delete(c.value); }); upd(); });
@@ -751,6 +752,7 @@ async function pageHosts() {
   $('#f-search').addEventListener('input', () => { clearTimeout(deb); deb = setTimeout(render, 250); });
   $$('[data-bulk]').forEach((b) => b.addEventListener('click', async () => {
     const action = b.dataset.bulk;
+    if (action === 'agent') return void agentBulk([...sel].map((x) => seen.get(x)).filter(Boolean), () => { sel.clear(); render(); });
     if (action !== 'scan' && !(await confirmBox(T('Action groupée'), `${{ upgrade: T('Patcher'), reboot: T('Redémarrer'), containers: T('Mettre à jour les conteneurs de') }[action]} ${plural(sel.size, 'host')} ?`, action === 'reboot'))) return;
     const r = await run(() => api('POST', '/hosts/bulk', { host_ids: [...sel], action }));
     bulkToast(r);
@@ -767,6 +769,25 @@ async function pageHosts() {
   await render();
   if (params.get('add') && can('hosts')) addHostModal(render);
   autoRefresh(render, 20000);
+}
+
+const agentOldWhy = (h) => (h.self_update ? T`Agent ${h.agent_version}, plus ancien que le serveur` : T`Agent ${h.agent_version} : à mettre à jour une fois avec la commande d'installation`);
+// Sélection : un host d'essai par système, puis les autres s'il réussit.
+async function agentBulk(hosts, done) {
+  const go = hosts.filter((h) => h.agent_old && h.self_update), hand = hosts.filter((h) => h.agent_old && !h.self_update);
+  const names = (l) => esc(l.map((h) => h.name).join(', '));
+  if (!go.length) return void agentByHand(hand);
+  const text = [T`Mettre à jour l'agent de <b>${names(go)}</b> ?`,
+    go.length > 1 ? T('Un host par système passe d\'abord. Les autres attendent sa réussite, et sont annulés s\'il échoue.') : T('Si le nouvel agent ne joint pas le serveur, l\'ancien revient tout seul.'),
+    hand.length ? T`À faire à la main : ${names(hand)}.` : ''].filter(Boolean).join('<br>');
+  if (!(await confirmBox(T('Mettre à jour l\'agent'), text, false))) return;
+  const r = await run(() => api('POST', '/hosts/bulk', { host_ids: go.map((h) => h.id), action: 'agent' }));
+  bulkToast(r);
+  done();
+}
+function agentByHand(hosts) {
+  modal(T('Mettre à jour l\'agent'), T`<p style="margin-top:0">L'agent de <b>${esc(hosts.map((h) => h.name).join(', '))}</b> est trop ancien pour se mettre à jour depuis cette page.</p>
+    <p>Une seule fois : ouvrez la fiche du host, <b>Réenrôler</b>, et lancez la commande affichée sur la machine. Le bouton suffira ensuite.</p>`, { foot: T('<button class="btn primary" data-close>Fermer</button>') });
 }
 
 // Ce que le changement de groupe entraîne : le mode de mise à jour suit le groupe.
@@ -1012,8 +1033,9 @@ async function pageHost(id) {
           ${active && h.last_inventory_at && seen.updates ? (h.pending_updates ? pill(h.security_updates ? 'err' : 'warn', h.security_updates ? 'shield-alert' : 'package', `${plural(h.pending_updates, 'mise à jour', 'mises à jour')}${h.security_updates ? T`, dont ${h.security_updates} de sécurité` : ''}`) : pill('ok', 'circle-check', T('À jour'))) : ''}
           ${h.pending_containers ? pill('warn', 'container', T`${plural(h.pending_containers, 'conteneur')} à mettre à jour`) : ''}
           ${h.reboot_required ? pill('warn', 'rotate-cw', T('Redémarrage requis')) : ''}
+          ${h.agent_old ? pill('', 'circle-arrow-up', T('Agent ancien'), agentOldWhy(h)) : ''}
           ${h.last_patch_status === 'failed' ? pill('err', 'circle-x', T('Dernier patch en échec')) : ''}</div></div>
-        <div class="actions">${active && (patch || canOn(h, 'containers')) ? btn('scan', 'refresh-cw', T('Scanner')) : ''}${patch && active ? `${btn('reboot', 'rotate-cw', T('Redémarrer'))}${h.os === 'debian' ? btn('repair', 'wrench', T('Réparer'), '', T('Aperçu puis réparation d\'un système de paquets cassé')) : ''}` : ''}
+        <div class="actions">${active && (patch || canOn(h, 'containers')) ? btn('scan', 'refresh-cw', T('Scanner')) : ''}${patch && active ? `${btn('reboot', 'rotate-cw', T('Redémarrer'))}${h.os === 'debian' ? btn('repair', 'wrench', T('Réparer'), '', T('Aperçu puis réparation d\'un système de paquets cassé')) : ''}${h.agent_old ? btn('agent', 'circle-arrow-up', T('Mettre à jour l\'agent')) : ''}` : ''}
           ${manage ? T`<button class="btn" id="regen">${ico('key-round', 's')}${active ? T('Réenrôler') : T('Commande d\'installation')}</button><button class="btn danger" id="del">${ico('trash-2', 's')}Supprimer</button>` : ''}
           ${patch && active ? btn('upgrade', 'play', T('Patcher'), 'primary') : ''}</div></div>
       <dl class="panel strip facts"><div><dt>Système</dt><dd>${h.os_name ? esc(h.os_name) : T`${osFamily(h.os)}, inventaire non reçu`}</dd></div><div><dt>En marche depuis</dt><dd>${h.state === 'offline' ? T('hors ligne') : uptime(h.boot_time)}</dd></div>
@@ -1295,7 +1317,7 @@ async function agentContainers(el, h, policy, render, shown, pt) {
   wire();
   $$('[data-cban]', el).forEach((b) => (b.onclick = async () => {
     if (!(await confirmBox(T('Bannir le conteneur'), T`Ne plus jamais mettre à jour <b>${esc(b.dataset.cban)}</b> sur ce host ? Réversible à tout moment.`, false))) return;
-    await run(() => api('POST', `/hosts/${h.id}/bans`, { pattern: T`docker:${b.dataset.cban}`, note: '' }), T('Conteneur banni')); render();
+    await run(() => api('POST', `/hosts/${h.id}/bans`, { pattern: `docker:${b.dataset.cban}`, note: '' }), T('Conteneur banni')); render();
   }));
   $$('[data-unban]', el).forEach((b) => (b.onclick = async () => { await run(() => api('DELETE', `/hosts/${h.id}/bans/${b.dataset.unban}`), T('Bannissement retiré')); render(); }));
   const go = $('#c-go'), all = $('#u-all');
@@ -1313,6 +1335,13 @@ async function agentContainers(el, h, policy, render, shown, pt) {
 }
 
 async function hostAction(h, act, after) {
+  if (act === 'agent') {
+    if (!h.self_update) return void agentByHand([h]);
+    if (!(await confirmBox(T('Mettre à jour l\'agent'), T`Mettre à jour l'agent de <b>${esc(h.name)}</b> ? Une tâche en cours se termine d'abord. Si le nouvel agent ne joint pas le serveur, l'ancien revient tout seul.`, false))) return;
+    const r = await run(() => api('POST', `/hosts/${h.id}/actions`, { action: 'agent' }), T('Mise à jour de l\'agent demandée'));
+    if (r && r.job_id) location.hash = `#/jobs/${r.job_id}`;
+    return;
+  }
   if (act === 'repair') {
     if (!(await confirmBox(T('Réparer les paquets'), T`Lancer un <b>aperçu</b> de réparation sur <b>${esc(h.name)}</b> ? Rien n'est modifié : la réparation ne s'applique qu'après validation de l'aperçu (paquets installés et <b>supprimés</b>).`, false))) return;
     const r = await run(() => api('POST', `/hosts/${h.id}/actions`, { action: 'repair' }), T('Aperçu de réparation demandé'));
@@ -1591,6 +1620,7 @@ const jobOrigin = (j) => `${TRIGGER[j.trigger] || j.trigger}${j.requested_by && 
 const BATCH = {
   scan: (n) => T`Scan de ${plural(n, 'host')}`, upgrade: (n) => T`Patch de ${plural(n, 'host')}`, reboot: (n) => T`Redémarrage de ${plural(n, 'host')}`,
   containers: (n) => T`Conteneurs de ${plural(n, 'host')}`, repair: (n) => T`Réparation de ${plural(n, 'host')}`,
+  agent: (n) => T`Mise à jour de l'agent de ${plural(n, 'host')}`,
 };
 function batchRow(list, open) {
   const n = (...s) => list.filter((j) => s.includes(j.status)).length;
@@ -1760,6 +1790,8 @@ async function pageJob(id) {
     if (p.only && p.only.length) facts.push([T('Conteneurs'), `<span class="mono">${esc(p.only.join(', '))}</span>`]);
     facts.push([T('Ancienne image'), p.cleanup ? T('supprimée après réussite') : T('gardée sur la machine')]);
   }
+  if (j.kind === 'agent' && p.version) facts.push([T('Nouvelle version'), esc(p.version)]);
+  if (j.after) facts.push([T('Attend'), T`<a href="#/jobs/${j.after.id}">l'essai sur ${esc(j.after.host)}</a>`]);
   if (j.kind === 'repair') facts.push([T('Mode'), p.apply ? T('Application') : T('Aperçu, aucune modification')]);
   if (j.not_after) facts.push([T('Fenêtre jusqu\'à'), fmtDate(j.not_after)]);
   if (j.started_at) facts.push([T('Démarré'), fmtDate(j.started_at)]);
@@ -1768,7 +1800,7 @@ async function pageJob(id) {
   main().innerHTML = T`
     <div class="page-head"><div><a class="back" href="#/hosts/${esc(j.host_id)}">${ico('arrow-left', 's')}${esc(j.host_name)}</a>
       <h1>${j.kind === 'containers' ? T('Mise à jour de conteneurs') : KIND[j.kind]} #${j.id} sur ${esc(j.host_name)}</h1><div class="sub muted">${by} ${ago(j.created_at)}</div>
-      <div class="pills">${active && j.status !== 'running' ? pill('', 'clock', j.portainer ? T('En attente de la fin des autres opérations') : T('En attente de l\'agent')) : active ? '' : jobPill(j.status)}</div></div>
+      <div class="pills">${active && j.status !== 'running' ? pill('', 'clock', j.portainer ? T('En attente de la fin des autres opérations') : j.after ? T('En attente du premier host') : T('En attente de l\'agent')) : active ? '' : jobPill(j.status)}</div></div>
       <div class="actions">${op && ['queued', 'sent'].includes(j.status) ? T('<button class="btn danger" id="cancel">Annuler</button>') : ''}
         ${op && j.status === 'running' && !j.portainer ? T('<button class="btn danger" id="abandon">Abandonner</button>') : ''}
         ${op && j.kind === 'repair' && !p.apply && j.status === 'success' ? T('<button class="btn primary" id="repair-apply">Appliquer cette réparation</button>') : ''}</div></div>
@@ -1804,7 +1836,7 @@ async function pageJob(id) {
       }
       setTimeout(tick, 1500);
     };
-    wait.textContent = j.status !== 'running' ? T('L\'agent prendra ce travail à son prochain contact.')
+    wait.textContent = j.after ? T`L'agent de ce host sera mis à jour si l'essai sur ${j.after.host} réussit.` : j.status !== 'running' ? T('L\'agent prendra ce travail à son prochain contact.')
       : maj > 0 || min >= 2 || j.kind === 'scan' ? T('En attente des premières lignes…')
         : T`L'agent ${j.agent_version || ''} n'envoie pas de journal en direct : le résultat complet arrivera à la fin. Mettez l'agent à jour pour suivre les patchs en temps réel.`;
     tick();

@@ -13,9 +13,10 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
 use chrono::{Duration, Utc};
-use homeostat_common::{JobKind, OsKind, RebootPolicy, UpdateScope};
+use homeostat_common::{older, JobKind, OsKind, RebootPolicy, UpdateScope};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 
 // ---------------------------------------------------------------------------
 // Hôtes
@@ -38,6 +39,8 @@ pub struct HostRow {
     pub arch: Option<String>,
     pub ip_addresses: String,
     pub agent_version: Option<String>,
+    /// L'agent sait se mettre à jour à la demande du serveur.
+    pub self_update: bool,
     pub reboot_required: i64,
     pub warnings: String,
     pub update_error: Option<String>,
@@ -91,6 +94,9 @@ pub struct HostRow {
     pub last_containers_error: Option<String>,
     #[sqlx(skip)]
     pub state: String,
+    /// Agent plus ancien que le serveur.
+    #[sqlx(skip)]
+    pub agent_old: bool,
     /// Systèmes de fichiers sous le seuil d'espace libre.
     #[sqlx(skip)]
     pub disk_alerts: Vec<String>,
@@ -144,7 +150,7 @@ impl HostRow {
 
 const HOST_SELECT: &str = "
 SELECT h.id, h.name, h.os, h.group_id, g.name AS group_name, g.color AS group_color, h.status, h.notes, h.hostname, h.os_name, h.os_version,
-       h.kernel, h.arch, h.ip_addresses, h.agent_version, h.reboot_required, h.warnings, h.update_error, h.update_error_since,
+       h.kernel, h.arch, h.ip_addresses, h.agent_version, h.self_update, h.reboot_required, h.warnings, h.update_error, h.update_error_since,
        h.disks, h.failed_units, h.ignored_units, h.reboot_pending_since, h.reboot_job_id, h.reboot_check, h.reboot_late_notified, h.offline_notified, h.last_seen, h.last_inventory_at,
        h.boot_time, h.enrolled_at, h.cert_expires_at, h.via,
        h.created_at, h.enroll_expires_at,
@@ -177,6 +183,11 @@ fn reachable(silent: Option<i64>, uptime: i64, limit: i64, known_offline: bool) 
 }
 
 fn compute_state(st: &AppState, h: &mut HostRow) {
+    h.agent_old = h.status == "active"
+        && older(
+            h.agent_version.as_deref().unwrap_or_default(),
+            scripts::VERSION,
+        );
     let disks: Vec<homeostat_common::DiskUsage> =
         serde_json::from_str(&h.disks).unwrap_or_default();
     h.disk_alerts = crate::health::disk_alerts(&st.cfg.agents, &h.os, &disks);
@@ -915,6 +926,7 @@ async fn build_kind(
 ) -> ApiResult<JobKind> {
     Ok(match a.action.as_str() {
         "scan" => JobKind::Scan,
+        "agent" => scripts::agent_job(st, host_id).await?,
         "containers" => containers::manual(st, host_id, group_id, &a.only).await?,
         "reboot" => JobKind::Reboot,
         "upgrade" => {
@@ -989,7 +1001,7 @@ async fn build_kind(
         }
         _ => {
             return Err(ApiError::bad(
-                "action inconnue (scan, upgrade, reboot, repair, containers)",
+                "action inconnue (scan, upgrade, reboot, repair, containers, agent)",
             ))
         }
     })
@@ -1037,7 +1049,7 @@ pub async fn bulk_action(
     Json(b): Json<BulkReq>,
 ) -> ApiResult<Json<Value>> {
     let hosts = hosts_for(&st, &u).await?;
-    let targets: Vec<&HostRow> = hosts
+    let mut targets: Vec<&HostRow> = hosts
         .iter()
         .filter(|h| h.status == "active")
         .filter(|h| {
@@ -1057,6 +1069,12 @@ pub async fn bulk_action(
             "la réparation se lance host par host, après aperçu",
         ));
     }
+    // Agent : un host d'essai par système, de préférence en ligne ; les autres attendent sa réussite.
+    let trial = b.action.action == "agent";
+    let mut first: HashMap<&str, i64> = HashMap::new();
+    if trial {
+        targets.sort_by_key(|h| h.state == "offline");
+    }
     for h in targets {
         if let Err(e) = check_action(&u, &b.action.action, h.group_id) {
             skipped.push(json!({"host": h.name, "reason": e.1}));
@@ -1069,8 +1087,13 @@ pub async fn bulk_action(
                 continue;
             }
         };
-        match policy::create_job(&st, &h.id, &kind, "manual", &u.username).await {
+        let after = first.get(h.os.as_str()).copied();
+        match policy::create_job_until(&st, &h.id, &kind, "manual", &u.username, None, after).await
+        {
             Ok(j) => {
+                if trial {
+                    first.entry(&h.os).or_insert(j);
+                }
                 created.push(json!({"host": h.name, "job_id": j}));
                 jobs.push(j);
             }
@@ -1508,6 +1531,15 @@ pub async fn get_job(
             .bind(id)
             .fetch_one(&st.db)
             .await?;
+    // Host d'essai dont ce job attend la réussite.
+    let after: Option<Value> = sqlx::query_as::<_, (i64, String)>(
+        "SELECT f.id, h.name FROM jobs j JOIN jobs f ON f.id = j.after_job JOIN hosts h ON h.id = f.host_id
+         WHERE j.id = ? AND j.status = 'queued'",
+    )
+    .bind(id)
+    .fetch_optional(&st.db)
+    .await?
+    .map(|(id, host)| json!({ "id": id, "host": host }));
     let h = load_host(&st, &r.1).await?;
     let check = h
         .reboot_check
@@ -1529,6 +1561,7 @@ pub async fn get_job(
         "trigger": r.5, "requested_by": r.6, "status": r.7, "created_at": r.8, "started_at": r.9, "finished_at": r.10,
         "applied": serde_json::from_str::<Value>(&r.11).unwrap_or(Value::Null), "output": r.12, "error": r.13,
         "not_after": not_after, "removed": serde_json::from_str::<Value>(&removed).unwrap_or(Value::Null), "host_os": os,
+        "after": after,
         "steps": serde_json::from_str::<Value>(&steps).unwrap_or(Value::Null), "reboot": reboot, "portainer": portainer, "agent_version": agent_version
     })))
 }

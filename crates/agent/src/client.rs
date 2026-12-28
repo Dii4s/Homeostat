@@ -66,6 +66,28 @@ impl Api {
             .is_ok_and(|r| r.status().is_success())
     }
 
+    /// Le serveur reconnaît-il cet agent ? Sans effet sur ses tâches.
+    pub async fn hello(&self) -> Result<()> {
+        let base = self.servers.current();
+        let r = self.http.get(format!("{base}/api/v1/hello")).send().await;
+        if r.is_err() {
+            self.servers.failed(&base);
+        }
+        Self::check(r?).await?;
+        Ok(())
+    }
+
+    /// Fichier servi par le serveur (`/downloads/`).
+    pub async fn download(&self, file: &str) -> Result<Vec<u8>> {
+        let r = self
+            .http
+            .get(format!("{}/downloads/{file}", self.servers.current()))
+            .timeout(Duration::from_secs(600))
+            .send()
+            .await?;
+        Ok(Self::check(r).await?.bytes().await?.to_vec())
+    }
+
     async fn check(resp: reqwest::Response) -> Result<reqwest::Response> {
         if resp.status().is_success() {
             return Ok(resp);

@@ -48,7 +48,8 @@ fetch() {
 log "téléchargement de l'agent ($ARCH) depuis $SERVER"
 if fetch homeostat-agent.deb "homeostat-agent_${ARCH}.deb"; then
   log "installation du paquet"
-  DEBIAN_FRONTEND=noninteractive apt-get install -y -q "$TMP/homeostat-agent.deb" >/dev/null
+  # --reinstall : dpkg peut déjà tenir cette version pour installée (retour en arrière de l'agent).
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -q --reinstall --allow-downgrades "$TMP/homeostat-agent.deb" >/dev/null
 else
   if ! fetch homeostat-agent "homeostat-agent-linux-${ARCH}"; then
     KNOWN="$("${CURL[@]}" "$SERVER/api/v1/downloads" 2>/dev/null | grep -o 'homeostat-agent_[a-z0-9]*\.deb' | sed 's/.*_//; s/\.deb//' | sort -u | paste -sd' ' || true)"

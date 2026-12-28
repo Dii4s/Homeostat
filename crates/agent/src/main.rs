@@ -7,6 +7,7 @@ mod runner;
 mod servers;
 mod sysinfo;
 mod tls;
+mod update;
 mod winget_parse;
 
 #[cfg(not(windows))]
@@ -331,6 +332,11 @@ enum Cmd {
     },
     /// Affiche l'état de l'agent.
     Status,
+    /// Vérifie que le serveur répond à cet agent.
+    Check,
+    /// Mise à jour de l'agent : fait l'échange (lancé par l'agent lui-même).
+    #[command(hide = true)]
+    FinishUpdate,
     /// Gestion du service Windows.
     #[cfg(windows)]
     Service {
@@ -492,6 +498,7 @@ fn main() -> Result<()> {
                     updates: c.updates,
                     reboot_required: c.reboot_required,
                     agent_version: client::AGENT_VERSION.into(),
+                    self_update: update::supported(),
                     collected_at: chrono::Utc::now(),
                     warnings: c.warnings,
                     update_error: c.update_error,
@@ -529,6 +536,25 @@ fn main() -> Result<()> {
                 println!("Journaux       : {}", paths.logs.display());
                 Ok(())
             }
+            Cmd::Check => {
+                let cfg = AgentConfig::load(&paths.config)?;
+                let known = runner::load_settings(&paths);
+                let known = known.as_ref().map_or(&[][..], |s| &s.servers);
+                let servers = std::sync::Arc::new(servers::Servers::new(&cfg.server_url, known));
+                let api = client::Api::new(&cfg, &paths, servers.clone())?;
+                // Une fois par adresse connue.
+                let mut r = api.hello().await;
+                for _ in known {
+                    if !matches!(&r, Err(e) if client::http_status(e).is_none()) {
+                        break;
+                    }
+                    r = api.hello().await;
+                }
+                r?;
+                println!("Le serveur répond ({})", servers.current());
+                Ok(())
+            }
+            Cmd::FinishUpdate => update::supervise(&paths).await,
             #[cfg(windows)]
             Cmd::Service { .. } => unreachable!(),
         }

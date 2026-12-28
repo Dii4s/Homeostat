@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-const APT_ENV: &[(&str, &str)] = &[
+pub const APT_ENV: &[(&str, &str)] = &[
     ("DEBIAN_FRONTEND", "noninteractive"),
     ("LANG", "C.UTF-8"),
     ("LC_ALL", "C.UTF-8"),
@@ -236,7 +236,10 @@ pub fn parse_inst(line: &str) -> Option<AvailableUpdate> {
 /// `true` si systemd gère la machine : apt et dpkg sont alors lancés dans une unité
 /// transitoire, hors du cgroup de l'agent. Un `systemctl restart homeostat-agent`
 /// pendant un patch ne tue plus dpkg en plein milieu (paquets laissés « dépaquetés »).
-fn has_systemd() -> bool {
+/// Emplacement de l'agent installé par le paquet ou par install-agent.sh.
+pub const AGENT_PROGRAM: &str = "/usr/bin/homeostat-agent";
+
+pub fn has_systemd() -> bool {
     std::path::Path::new("/run/systemd/system").is_dir()
 }
 

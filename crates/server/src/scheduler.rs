@@ -70,6 +70,7 @@ async fn expire_jobs(st: &Shared) -> anyhow::Result<()> {
     .fetch_all(&st.db)
     .await?;
     policy::close_lost(st, late, "délai dépassé (aucun résultat de l'agent)").await?;
+    policy::settle_followers(st).await?;
     let n = policy::expire_windows(&st.db, None, now).await?;
     if n > 0 {
         tracing::warn!(
@@ -185,6 +186,7 @@ async fn evaluate_policies(st: &Shared) -> anyhow::Result<()> {
                     "schedule",
                     "system",
                     Some(not_after),
+                    None,
                 )
                 .await
                 {

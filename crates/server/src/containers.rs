@@ -291,7 +291,16 @@ pub async fn scheduled(
         return Ok(());
     }
     let kind = job(&st.db, host_id, p, only).await?;
-    match policy::create_job_until(st, host_id, &kind, "schedule", "system", Some(not_after)).await
+    match policy::create_job_until(
+        st,
+        host_id,
+        &kind,
+        "schedule",
+        "system",
+        Some(not_after),
+        None,
+    )
+    .await
     {
         Ok(id) => {
             let details = format!("créneau {slot} → job #{id}");

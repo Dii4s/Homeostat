@@ -144,7 +144,9 @@ Lire les notes de la version ([`CHANGELOG.md`](CHANGELOG.md)) et faire une sauve
 | Paquet Debian | Télécharger le nouveau paquet dans un dossier vide et relancer `apt install`, comme à l'installation |
 | Docker | `git pull && docker compose up -d --build` |
 
-Agents, restauration d'une sauvegarde et dépannage : [`docs/TECHNIQUE.md`, § 19](docs/TECHNIQUE.md#19-exploitation--sauvegarde-mise-à-jour-dépannage).
+Les agents, à partir de la 0.3.10 : bouton **Mettre à jour l'agent** sur la fiche d'un host, ou pour plusieurs depuis la page **Hosts**. Si le nouveau ne joint pas le serveur, l'ancien revient tout seul. Un agent antérieur se met à jour une fois avec la commande d'installation (**Réenrôler**).
+
+Restauration d'une sauvegarde et dépannage : [`docs/TECHNIQUE.md`, § 19](docs/TECHNIQUE.md#19-exploitation--sauvegarde-mise-à-jour-dépannage).
 
 ### Désinstaller
 

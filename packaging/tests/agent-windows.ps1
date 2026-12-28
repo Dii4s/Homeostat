@@ -166,6 +166,45 @@ try {
     Check (Running) 'le service tourne'
     Check (Wait-Online $id $version) "le host est en ligne en $version"
 
+    Step "Mise à jour depuis l'interface"
+    # Agent « plus ancien » : le même, avec un autre numéro de version (même longueur).
+    $old = $version -replace '^(\d+)\.\d+\.', '$1.0.'
+    Check ($old.Length -eq $version.Length -and $old -ne $version) "une version antérieure de même longueur : $old"
+    $latin = [Text.Encoding]::GetEncoding(28591)
+    [IO.File]::WriteAllBytes("$work\ancien.exe", $latin.GetBytes($latin.GetString([IO.File]::ReadAllBytes($Agent)).Replace($version, $old)))
+    Stop-Service HomeostatAgent -Force
+    Start-Sleep 2
+    Copy-Item -Force "$work\ancien.exe" $exe
+    $hash = Hash $exe
+    Start-Service HomeostatAgent
+    # Connu du serveur au premier inventaire (Windows Update : parfois plusieurs minutes).
+    foreach ($i in 1..300) { $h = (Api GET "/hosts/$id").host; if ($h.agent_version -eq $old) { break }; Start-Sleep 2 }
+    Check ($h.agent_version -eq $old -and $h.self_update -and $h.agent_old) "le host est en $old, à mettre à jour"
+    function Update-Agent([string] $wanted) {
+        $job = (Api POST "/hosts/$id/actions" @{ action = 'agent' }).job_id
+        foreach ($i in 1..360) { $j = Api GET "/jobs/$job"; if ($j.status -in 'success', 'failed', 'cancelled') { break }; Start-Sleep 2 }
+        "$($j.error)`n$($j.output)" -split "`n" | ForEach-Object { Write-Host "  | $_" }
+        Check ($j.status -eq $wanted) "bilan : $($j.status)"
+        return $j
+    }
+    Add-Type -OutputType ConsoleApplication -OutputAssembly "$work\muet.exe" -TypeDefinition ('class R { static int Main(string[] a) { if (a.Length > 0 && a[0] == "--version") System.Console.WriteLine("homeostat-agent VERSION"); return 0; } }'.Replace('VERSION', $version))
+    Copy-Item -Force "$work\muet.exe" $served
+    $j = Update-Agent 'failed'
+    Check ($j.error -match "l'agent $([regex]::Escape($old)) a été remis en place") 'le message le dit'
+    $script:since = [DateTimeOffset]::UtcNow
+    Check-Kept $hash $id $old
+
+    Copy-Item -Force $Agent $served
+    $j = Update-Agent 'success'
+    $script:since = [DateTimeOffset]::UtcNow
+    Check ((Hash $exe) -eq (Hash $Agent)) 'le nouvel exe est en place'
+    Check (Running) 'le service tourne'
+    foreach ($i in 1..300) { if ((Api GET "/hosts/$id").host.agent_version -eq $version) { break }; Start-Sleep 2 }
+    Check (Wait-Online $id $version) "le host est en ligne en $version"
+    foreach ($i in 1..30) { if (-not (Test-Path "$env:ProgramData\Homeostat\update")) { break }; Start-Sleep 1 }
+    Check (-not (Test-Path "$env:ProgramData\Homeostat\update")) 'aucun fichier de travail ne reste'
+    Check (@(Get-ChildItem (Split-Path $exe)).Count -eq 1) 'l''ancien exe est retiré'
+
     Step 'Inventaire (indicatif : dépend de Windows Update sur la machine)'
     foreach ($i in 1..90) {
         $h = (Api GET "/hosts/$id").host

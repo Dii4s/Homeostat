@@ -134,6 +134,7 @@ homeostat/
 │   │       ├── agent_api.rs      # API 7171 (enrôlement, long-poll, inventaire, résultats)
 │   │       ├── scripts.rs        # install.sh / install.ps1 / downloads / commandes d'installation
 │   │       ├── policy.rs         # politiques, héritage, calcul des créneaux, création de jobs
+│   │       ├── i18n.rs           # langues : traduction des réponses, notifications et scripts
 │   │       ├── live.rs           # journal des patchs en cours (mémoire, versé en base chaque tick)
 │   │       ├── alerts.rs         # alertes déduites de l'état des hosts
 │   │       ├── scheduler.rs      # boucle 30 s : automatique, planifié, expiration, purge
@@ -146,7 +147,7 @@ homeostat/
 │   │       └── web/              # API REST UI : auth.rs (local/LDAP/OIDC), mfa.rs, api.rs, console.rs, users.rs
 │   └── agent/
 │       └── src/
-│           ├── main.rs           # CLI (run, enroll, inventory, status, service …)
+│           ├── main.rs           # CLI (run, enroll, inventory, status, check, service …)
 │           ├── runner.rs         # long-poll, scans périodiques, exécution séquentielle des jobs
 │           ├── live.rs           # étape, avancement et journal envoyés pendant un patch
 │           ├── client.rs         # client HTTP mTLS + enrôlement
@@ -157,11 +158,13 @@ homeostat/
 │           ├── windows.rs        # WUA + winget + registre
 │           ├── winget_parse.rs   # parseur de la sortie winget (en-têtes localisés)
 │           ├── service.rs        # service Windows
+│           ├── update.rs         # mise à jour de l'agent par lui-même, retour à l'ancien
 │           └── scripts/          # wu_scan.ps1, wu_install.ps1 (embarqués)
 ├── packaging/
 │   ├── server.toml.example       # configuration commentée (installée en /etc/homeostat/server.toml)
 │   ├── debian/                   # unités systemd + scripts mainteneur (postinst…)
 │   ├── scripts/                  # install-agent.sh / install-agent.ps1 (servis par le serveur)
+│   ├── i18n/                     # contrôle des traductions (CI)
 │   ├── tests/                    # essais réels de l'agent sous Windows et sous Linux (CI)
 │   ├── zabbix/                   # modèles 7.0 et 8.0 en fr/en/es, produits par generate.py
 │   ├── build-agents.sh           # agents de toutes les architectures (aussi pour le Dockerfile)
@@ -364,6 +367,7 @@ Toutes les charges utiles sont en JSON ; les types sont définis dans `crates/co
 |---|---|---|---|
 | GET | `/api/v1/ca` | aucune | PEM de la CA |
 | POST | `/api/v1/enroll` | jeton | `EnrollRequest{token, hostname, os, csr_pem, agent_version}` → `EnrollResponse{host_id, cert_pem, ca_pem}` ; **409** `{error, code:"already_enrolled", host_id}` si le jeton a déjà servi |
+| GET | `/api/v1/hello` | mTLS | 204 : certificat reconnu (essai d'un nouvel agent, § 7.5) |
 | GET | `/api/v1/poll?wait=50&jobs=3,7` | mTLS | `PollResponse{jobs:[Job{id, kind, not_after?}], settings:{scan_interval_minutes, docker, servers[]}}` — bloque jusqu'à 55 s s'il n'y a rien. `jobs` (agent ≥ 0.3.2) : jobs reçus et pas terminés, voir § 9 |
 | POST | `/api/v1/inventory` | mTLS | `Inventory{hostname, os, os_info, ip_addresses, packages[], updates[], reboot_required, agent_version, collected_at, warnings[], disks[]}` → 204 |
 | POST | `/api/v1/jobs/{id}/start` | mTLS | 204, ou **409** si le job a été annulé entre-temps |
@@ -404,6 +408,8 @@ En 0.1.3 : `Inventory.boot_time` et `Inventory.failed_units`.
 En 0.3.0 : `Inventory.docker` (`DockerReport` : cause du problème, points vérifiés, conteneurs) et le
 job `containers`, jamais envoyé à un agent plus ancien.
 En 0.3.4 : `settings.servers` (adresses du serveur, voir 5.3 bis).
+En 0.3.10 : `Inventory.self_update` et le job `agent{version, file, sha256}`, envoyé seulement à un agent qui l'annonce
+(voir 7.5).
 
 **Journal en direct** (0.2.0) : pendant un patch, une réparation ou la reprise d'un patch, l'agent
 envoie chaque seconde ce qui a changé. `text` remplace la fin du journal à partir de l'octet `at` ;
@@ -628,6 +634,28 @@ nom, le service ou l'image (`docker:postgres*`). La portée *sécurité uniqueme
 conteneurs : un registre ne dit pas si une image corrige une faille.
 
 ---
+
+### 7.5 Mise à jour de l'agent par lui-même (agent ≥ 0.3.10)
+
+Job `agent`, lancé seulement à la demande. Le serveur donne la version, le fichier de `downloads_dir` et son SHA-256,
+relus au moment de remettre le job.
+
+1. L'agent en place attend la fin du job ou du scan en cours, télécharge le fichier sur 7171 et vérifie l'empreinte.
+2. Il essaie le nouveau à côté : `--version`, puis `homeostat-agent check`, qui joint le serveur (`GET /api/v1/hello`)
+   avec la configuration et le certificat de la machine. Un échec ici ne change rien.
+3. Une copie de l'agent en place (`<données>/update/previous`) fait l'échange hors du service : unité systemd
+   `homeostat-agent-update-<job>` sous Debian (`apt-get install` du `.deb`, ou binaire seul si le serveur n'a pas de
+   `.deb`), processus détaché sous Windows (service arrêté, exe remplacé, service relancé).
+4. Elle attend 120 s que le nouvel agent joigne le serveur. Sinon elle remet l'ancien exécutable et relance le service.
+5. L'agent en service à la fin envoie le bilan, avec le journal de l'échange, puis efface `<données>/update/`.
+
+* **Plusieurs hosts** : un host d'essai par système, en ligne de préférence. Les autres jobs portent `after_job` : ils ne
+  sont remis qu'après sa réussite, et annulés sinon.
+* **Agent « ancien »** : version antérieure à celle du serveur. `self_update`, dans l'inventaire, dit si l'agent sait se
+  remplacer : en service, et sous Debian dans `/usr/bin`.
+* Après un retour en arrière sous Debian, dpkg garde le numéro de la nouvelle version alors que l'ancien binaire est en
+  place. L'essai suivant réinstalle le paquet (`--reinstall`).
+* Machine coupée pendant l'échange : le bilan dépend de la version qui tourne au retour.
 
 ## 8. Politiques de mise à jour et planification
 
@@ -1007,7 +1035,7 @@ Droits : rubrique et niveau (5.5), « L » lecture, « M » modification, sur le
 | POST | `/hosts/{id}/units` `{unit, ignored}` (service à ne plus signaler) | alertes M |
 | POST | `/hosts/{id}/token` (nouveau jeton + commandes) | hosts M |
 | GET | `/hosts/{id}/packages?search&source` · `/hosts/{id}/updates` · `/hosts/{id}/containers` | hosts · tâches · conteneurs L |
-| POST | `/hosts/{id}/actions` `{action: scan\|upgrade\|containers\|reboot\|repair, scope?, reboot?, only?[], apply?, from_job?}` | tâches ou conteneurs M |
+| POST | `/hosts/{id}/actions` `{action: scan\|upgrade\|containers\|reboot\|repair\|agent, scope?, reboot?, only?[], apply?, from_job?}` | tâches ou conteneurs M |
 | GET/POST/DELETE | `/hosts/{id}/bans` / `{pattern, note?}` / `/hosts/{id}/bans/{ban_id}` | planification M (lecture : tâches, conteneurs ou planification L) |
 | GET/POST | `/groups` `{name, description, color?}` · PUT/DELETE `/groups/{id}` (`color` : `gray`, `blue`, `green`, `orange`, `red`, `violet` ou vide ; absente : inchangée) | hosts L · M (création et suppression : tout le parc) |
 | GET | `/policies` · GET/PUT/DELETE `/policies/{global\|group\|host}/{id}` | planification L · M |
@@ -1443,6 +1471,9 @@ bloquée, et garde le fichier en place.
 
 ### Mise à jour des agents
 
+À partir d'un agent 0.3.10 : « Mettre à jour l'agent » sur la fiche du host, ou dans la sélection de la page Hosts
+(§ 7.5). Avant, ou si l'agent ne répond plus :
+
 * **Debian** : installer le nouvel agent **seul**, avant de patcher :
   `apt install ./homeostat-agent_<version>_amd64.deb` (ou `dpkg -i`). Le service redémarre ; un job
   en cours est repris.
@@ -1461,7 +1492,8 @@ bloquée, et garde le fichier en place.
 * **0.3.1** : les corrections de conteneurs, d'apt et de Windows Update sont dans l'agent, le mettre à jour aussi.
 * **0.3.2** : un job perdu n'est détecté qu'avec un serveur et un agent 0.3.2.
 * **0.3.4** : l'adresse de secours (IP) demande un agent 0.3.4.
-* **0.3.5** à 0.3.8 : rien à faire sur les agents 0.3.4, sauf mention dans `CHANGELOG.md`.
+* **0.3.5** à 0.3.9 : rien à faire sur les agents 0.3.4, sauf mention dans `CHANGELOG.md`.
+* **0.3.10** : mettre les agents à jour, une dernière fois à la main.
 
 ### Dépannage
 
@@ -1496,7 +1528,8 @@ bloquée, et garde le fichier en place.
 | Host joint par l'IP au lieu du nom | Le nom ne se résout pas depuis cette machine ; l'agent y revient seul quand il répond |
 
 Diagnostic agent hors serveur : `homeostat-agent inventory --refresh` (JSON complet),
-`homeostat-agent status`, `HOMEOSTAT_LOG=debug homeostat-agent run`.
+`homeostat-agent status`, `homeostat-agent check` (le serveur répond-il à cet agent ?),
+`HOMEOSTAT_LOG=debug homeostat-agent run`.
 
 ---
 
@@ -1509,7 +1542,7 @@ Limites actuelles :
 * La CA interne n'a pas de rotation automatique (validité 20 ans) ; la révocation reste par
   suppression du host (pas de CRL/OCSP, inutile avec la liste blanche d'empreintes).
 * Agents Linux **amd64** et **arm64** seulement (pas de Raspberry Pi en 32 bits), agent Windows et serveur en amd64.
-* Pas d'auto-mise à jour des agents (redéployer le `.deb` / relancer la commande Windows).
+* Mise à jour des agents à la demande seulement, jamais automatique.
 * Pas de pré/post-scripts (ex. vider un nœud de cluster avant patch).
 * Pas de fenêtre de maintenance avec heure de fin ni de déploiement par vagues (canary).
 * Conteneurs : Docker Compose sous Debian seulement (ni Swarm, ni Podman, ni Docker Desktop sous Windows).
@@ -1519,7 +1552,7 @@ Limites actuelles :
 
 Suggestions d'évolution (par priorité) :
 
-1. **Auto-mise à jour des agents** depuis `downloads_dir` (version annoncée dans `PollResponse`).
+1. **Mise à jour automatique des agents**, une fois celle à la demande éprouvée.
 2. **Pré/post-scripts** par politique (arrêt de service, snapshot Proxmox/VMware avant patch).
 3. **Vagues / canary** : patcher d'abord un sous-groupe, attendre N heures sans échec, puis le reste.
 4. **Fenêtres de maintenance** (début/fin) et report automatique.

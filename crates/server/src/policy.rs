@@ -456,10 +456,11 @@ pub async fn create_job(
     trigger: &str,
     by: &str,
 ) -> ApiResult<i64> {
-    create_job_until(st, host_id, kind, trigger, by, None).await
+    create_job_until(st, host_id, kind, trigger, by, None, None).await
 }
 
-/// Crée un job qui ne sera plus lancé après `not_after` (fenêtre de maintenance).
+/// Crée un job qui ne sera plus lancé après `not_after` (fenêtre de maintenance), ni avant la
+/// réussite du job `after_job`.
 pub async fn create_job_until(
     st: &AppState,
     host_id: &str,
@@ -467,6 +468,7 @@ pub async fn create_job_until(
     trigger: &str,
     by: &str,
     not_after: Option<chrono::DateTime<Utc>>,
+    after_job: Option<i64>,
 ) -> ApiResult<i64> {
     let kind_str = kind.as_str();
     let active: i64 = sqlx::query_scalar(
@@ -482,7 +484,7 @@ pub async fn create_job_until(
         ));
     }
     let id: i64 = sqlx::query_scalar(
-        "INSERT INTO jobs (host_id, kind, params, trigger, requested_by, created_at, not_after) VALUES (?,?,?,?,?,?,?) RETURNING id",
+        "INSERT INTO jobs (host_id, kind, params, trigger, requested_by, created_at, not_after, after_job) VALUES (?,?,?,?,?,?,?,?) RETURNING id",
     )
     .bind(host_id)
     .bind(kind_str)
@@ -491,6 +493,7 @@ pub async fn create_job_until(
     .bind(by)
     .bind(db::now())
     .bind(not_after.map(db::fmt))
+    .bind(after_job)
     .fetch_one(&st.db)
     .await?;
     tracing::info!(
@@ -525,6 +528,38 @@ pub async fn expire_windows(
     .execute(db)
     .await?;
     Ok(r.rows_affected())
+}
+
+/// Jobs qui en attendaient un autre : annulés s'il n'a pas réussi, remis à leur agent sinon.
+pub async fn settle_followers(st: &AppState) -> sqlx::Result<()> {
+    let orphans: Vec<(i64, Option<String>)> = sqlx::query_as(
+        "SELECT j.id, h.name FROM jobs j LEFT JOIN jobs f ON f.id = j.after_job LEFT JOIN hosts h ON h.id = f.host_id
+         WHERE j.status = 'queued' AND j.after_job IS NOT NULL AND COALESCE(f.status, 'failed') IN ('failed','cancelled')",
+    )
+    .fetch_all(&st.db)
+    .await?;
+    for (id, first) in orphans {
+        let error = format!(
+            "non lancé : l'essai sur {} n'a pas réussi",
+            first.as_deref().unwrap_or("?")
+        );
+        tracing::warn!(job = id, "{error}");
+        sqlx::query("UPDATE jobs SET status = 'cancelled', finished_at = ?, error = ? WHERE id = ? AND status = 'queued'")
+            .bind(db::now())
+            .bind(error)
+            .bind(id)
+            .execute(&st.db)
+            .await?;
+    }
+    let ready: Vec<String> = sqlx::query_scalar(
+        "SELECT j.host_id FROM jobs j JOIN jobs f ON f.id = j.after_job WHERE j.status = 'queued' AND f.status = 'success'",
+    )
+    .fetch_all(&st.db)
+    .await?;
+    for host in ready {
+        st.wakeups.wake(&host);
+    }
+    Ok(())
 }
 
 pub const LOST: &str =

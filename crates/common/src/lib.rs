@@ -15,6 +15,23 @@ pub const DEFAULT_WEB_PORT: u16 = 7272;
 /// En-tête HTTP portant la version du protocole.
 pub const HEADER_PROTOCOL: &str = "x-homeostat-protocol";
 
+/// Empreinte SHA-256 en hexadécimal.
+pub fn sha256_hex(data: &[u8]) -> String {
+    hex::encode(Sha256::digest(data))
+}
+
+/// Version `a` antérieure à `b` (`x.y.z`). Une version illisible n'est jamais dite antérieure.
+pub fn older(a: &str, b: &str) -> bool {
+    let parse = |v: &str| -> Option<Vec<u32>> {
+        let n: Vec<u32> = v
+            .split('.')
+            .map(|p| p.parse().ok())
+            .collect::<Option<_>>()?;
+        (n.len() == 3).then_some(n)
+    };
+    matches!((parse(a), parse(b)), (Some(a), Some(b)) if a < b)
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "lowercase")]
 pub enum OsKind {
@@ -180,6 +197,9 @@ pub struct Inventory {
     pub updates: Vec<AvailableUpdate>,
     pub reboot_required: bool,
     pub agent_version: String,
+    /// L'agent sait se remplacer lui-même (`JobKind::Agent`).
+    #[serde(default)]
+    pub self_update: bool,
     pub collected_at: DateTime<Utc>,
     /// Erreurs non bloquantes rencontrées pendant la collecte (ex : winget absent).
     #[serde(default)]
@@ -425,6 +445,17 @@ pub enum JobKind {
         #[serde(default)]
         cleanup: bool,
     },
+    /// Remplace l'agent par celui que sert le serveur (agents qui annoncent `self_update`).
+    /// Le serveur complète ces champs au moment de remettre le job.
+    Agent {
+        #[serde(default)]
+        version: String,
+        /// Nom sous `/downloads/`.
+        #[serde(default)]
+        file: String,
+        #[serde(default)]
+        sha256: String,
+    },
 }
 
 impl JobKind {
@@ -435,6 +466,7 @@ impl JobKind {
             JobKind::Reboot => "reboot",
             JobKind::Repair { .. } => "repair",
             JobKind::Containers { .. } => "containers",
+            JobKind::Agent { .. } => "agent",
         }
     }
 }
@@ -775,6 +807,13 @@ pub fn truncate_log(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn versions_in_order() {
+        assert!(older("0.3.9", "0.3.10") && older("0.3.10", "0.4.0"));
+        assert!(!older("0.3.10", "0.3.9") && !older("0.3.9", "0.3.9"));
+        assert!(!older("", "0.3.9") && !older("0.3", "0.3.9") && !older("0.3.9-rc1", "0.4.0"));
+    }
 
     #[test]
     fn exclusions() {

@@ -31,6 +31,7 @@ pub fn router(st: Shared) -> Router {
             post(renew).layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
         )
         .route("/api/v1/poll", get(poll))
+        .route("/api/v1/hello", get(hello))
         .route("/api/v1/inventory", post(inventory))
         .route("/api/v1/jobs/{id}/start", post(job_start))
         .route(
@@ -330,6 +331,11 @@ struct PollQuery {
     jobs: Option<String>,
 }
 
+/// Essai d'un nouvel agent avant la mise à jour : certificat reconnu, rien d'autre.
+async fn hello(_host: AgentHost) -> StatusCode {
+    StatusCode::NO_CONTENT
+}
+
 async fn poll(
     State(st): State<Shared>,
     host: AgentHost,
@@ -363,7 +369,13 @@ async fn poll(
         if !rows.is_empty() && !slot.superseded(generation) {
             let mut jobs = Vec::new();
             for (id, params, not_after) in rows {
-                match serde_json::from_str::<JobKind>(&params) {
+                let kind = match serde_json::from_str(&params) {
+                    // Fichier et empreinte du moment : le serveur a pu être mis à jour depuis.
+                    Ok(JobKind::Agent { .. }) => crate::scripts::agent_job(&st, &host.id).await,
+                    Ok(kind) => Ok(kind),
+                    Err(e) => Err(ApiError::bad(format!("paramètres invalides: {e}"))),
+                };
+                match kind {
                     Ok(kind) => {
                         let r = sqlx::query(
                             "UPDATE jobs SET status = 'sent', sent_at = ?1 WHERE id = ?2 AND status = 'queued'
@@ -384,8 +396,9 @@ async fn poll(
                         });
                     }
                     Err(e) => {
-                        sqlx::query("UPDATE jobs SET status = 'failed', error = ? WHERE id = ?")
-                            .bind(format!("paramètres invalides: {e}"))
+                        sqlx::query("UPDATE jobs SET status = 'failed', finished_at = ?, error = ? WHERE id = ?")
+                            .bind(db::now())
+                            .bind(e.1)
                             .bind(id)
                             .execute(&st.db)
                             .await?;
@@ -467,7 +480,7 @@ pub async fn save_inventory(
     let keep_error = !inv.refreshed && inv.update_error.is_none() && current_error.is_some();
     sqlx::query(
         "UPDATE hosts SET hostname = ?, os_name = ?, os_version = ?, kernel = ?, arch = ?, ip_addresses = ?,
-         agent_version = ?, reboot_required = ?, warnings = ?, last_inventory_at = ?,
+         agent_version = ?, self_update = ?, reboot_required = ?, warnings = ?, last_inventory_at = ?,
          disks = CASE WHEN ? = '[]' THEN disks ELSE ? END,
          boot_time = COALESCE(?, boot_time), failed_units = ? WHERE id = ?",
     )
@@ -478,6 +491,7 @@ pub async fn save_inventory(
     .bind(&inv.os_info.arch)
     .bind(serde_json::to_string(&inv.ip_addresses).unwrap())
     .bind(&inv.agent_version)
+    .bind(inv.self_update)
     .bind(inv.reboot_required as i64)
     .bind(serde_json::to_string(&inv.warnings).unwrap())
     .bind(db::now())
@@ -558,6 +572,7 @@ pub async fn save_inventory(
 /// demandés après lui attendent, sauf les scans.
 pub(crate) const QUEUED: &str = "SELECT id, params, not_after FROM jobs j
      WHERE host_id = ? AND status = 'queued' AND portainer_id IS NULL
+       AND (after_job IS NULL OR EXISTS (SELECT 1 FROM jobs f WHERE f.id = j.after_job AND f.status = 'success'))
        AND (kind = 'scan' OR NOT EXISTS (SELECT 1 FROM jobs p WHERE p.host_id = j.host_id
               AND p.portainer_id IS NOT NULL AND (p.status = 'running' OR (p.status = 'queued' AND p.id < j.id))))
      ORDER BY id";
@@ -650,6 +665,7 @@ async fn job_result(
         crate::health::watch_reboot(&st.db, &host.id, id, Utc::now()).await?;
     }
     crate::live::flush(&st).await?;
+    policy::settle_followers(&st).await?;
     crate::alerts::check_host(&st, &host.id).await;
     if ok {
         tracing::info!(host = %host.name, job = id, applied = res.applied.len(), rebooting = res.rebooting, "job réussi");
@@ -738,6 +754,7 @@ mod tests {
             updates,
             reboot_required: false,
             agent_version: "0.1.0".into(),
+            self_update: false,
             collected_at: chrono::Utc::now(),
             warnings: vec![],
             update_error: update_error.map(String::from),

@@ -130,6 +130,49 @@ is 0 $CODE "code de l'installation"
 is active "$(systemctl is-active homeostat-agent)" "service"
 wait_for oui 60 "contact après la réinstallation" seen_since
 
+# --- Mise à jour depuis l'interface -------------------------------------------
+# Agent « plus ancien » : le même, avec un autre numéro de version (même longueur).
+OLD="$(sed -E 's/^([0-9]+)\.[0-9]+\./\1.0./' <<<"$VERSION")"
+[ ${#OLD} = ${#VERSION} ] && [ "$OLD" != "$VERSION" ] || fail "pas de version antérieure à $VERSION de même longueur"
+make_old() {
+  LC_ALL=C sed "s/${VERSION//./\\.}/$OLD/g" /usr/bin/homeostat-agent > "$W/old"; chmod 755 "$W/old"
+  mv "$W/old" /usr/bin/homeostat-agent; systemctl restart homeostat-agent
+}
+# Paquet dont l'agent est le script donné.
+bad_deb() {
+  rm -rf "$W/bad"; dpkg-deb -R "$AGENTS/homeostat-agent_$ARCH.deb" "$W/bad"
+  printf '#!/bin/sh\n%s\n' "$1" > "$W/bad/usr/bin/homeostat-agent"
+  dpkg-deb -b "$W/bad" "$W/agents/homeostat-agent_$ARCH.deb" >/dev/null
+}
+update_agent() { J="$(job '{"action":"agent"}')"; wait_for "$1" 480 "mise à jour de l'agent" finished "$J"; }
+said() { api GET "/jobs/$J" | jq -r '"\(.error // "")\n\(.output)"' | tee >(sed 's/^/  | /' >&2) | grep -qF "$1" || fail "« $1 » absent du bilan"; ok "bilan : $1"; }
+pid() { systemctl show -p MainPID --value homeostat-agent; }
+
+step "Agent $OLD : mise à jour refusée avant tout changement"
+make_old
+wait_for "$OLD true true" 240 "version, peut se mettre à jour, ancien" host '"\(.agent_version) \(.self_update) \(.agent_old)"'
+bad_deb 'echo homeostat-agent 0.0.1'
+P="$(pid)"; update_agent failed
+said "rien n'a été changé"
+is "$P" "$(pid)" "service pas redémarré"
+
+step "Nouvel agent qui ne joint pas le serveur : retour à l'ancien"
+bad_deb "case \"\$*\" in --version) echo homeostat-agent $VERSION;; *run) exec sleep 600;; esac"
+update_agent failed
+said "l'agent $OLD a été remis en place"
+is "homeostat-agent $OLD" "$(homeostat-agent --version)" "agent en place"
+is active "$(systemctl is-active homeostat-agent)" "service"
+SINCE="$(date +%s)"; wait_for oui 90 "contact de l'ancien agent" seen_since
+
+step "Mise à jour depuis l'interface vers la $VERSION"
+cp "$AGENTS/homeostat-agent_$ARCH.deb" "$W/agents/"
+update_agent success
+said "l'agent $VERSION est en service"
+is "homeostat-agent $VERSION" "$(homeostat-agent --version)" "agent en place"
+wait_for "$VERSION false" 120 "version vue par le serveur" host '"\(.agent_version) \(.agent_old)"'
+wait_for non 30 "fichiers de travail" sh -c '[ -e /var/lib/homeostat-agent/update ] && echo oui || echo non'
+[ -z "$(dpkg --audit)" ] && ok "paquets cohérents"
+
 step "Binaire seul, sans paquet"
 apt-get purge -y -q homeostat-agent >/dev/null
 rm "$W/agents/homeostat-agent_$ARCH.deb"
@@ -137,6 +180,10 @@ CMD="$(api POST "/hosts/$ID/token" | jq -r '.commands[0].debian')"
 SINCE="$(date +%s)"; install_agent
 is 0 $CODE "code de l'installation"
 wait_for oui 60 "contact" seen_since
+make_old
+wait_for "$OLD true" 240 "agent ancien" host '"\(.agent_version) \(.self_update)"'
+update_agent success
+is "$(sha256sum < "$AGENTS/homeostat-agent-linux-$ARCH")" "$(sha256sum < /usr/bin/homeostat-agent)" "nouveau binaire en place"
 systemctl disable --now homeostat-agent >/dev/null 2>&1
 rm -f /etc/systemd/system/homeostat-agent.service /usr/bin/homeostat-agent
 rm -rf /var/lib/homeostat-agent /var/log/homeostat-agent

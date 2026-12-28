@@ -44,6 +44,7 @@ pub fn job_finished(
         "repair" => "réparation",
         "reboot" => "redémarrage",
         "containers" => "mise à jour des conteneurs",
+        "agent" => "mise à jour de l'agent",
         _ => "patch",
     };
     let body = json!({

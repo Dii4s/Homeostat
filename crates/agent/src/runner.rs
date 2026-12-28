@@ -4,7 +4,7 @@ use crate::client::{http_status, Api, AGENT_VERSION};
 use crate::config::{write_private, AgentConfig, Paths};
 use crate::live::{self, Sent};
 use crate::servers::Servers;
-use crate::{collect, current_os, sysinfo, DockerCache};
+use crate::{collect, current_os, sysinfo, update, DockerCache};
 use anyhow::Result;
 use chrono::Utc;
 use homeostat_common::*;
@@ -210,6 +210,7 @@ impl Agent {
                     backoff = 5;
                     wait = 50;
                     self.servers.ok();
+                    update::contacted(&self.paths);
                     if resp.settings.renew_cert {
                         self.renew_certificate().await;
                     }
@@ -296,6 +297,7 @@ impl Agent {
             updates: c.updates,
             reboot_required: c.reboot_required,
             agent_version: AGENT_VERSION.into(),
+            self_update: update::supported(),
             collected_at: Utc::now(),
             warnings: c.warnings,
             update_error: c.update_error,
@@ -448,6 +450,18 @@ impl Agent {
                     .await;
                 self.containers_result(o, rejected, log).await
             }
+            JobKind::Agent { version, file, sha256 } => {
+                let _g = self.work.lock().await;
+                self.followed(job.id, async {
+                    let api = self.api();
+                    match update::start(&api, &self.paths, job.id, version, file, sha256, &mut log).await {
+                        // En général, cet agent est arrêté pendant l'attente : le suivant la reprend.
+                        Ok(()) => self.agent_result(job.id).await,
+                        Err(e) => fail(format!("{log}{e:#}")),
+                    }
+                })
+                .await
+            }
             JobKind::Reboot => unreachable!(),
         };
         res.output = truncate_log(&res.output, 1_500_000);
@@ -455,6 +469,9 @@ impl Agent {
         self.send_result(job.id, &res).await;
         JobMarker::clear_if(&self.paths, job.id);
         crate::clear_job_files(&self.paths, job.id);
+        if matches!(job.kind, JobKind::Agent { .. }) {
+            update::clear(&self.paths).await;
+        }
 
         // Inventaire à jour après un patch ou une réparation.
         if matches!(
@@ -483,6 +500,13 @@ impl Agent {
     async fn recover_interrupted_job(&self, m: JobMarker) {
         // Bloque les autres patchs et les scans tant que l'ancien n'est pas terminé.
         let guard = self.work.lock().await;
+        if m.kind == "agent" {
+            let res = self.followed(m.id, self.agent_result(m.id)).await;
+            drop(guard);
+            self.close_recovered(&m, &res).await;
+            update::clear(&self.paths).await;
+            return;
+        }
         tracing::warn!(job = m.id, kind = %m.kind, "job interrompu par un arrêt de l'agent");
         let mut log = format!(
             "L'agent s'est arrêté pendant ce job (démarré le {}).\n",
@@ -611,6 +635,26 @@ impl Agent {
         if let Err(e) = self.scan_and_report(false, false).await {
             tracing::warn!("inventaire après interruption: {e:#}");
             self.scan_due.notify_one();
+        }
+    }
+
+    /// Bilan d'une mise à jour de l'agent, une fois l'échange terminé.
+    async fn agent_result(&self, job: i64) -> JobResult {
+        match update::outcome(&self.paths, job).await {
+            Some(update::Outcome { log, error: None }) => JobResult {
+                output: format!("{log}\nRésultat : l'agent {AGENT_VERSION} est en service\n"),
+                applied: vec![format!("homeostat-agent {AGENT_VERSION}")],
+                ..empty_result()
+            },
+            Some(update::Outcome { log, error }) => JobResult {
+                outcome: JobOutcome::Failed,
+                output: log,
+                error,
+                ..empty_result()
+            },
+            None => fail(
+                "interrompu avant d'avoir commencé : l'agent en place n'a pas été touché".into(),
+            ),
         }
     }
 

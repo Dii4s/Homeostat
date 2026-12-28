@@ -1,6 +1,7 @@
 //! Groupes (couleur, changement pour plusieurs hosts), services ignorés, version d'Homeostat.
 
 use super::*;
+use homeostat_common::JobKind;
 use std::sync::{Arc, Mutex};
 
 async fn audit(app: &App, action: &str) -> Vec<(String, String)> {
@@ -574,4 +575,108 @@ async fn language_of_the_whole_application() {
     assert_eq!(after.code(), "es");
     assert_eq!(set("fr").await.0, 204);
     assert!(raw("/lang.js").await.contains("ui:{}"));
+}
+
+/// Mise à jour des agents : un host d'essai par système, les autres après sa réussite.
+#[tokio::test]
+async fn agents_are_updated_one_first_then_the_others() {
+    let dir = std::env::temp_dir().join(format!("homeostat-agents-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("homeostat-agent_amd64.deb"), b"paquet").unwrap();
+    let app = App::with("agents", |c| c.server.downloads_dir = dir.clone()).await;
+    app.fleet().await;
+    app.sql(
+        "DELETE FROM jobs;
+         UPDATE hosts SET agent_version = '0.0.1', self_update = 1, arch = 'x86_64';
+         UPDATE hosts SET last_seen = strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE id = 'b';
+         INSERT INTO hosts (id, name, os, status, agent_version, self_update, arch) VALUES
+           ('w','srv-w','windows','active','0.0.1',1,'AMD64'), ('v','srv-v','debian','active','0.0.1',0,'x86_64'),
+           ('n','srv-n','debian','active','99.0.0',1,'x86_64'), ('m','srv-m','debian','active','0.0.1',1,'aarch64');",
+    )
+    .await;
+    let old = |v: &Value| -> Vec<String> {
+        let hosts = v.as_array().unwrap().iter();
+        hosts
+            .filter(|h| h["agent_old"] == true)
+            .map(|h| h["id"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let mut seen = old(&app.get(&app.admin, "/hosts").await.1);
+    seen.sort();
+    assert_eq!(seen, ["a", "b", "c", "m", "v", "w"]);
+
+    // Lire ne suffit pas.
+    let reader = app.user("lecteur", "viewer", &[]).await;
+    let b = json!({ "action": "agent" });
+    let r = app.call(Some(&reader), "POST", "/hosts/a/actions", b).await;
+    assert_eq!(r.0, 403);
+    let bulk = || {
+        let b = json!({ "action": "agent", "host_ids": ["a", "b", "c", "w", "v", "n", "m"] });
+        app.call(Some(&app.admin), "POST", "/hosts/bulk", b)
+    };
+    let (s, v) = bulk().await;
+    assert_eq!(s, 200, "{v}");
+    let why = |host: &str| {
+        let l = v["skipped"].as_array().unwrap();
+        let s = l.iter().find(|s| s["host"] == host).unwrap();
+        s["reason"].as_str().unwrap().to_string()
+    };
+    assert!(why("srv-w").contains("pas d'agent pour windows amd64"));
+    assert!(why("srv-m").contains("pas d'agent pour debian arm64"));
+    assert!(why("srv-v").contains("ne sait pas se mettre à jour seul"));
+    assert!(why("srv-n").contains("pas plus ancien"));
+
+    // Le premier est celui qui est en ligne ; seul son agent reçoit quelque chose.
+    let ready = |host: &'static str| {
+        sqlx::query_as::<_, (i64, String, Option<String>)>(crate::agent_api::QUEUED)
+            .bind(host)
+            .fetch_all(&app.st.db)
+    };
+    let first = ready("b").await.unwrap()[0].0;
+    assert!(ready("a").await.unwrap().is_empty() && ready("c").await.unwrap().is_empty());
+    let JobKind::Agent {
+        version,
+        file,
+        sha256,
+    } = crate::scripts::agent_job(&app.st, "b").await.unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(
+        (version.as_str(), file.as_str()),
+        (env!("CARGO_PKG_VERSION"), "homeostat-agent_amd64.deb")
+    );
+    assert_eq!(sha256, homeostat_common::sha256_hex(b"paquet"));
+    crate::policy::settle_followers(&app.st).await.unwrap();
+    let waiting = || async {
+        let (_, v) = app.get(&app.admin, "/jobs?host=a").await;
+        let id = v[0]["id"].as_i64().unwrap();
+        app.get(&app.admin, &format!("/jobs/{id}")).await.1
+    };
+    let j = waiting().await;
+    assert_eq!(j["status"], "queued");
+    assert_eq!(j["after"], json!({ "id": first, "host": "srv-b" }));
+
+    // Essai réussi : les autres partent.
+    app.sql("UPDATE jobs SET status = 'success' WHERE host_id = 'b'")
+        .await;
+    crate::policy::settle_followers(&app.st).await.unwrap();
+    assert_eq!(ready("a").await.unwrap().len(), 1);
+    assert_eq!(ready("c").await.unwrap().len(), 1);
+
+    // Essai raté : aucun autre n'est touché.
+    app.sql("DELETE FROM jobs").await;
+    assert_eq!(bulk().await.0, 200);
+    app.sql("UPDATE jobs SET status = 'failed' WHERE host_id = 'b'")
+        .await;
+    assert!(ready("a").await.unwrap().is_empty());
+    crate::policy::settle_followers(&app.st).await.unwrap();
+    let j = waiting().await;
+    assert_eq!(
+        (j["status"].as_str(), j["error"].as_str()),
+        (
+            Some("cancelled"),
+            Some("non lancé : l'essai sur srv-b n'a pas réussi")
+        )
+    );
 }

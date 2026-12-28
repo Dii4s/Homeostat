@@ -7,7 +7,10 @@ use axum::http::header;
 use axum::response::IntoResponse;
 use axum::routing::get;
 use axum::{Json, Router};
+use homeostat_common::{older, sha256_hex, JobKind};
 use serde::Serialize;
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub const INSTALL_SH: &str = include_str!("../../../packaging/scripts/install-agent.sh");
 pub const INSTALL_PS1: &str = include_str!("../../../packaging/scripts/install-agent.ps1");
@@ -80,6 +83,51 @@ pub fn agent_archs(st: &AppState) -> serde_json::Value {
         "debian": archs(&[("homeostat-agent_", ".deb"), ("homeostat-agent-linux-", "")]),
         "windows": archs(&[("homeostat-agent-windows-", ".exe")]),
     })
+}
+
+/// Job de mise à jour de l'agent d'un host vers celui que sert ce serveur.
+pub async fn agent_job(st: &AppState, host_id: &str) -> ApiResult<JobKind> {
+    let (os, arch, current, able): (String, Option<String>, Option<String>, bool) =
+        sqlx::query_as("SELECT os, arch, agent_version, self_update FROM hosts WHERE id = ?")
+            .bind(host_id)
+            .fetch_one(&st.db)
+            .await?;
+    let current = current.unwrap_or_default();
+    if !older(&current, VERSION) {
+        return Err(ApiError::bad(format!(
+            "l'agent {current} n'est pas plus ancien que le serveur"
+        )));
+    }
+    if !able {
+        return Err(ApiError::bad(format!(
+            "l'agent {current} ne sait pas se mettre à jour seul : relancez une fois la commande d'installation (« Réenrôler »)"
+        )));
+    }
+    let arch = match arch.unwrap_or_default().to_lowercase().as_str() {
+        "x86_64" | "amd64" | "" => "amd64".to_string(),
+        "aarch64" | "arm64" => "arm64".to_string(),
+        a => a.chars().filter(char::is_ascii_alphanumeric).collect(),
+    };
+    let names = if os == "windows" {
+        vec![format!("homeostat-agent-windows-{arch}.exe")]
+    } else {
+        vec![
+            format!("homeostat-agent_{arch}.deb"),
+            format!("homeostat-agent-linux-{arch}"),
+        ]
+    };
+    for file in names {
+        if let Ok(data) = tokio::fs::read(st.cfg.server.downloads_dir.join(&file)).await {
+            return Ok(JobKind::Agent {
+                version: VERSION.into(),
+                file,
+                sha256: sha256_hex(&data),
+            });
+        }
+    }
+    Err(ApiError::bad(format!(
+        "ce serveur n'a pas d'agent pour {os} {arch}"
+    )))
 }
 
 async fn list(State(st): State<Shared>) -> Json<Vec<DownloadEntry>> {

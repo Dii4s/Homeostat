@@ -123,3 +123,13 @@ Français
 absent
 server_url manquant (--server)
 empreinte de CA manquante (--ca-fingerprint)
+contact
+{}\nRésultat : l'agent {} est en service
+Mise à jour de l'agent : {} → {}
+{} : {} Mo reçus, empreinte vérifiée
+Essai du nouvel agent sur cette machine : il démarre et joint le serveur
+Agent {} installé, service relancé
+Agent {} : le serveur répond
+--description=Homeostat : mise à jour de l'agent
+aucune mise à jour de l'agent en préparation
+cette mise à jour de l'agent est déjà terminée
