@@ -89,7 +89,14 @@ jobs:
         shell: powershell
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release download v0.3.5 --pattern '*.exe' --dir publiee
+        run: |
+          gh release download v0.3.5 --pattern '*.exe' --dir publiee
+          if ($LASTEXITCODE) {
+            Write-Host 'Pas de Release 0.3.5 dans ce depot : agent 0.0.1 construit par ce lancement.'
+            New-Item -ItemType Directory -Force publiee | Out-Null
+            Copy-Item essai\homeostat-agent-ancien.exe publiee\homeostat-agent-windows-amd64.exe
+          }
+          exit 0
       - name: Installation, mise à jour, retour en arrière
         shell: powershell
         run: .\packaging\tests\agent-windows.ps1 -Agent essai\homeostat-agent.exe -ServerExe essai\homeostat-server.exe -Previous publiee\homeostat-agent-windows-amd64.exe -Old essai\homeostat-agent-ancien.exe

@@ -401,7 +401,7 @@ pub async fn refresh_banned(db: &Db, host_id: &str, group_id: Option<i64>) -> sq
     .bind(host_id)
     .fetch_all(db)
     .await?;
-    let mut tx = db.begin().await?;
+    let mut tx = crate::db::write(db).await?;
     for (rowid, id, name, cur, new, source, security, kb, origin, category, held) in rows {
         let u = AvailableUpdate {
             id,

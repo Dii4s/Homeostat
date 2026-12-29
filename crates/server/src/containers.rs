@@ -30,7 +30,7 @@ pub fn issue_text(issue: DockerIssue) -> &'static str {
 
 /// Enregistre le relevé d'un agent, si la gestion est toujours activée pour ce host.
 pub async fn save(db: &Db, host_id: &str, r: &DockerReport) -> sqlx::Result<()> {
-    let mut tx = db.begin().await?;
+    let mut tx = crate::db::write(db).await?;
     let mut head = r.clone();
     head.containers.clear();
     let done = sqlx::query("UPDATE hosts SET docker_report = ? WHERE id = ? AND docker = 1")
@@ -117,7 +117,7 @@ pub async fn notify_issue(
 
 /// Active ou retire la gestion des conteneurs d'un host.
 pub async fn set_enabled(db: &Db, host_id: &str, on: bool) -> sqlx::Result<bool> {
-    let mut tx = db.begin().await?;
+    let mut tx = crate::db::write(db).await?;
     let changed = sqlx::query(
         "UPDATE hosts SET docker = ?1, docker_report = NULL, docker_notified = 0 WHERE id = ?2 AND docker <> ?1",
     )

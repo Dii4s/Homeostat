@@ -57,6 +57,32 @@ fn retry_in(missed: Missed, failures: u32) -> Option<Duration> {
     }
 }
 
+/// Attente avant chaque nouvel envoi d'un inventaire non pris par le serveur.
+const RESEND_AFTER: [u64; 3] = [3, 10, 30];
+
+/// Serveur occupé, en cours de redémarrage ou injoignable un instant : l'inventaire déjà relevé
+/// est renvoyé, sans refaire le scan. Un refus du serveur (4xx) est définitif.
+async fn resend<F: std::future::Future<Output = Result<()>>>(send: impl Fn() -> F) -> Result<()> {
+    for secs in RESEND_AFTER {
+        match send().await {
+            Err(e) if crate::client::http_status(&e).is_none_or(|s| s >= 500) => {
+                // Les agents d'un parc scanné d'un coup ne reviennent pas tous ensemble.
+                let spread = std::time::SystemTime::UNIX_EPOCH
+                    .elapsed()
+                    .map_or(0, |t| t.subsec_micros() as u64);
+                let wait = Duration::from_millis(secs * 1000 + spread % (secs * 500));
+                tracing::warn!(
+                    "inventaire non remis : {e:#} (nouvel essai dans {} s)",
+                    wait.as_secs()
+                );
+                tokio::time::sleep(wait).await;
+            }
+            r => return r,
+        }
+    }
+    send().await
+}
+
 impl Agent {
     pub fn new(cfg: AgentConfig, paths: Paths) -> Result<Arc<Self>> {
         let known = load_settings(&paths);
@@ -276,7 +302,7 @@ impl Agent {
         if self.docker.load(Ordering::Relaxed) {
             inv.docker = crate::docker_report(&self.docker_cache, force).await;
         }
-        self.api().inventory(&inv).await?;
+        resend(|| async { self.api().inventory(&inv).await }).await?;
         tracing::info!(
             packages = inv.packages.len(),
             updates = inv.updates.len(),
@@ -1046,6 +1072,39 @@ fn select_updates(
 #[cfg(test)]
 mod retry_tests {
     use super::*;
+    use crate::client::HttpError;
+
+    /// Combien d'envois, et le résultat, quand le serveur répond `answers` puis accepte.
+    async fn sent(answers: &[Option<u16>]) -> (usize, bool) {
+        let n = std::cell::Cell::new(0);
+        let r = resend(|| {
+            let answer = answers.get(n.get()).copied();
+            n.set(n.get() + 1);
+            async move {
+                match answer {
+                    None => Ok(()),
+                    Some(None) => Err(anyhow::anyhow!("connexion refusée")),
+                    Some(Some(status)) => Err(HttpError {
+                        status,
+                        message: "base de données occupée, réessayez".into(),
+                    }
+                    .into()),
+                }
+            }
+        })
+        .await;
+        (n.get(), r.is_ok())
+    }
+
+    /// Un scan refusé un instant par le serveur n'est pas un échec.
+    #[tokio::test(start_paused = true)]
+    async fn an_inventory_is_sent_again() {
+        assert_eq!(sent(&[]).await, (1, true));
+        assert_eq!(sent(&[Some(500)]).await, (2, true));
+        assert_eq!(sent(&[Some(503), None, Some(502)]).await, (4, true));
+        assert_eq!(sent(&[Some(503); 9]).await, (4, false));
+        assert_eq!(sent(&[Some(403)]).await, (1, false));
+    }
 
     /// Scan perdu pendant un redémarrage du serveur : refait en minutes, pas le lendemain.
     #[test]

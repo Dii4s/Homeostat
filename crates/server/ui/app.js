@@ -369,36 +369,54 @@ addEventListener('click', (e) => { if (e.target.closest('[data-version]')) versi
 
 // Ce qui a empêché la vérification, et quoi faire.
 function versionProblem(v) {
-  const token = isAdmin() ? '' : T(' Un administrateur peut l\'enregistrer ici.');
-  if (v.reason === 'private') return v.has_token ? T`<b>Le jeton enregistré ne voit pas le dépôt d'Homeostat</b><p>Ce dépôt est privé : le jeton doit pouvoir le lire.${token}</p>`
-    : T`<b>Il faut un jeton GitHub</b><p>Le dépôt d'Homeostat est privé : GitHub ne montre ses versions qu'avec un jeton qui peut le lire.${token}</p>`;
-  if (v.reason === 'token') return T`<b>GitHub refuse le jeton enregistré</b><p>Il a expiré ou a été révoqué : enregistrez-en un nouveau.${token}</p>`;
+  if (v.reason === 'hidden') return T`<b>GitHub ne montre aucune version d'Homeostat</b><p>Le dépôt est privé, ou n'est plus à cette adresse.</p>`;
   if (v.reason === 'limit') return T`<b>GitHub limite le nombre de demandes</b><p>Prochaine vérification possible le ${fmtDate(v.retry_at)}.</p>`;
   if (v.reason === 'unreachable') return T`<b>GitHub ne répond pas</b><p>Le serveur doit pouvoir joindre <span class="mono">api.github.com</span> en HTTPS (port 443), directement ou par un proxy.</p><p class="small">${esc(v.error)}</p>`;
   return T`<b>Vérification impossible</b><p>${esc(v.error)}</p>`;
 }
-const TOKEN_HELP = T('Sur GitHub : Settings, Developer settings, Fine-grained tokens. Accès au seul dépôt Homeostat, permission « Contents » en lecture.');
+// Notes d'une version : le Markdown de CHANGELOG.md (titres, listes, gras, code, liens https), tout le reste en texte.
+function markdown(text) {
+  const inline = (t) => esc(t).split(/(`[^`]+`)/).map((x, i) => (i % 2 ? `<code>${x.slice(1, -1)}</code>` : x
+    .replace(/\[([^\]]+)\]\((https:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>')
+    .replace(/\*\*(.+?)\*\*/g, '<b>$1</b>'))).join('');
+  const out = [];
+  let items = [];
+  const flush = () => { if (items.length) out.push(`<ul>${items.map((x) => `<li>${inline(x)}</li>`).join('')}</ul>`); items = []; };
+  for (const line of text.split(/\r?\n/)) {
+    const item = line.match(/^\s*[-*] (.*)/), head = line.match(/^#+ (.*)/);
+    if (item) items.push(item[1]);
+    else if (!line.trim()) flush();
+    else if (items.length && /^\s/.test(line)) items[items.length - 1] += ` ${line.trim()}`;
+    else { flush(); out.push(head ? `<h4>${inline(head[1])}</h4>` : `<p>${inline(line)}</p>`); }
+  }
+  flush();
+  return out.join('');
+}
+// Nouveautés des versions plus récentes que celle installée, écrites en français.
+const versionNews = (v) => (v.news.length ? `<h3 style="margin:18px 0 8px">${T('Nouveautés')}</h3><div class="news" lang="fr" tabindex="0">${v.news.map((n) => `<section><h4>${esc(n.version)}${n.published_at ? ` <span class="muted small">${fmtDate(n.published_at)}</span>` : ''}</h4>${markdown(n.body)}</section>`).join('')}</div>` : '');
+function versionUpdate(v) {
+  if (!v.update || !isAdmin()) return '';
+  const where = v.update.kind === 'docker' ? T('Sur la machine Docker, dans le dossier du projet') : T('Sur le serveur, en root');
+  return T`<h3 style="margin:18px 0 4px">Mettre à jour</h3><p class="muted small" style="margin:0 0 8px">Faites une <a href="#/settings" data-close>sauvegarde</a> avant. Les agents se mettent à jour ensuite, si les nouveautés le demandent.</p>
+    <div class="cmd-head small"><span>${where}</span>${copyBtn(v.update.command)}</div><div class="cmd" id="vs-cmd">${esc(v.update.command)}</div>`;
+}
 async function versionModal() {
   const m = modal(T('Version d\'Homeostat'), '<div id="vs"></div>', {
+    wide: true,
     foot: T`<a class="btn" id="vs-notes" target="_blank" rel="noopener noreferrer">Notes de version</a><button class="btn primary" id="vs-check">Vérifier maintenant</button>`,
   });
   const el = $('#vs', m.root), go = $('#vs-check', m.root);
   const draw = (v) => {
     if (!el.isConnected) return;
     const result = v.checking ? T('vérification…') : !v.tried_at ? T('jamais') : `${fmtDate(v.tried_at)}, ${v.reason ? T('en échec') : T('réussie')}`;
-    const ask = isAdmin() && !v.checking && ['private', 'token'].includes(v.reason);
     $('#vs-notes', m.root).href = v.notes;
     el.innerHTML = T`<dl class="dl"><dt>Version installée</dt><dd>${esc(v.version)}</dd>
         <dt>Dernière version publiée</dt><dd>${v.latest ? `${esc(v.latest)} ${v.state === 'behind' ? pill('accent', 'download', T('Disponible')) : v.state === 'current' ? pill('ok', 'circle-check', T('À jour')) : T`<span class="muted">vue le ${fmtDate(v.checked_at)}</span>`}` : T('<span class="muted">inconnue</span>')}</dd>
         <dt>Dernière vérification</dt><dd>${result}</dd></dl>
       ${v.reason && !v.checking ? `<div class="alert warn" style="margin:14px 0 0">${versionProblem(v)}</div>` : ''}
-      ${ask ? T`<form id="vs-token" style="margin-top:14px"><label>Jeton GitHub<input name="token" type="password" autocomplete="off" required><span class="muted small" style="font-weight:400">${TOKEN_HELP}</span></label><button class="btn primary">Enregistrer et vérifier</button></form>` : ''}
+      ${versionUpdate(v)}${versionNews(v)}
       ${isAdmin() ? T`<label class="inline" style="margin:16px 0 0"><input type="checkbox" id="vs-auto" ${v.automatic ? 'checked' : ''}> Vérifier à chaque connexion et une fois par jour</label>` : ''}`;
-    if (ask) $('#vs-token', el).onsubmit = async (e) => {
-      e.preventDefault();
-      await run(() => api('PUT', '/integrations/github', { token: e.target.token.value.trim() }), T('Jeton enregistré'));
-      check();
-    };
+    $$('[data-close]', el).forEach((x) => { x.onclick = m.close; });
     if ($('#vs-auto', el)) $('#vs-auto', el).onchange = (e) => run(() => api('PUT', '/version', { automatic: e.target.checked }), e.target.checked ? T('Vérification automatique activée') : T('Vérification automatique arrêtée'));
   };
   const check = async () => {
@@ -2206,7 +2224,7 @@ async function pageAccount() {
 // ---------------------------------------------------------------------------
 const TOPICS = [['patch_failed', T('Patch en échec'), T('système ou conteneurs')], ['patch_success', T('Patch réussi'), T('système ou conteneurs')], ['presence', T('Host hors ligne'), T('et retour en ligne')],
   ['disk', T('Disque presque plein'), ''], ['reboot', T('Redémarrage'), T('confirmé ou machine pas revenue')], ['docker', T('Docker introuvable'), T('sur un host où il est attendu')], ['backup', T('Sauvegarde en échec'), T('configuration de ce serveur')],
-  ['release', T('Nouvelle version sur GitHub'), T('projets suivis dans Intégrations')]];
+  ['release', T('Nouvelle version sur GitHub'), T('Homeostat et projets suivis dans Intégrations')]];
 // Champ : [clé, libellé, type, exemple, aide]
 const SECRET = 'password';
 const CONTACT = {
@@ -2335,7 +2353,7 @@ async function githubTest(btn, box, body) {
 function githubConfig(g, again) {
   const m = modal(T('Configurer GitHub'), T`<form id="gh-form">
       <label>Jeton d'accès<input name="token" type="password" autocomplete="new-password" placeholder="${g.has_token ? T('inchangé si vide') : T('facultatif')}">
-        <span class="muted small" style="font-weight:400">Nécessaire pour un dépôt privé, dont celui d'Homeostat, et utile pour suivre beaucoup de projets. Sur GitHub : jeton « fine-grained », lecture seule, limité aux dépôts nécessaires (Contents : lecture).</span></label>
+        <span class="muted small" style="font-weight:400">Nécessaire pour un dépôt privé, et utile pour suivre beaucoup de projets. Sur GitHub : jeton « fine-grained », lecture seule, limité aux dépôts nécessaires (Contents : lecture).</span></label>
       ${g.has_token ? T('<label class="inline"><input type="checkbox" name="drop"> Retirer le jeton enregistré</label>') : ''}
       <div class="alert hidden" id="gh-mres" role="status" style="margin:14px 0 0"></div></form>`,
   { foot: T('<button class="btn" id="gh-mtest">Tester</button><button class="btn primary" type="submit" form="gh-form">Enregistrer</button>') });

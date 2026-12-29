@@ -435,7 +435,7 @@ async fn settings(st: &Shared, host: &AgentHost) -> sqlx::Result<AgentSettings> 
     })
 }
 
-async fn inventory(
+pub(crate) async fn inventory(
     State(st): State<Shared>,
     host: AgentHost,
     Json(inv): Json<Inventory>,
@@ -468,7 +468,7 @@ pub async fn save_inventory(
     host_id: &str,
     inv: &Inventory,
 ) -> sqlx::Result<()> {
-    let mut tx = db.begin().await?;
+    let mut tx = crate::db::write(db).await?;
     // Inventaire non rafraîchi (après un patch) alors qu'une erreur de dépôts est en
     // cours : il ne prouve rien sur les dépôts. Erreur et dernière liste sont gardées.
     let current_error: Option<String> =
@@ -618,7 +618,7 @@ async fn job_progress(
     }))
 }
 
-async fn job_result(
+pub(crate) async fn job_result(
     State(st): State<Shared>,
     host: AgentHost,
     Path(id): Path<i64>,

@@ -124,7 +124,7 @@ async fn consume(st: &AppState, user: i64, code: &str) -> ApiResult<Option<&'sta
 }
 
 async fn new_recovery_codes(db: &Db, user: i64) -> ApiResult<Vec<String>> {
-    let mut tx = db.begin().await?;
+    let mut tx = crate::db::write(db).await?;
     sqlx::query("DELETE FROM recovery_codes WHERE user_id = ?")
         .bind(user)
         .execute(&mut *tx)
@@ -147,7 +147,7 @@ async fn new_recovery_codes(db: &Db, user: i64) -> ApiResult<Vec<String>> {
 
 /// Retire la double authentification d'un compte (téléphone perdu).
 pub async fn remove(db: &Db, user: i64) -> sqlx::Result<()> {
-    let mut tx = db.begin().await?;
+    let mut tx = crate::db::write(db).await?;
     sqlx::query(
         "UPDATE users SET totp_secret = NULL, totp_pending = NULL, totp_since = NULL WHERE id = ?",
     )

@@ -212,22 +212,30 @@ async fn ignored_services() {
     );
 }
 
-/// Version publiée d'Homeostat : vérifiée à la connexion, avec un jeton qui voit le dépôt.
+/// Version publiée d'Homeostat : vérifiée à la connexion, sans jeton, avec ses nouveautés.
 #[tokio::test]
 async fn own_version() {
-    #[derive(Clone)]
-    struct Hub(Arc<Mutex<(String, Vec<String>)>>);
-    let hub = Hub(Arc::new(Mutex::new((String::new(), vec![]))));
+    /// Versions publiées, et demandes reçues (chemin, avec un jeton ou non).
+    #[derive(Clone, Default)]
+    struct Hub(Arc<Mutex<(Vec<Value>, Vec<(String, bool)>)>>);
+    let hub = Hub::default();
     let answer = |axum::extract::State(h): axum::extract::State<Hub>, r: axum::extract::Request| async move {
         use axum::response::IntoResponse;
         let mut h = h.0.lock().unwrap();
         let auth = r.headers().get("authorization").is_some();
-        h.1.push(r.uri().path().into());
-        if !auth {
-            // Dépôt privé : GitHub répond comme s'il n'existait pas.
+        h.1.push((r.uri().path().into(), auth));
+        if h.0.is_empty() {
+            // Dépôt privé ou déplacé : GitHub répond comme s'il n'existait pas.
             return (axum::http::StatusCode::NOT_FOUND, "{}").into_response();
         }
-        axum::Json(json!({"tag_name": h.0, "html_url": "https://evil.example/x"})).into_response()
+        axum::Json(h.0.clone()).into_response()
+    };
+    let publish = |tags: &[&str]| {
+        let list = tags.iter().map(|t| {
+            json!({"tag_name": t, "html_url": "https://evil.example/x", "prerelease": t.contains("rc"),
+                   "published_at": "2026-12-29T10:00:00Z", "body": format!("- **Nouveau** dans {t}")})
+        });
+        hub.0.lock().unwrap().0 = list.collect();
     };
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", l.local_addr().unwrap());
@@ -265,40 +273,46 @@ async fn own_version() {
     );
     assert_eq!(calls(), 0);
 
-    // Dès la première connexion, sans intégration GitHub activée. Dépôt privé, pas de jeton.
-    login().await;
-    let v = version().await;
-    assert_eq!(
-        (v["state"].as_str(), v["reason"].as_str()),
-        (Some("unknown"), Some("private"))
-    );
-    assert_eq!(v["has_token"], false);
-    assert!(calls() > 0);
-    // Une autre connexion aussitôt après réutilise le résultat.
-    login().await;
-    assert_eq!(calls(), 0);
-
-    // Jeton donné sur place : l'intégration reste désactivée.
-    hub.0.lock().unwrap().0 = format!("v{mine}");
+    // Un jeton enregistré pour les projets suivis ne sert pas ici : périmé, il bloquerait tout.
     let b = json!({"token": "ghp_x"});
     let r = app
         .call(Some(&app.admin), "PUT", "/integrations/github", b)
         .await;
     assert_eq!(r.0, 204);
+
+    // Dès la première connexion, sans intégration GitHub activée.
+    login().await;
+    let v = version().await;
+    assert_eq!(
+        (v["state"].as_str(), v["reason"].as_str()),
+        (Some("unknown"), Some("hidden"))
+    );
+    let asked = std::mem::take(&mut hub.0.lock().unwrap().1);
+    assert!(
+        !asked.is_empty() && asked.iter().all(|(_, auth)| !auth),
+        "{asked:?}"
+    );
+    // Une autre connexion aussitôt après réutilise le résultat.
+    login().await;
+    assert_eq!(calls(), 0);
+
+    let current = format!("v{mine}");
+    publish(&[&current, "v0.0.1"]);
     let v = check().await;
     assert_eq!(
         (v["state"].as_str(), &v["reason"]),
         (Some("current"), &Value::Null)
     );
-    assert_eq!(v["has_token"], true);
-    assert!(!v.to_string().contains("ghp_x"));
+    assert_eq!((&v["news"], &v["update"]), (&json!([]), &Value::Null));
+    assert!(app.st.notices.titles().is_empty());
     assert_eq!(
         v["notes"],
         format!("https://github.com/Dii4s/Homeostat/releases/tag/v{mine}")
     );
 
     calls();
-    hub.0.lock().unwrap().0 = "v99.0.1".into();
+    // Une correction d'une ancienne branche arrive en tête ; une préversion ne compte pas.
+    publish(&["v99.1.0-rc1", "v0.0.2", "v99.0.1", "v99.0.0", &current]);
     forget().await;
     login().await;
     assert_eq!(calls(), 1);
@@ -308,6 +322,20 @@ async fn own_version() {
         (Some("behind"), Some("99.0.1"))
     );
     assert_eq!(v["notes"], "https://github.com/Dii4s/Homeostat/releases");
+    let news: Vec<_> = v["news"].as_array().unwrap().iter().collect();
+    let versions: Vec<_> = news
+        .iter()
+        .map(|n| n["version"].as_str().unwrap())
+        .collect();
+    assert_eq!(versions, ["99.0.1", "99.0.0"]);
+    assert_eq!(news[0]["body"], "- **Nouveau** dans v99.0.1");
+    // Les contacts sont prévenus une fois, pas à chaque vérification.
+    check().await;
+    calls();
+    assert_eq!(
+        app.st.notices.titles(),
+        ["Homeostat 99.0.1 est publiée sur GitHub"]
+    );
 
     // Un compte sans droits peut vérifier, pas épuiser les demandes.
     let u = app.user("vide", "custom", &[]).await;

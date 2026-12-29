@@ -3,6 +3,21 @@
 Ce fichier alimente la description des Releases GitHub : une section par version, la plus récente en haut.
 La CI refuse une version sans section.
 
+## À venir
+
+- **Correction, scans refusés** : lancer le scan de tout le parc pouvait en faire échouer un ou deux, avec « erreur interne (base de données) ». Quand plusieurs hosts répondaient ensemble, la base refusait une écriture au lieu d'attendre son tour. Inventaires, alertes et relevés Portainer attendent maintenant.
+- **Correction, alertes** : quand le contrôle périodique tombait en même temps qu'un inventaire, une alerte pouvait revenir un instant à son état d'avant.
+- **Agent** : un inventaire refusé par un serveur occupé ou en redémarrage est renvoyé trois fois en moins d'une minute, au lieu de marquer le scan en échec.
+- **Version d'Homeostat** : la vérification ne demande plus de jeton GitHub. La fenêtre « Version » montre les nouveautés de toutes les versions sorties depuis la vôtre, et la commande de mise à jour à copier (paquet Debian ou Docker).
+- **Contacts** : un message à la sortie d'une nouvelle version d'Homeostat, pour les contacts qui ont l'événement « Nouvelle version sur GitHub ».
+- **Licence** : droits réservés, dans le fichier `LICENSE`.
+
+**Mise à niveau** : mettre à jour le serveur suffit pour corriger les scans.
+
+- **Agents** : facultatif. Les agents 0.3.10 et 0.3.11 profitent de la correction du serveur ; ils portent la mention « Agent ancien ».
+- **Modèle Zabbix** : inchangé, rien à réimporter.
+- **Base de données** : une migration automatique au démarrage (deux colonnes ajoutées à la table de la version publiée), aucune donnée touchée. Pour revenir ensuite à la 0.3.11, il faut restaurer une sauvegarde faite avant.
+
 ## 0.3.11
 
 - **Couleur d'un groupe** : une palette de 40 couleurs, visible dès l'ouverture de la fenêtre. Un clic suffit et l'aperçu suit. En dessous, un carré de nuances et une barre de teinte pour affiner à la souris ou au clavier. Le code `#RRGGBB` devient facultatif. Une couleur déjà prise porte un point, avec le nom du groupe au survol.

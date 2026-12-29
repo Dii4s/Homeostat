@@ -1,5 +1,6 @@
 //! Essais des vraies routes : qui voit quoi, qui peut faire quoi, double authentification.
 
+mod busy;
 mod fleet;
 mod portainer;
 

@@ -44,7 +44,7 @@ pub async fn manageable(st: &AppState, u: &CurrentUser, id: i64) -> ApiResult<St
 }
 
 async fn set_groups(st: &AppState, user: i64, groups: &[i64]) -> ApiResult<()> {
-    let mut tx = st.db.begin().await?;
+    let mut tx = crate::db::write(&st.db).await?;
     sqlx::query("DELETE FROM user_group_members WHERE user_id = ?")
         .bind(user)
         .execute(&mut *tx)
@@ -323,7 +323,7 @@ async fn save_group(
         ));
     }
     let rights = json!(rights).to_string();
-    let mut tx = st.db.begin().await?;
+    let mut tx = crate::db::write(&st.db).await?;
     let id: Option<i64> = match id {
         Some(id) => sqlx::query_scalar(
             "UPDATE user_groups SET name = ?, description = ?, rights = ?, all_hosts = ? WHERE id = ? RETURNING id",

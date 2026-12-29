@@ -166,7 +166,7 @@ pub async fn reconcile(
     presence_known: bool,
 ) -> sqlx::Result<()> {
     let now = db::now();
-    let mut tx = db.begin().await?;
+    let mut tx = crate::db::write(db).await?;
     let known: Vec<(i64, String, String, String, Option<String>)> = sqlx::query_as(
         "SELECT id, kind, key, message, resolved_at FROM alerts
          WHERE host_id = ? AND (resolved_at IS NULL OR muted = 1)",
@@ -230,6 +230,7 @@ fn presence_known(st: &AppState) -> bool {
 
 /// Après un inventaire ou un résultat de job. Une erreur ici ne doit pas les faire échouer.
 pub async fn check_host(st: &AppState, host_id: &str) {
+    let _one = st.alerts_lock.lock().await;
     let r = match api::load_host(st, host_id).await {
         Ok(h) => reconcile(&st.db, host_id, &problems(&h), presence_known(st)).await,
         Err(e) => {
@@ -244,10 +245,12 @@ pub async fn check_host(st: &AppState, host_id: &str) {
 
 /// Tâche périodique : alertes de tout le parc et relevé du jour pour la courbe du dashboard.
 pub async fn check_fleet(st: &AppState) -> sqlx::Result<()> {
+    let one = st.alerts_lock.lock().await;
     let hosts = api::load_hosts(st).await?;
     for h in &hosts {
         reconcile(&st.db, &h.id, &problems(h), presence_known(st)).await?;
     }
+    drop(one);
     if hosts.iter().any(|h| h.last_inventory_at.is_some()) {
         sqlx::query(
             "INSERT OR REPLACE INTO fleet_daily (day, hosts, pending, security) VALUES (?,?,?,?)",

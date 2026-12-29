@@ -1,0 +1,3 @@
+disallowed-methods = [
+    { path = "sqlx::Pool::begin", reason = "une transaction qui lit avant d'écrire est refusée si la base est occupée : utiliser db::write" },
+]

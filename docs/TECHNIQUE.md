@@ -889,12 +889,13 @@ paquet pris sur GitHub ne passe pas par la signature du dépôt. Le host garde s
   propose déjà cette version ou une plus récente.
 * **Ignorer cette version** la masque sur tous les hosts jusqu'à la suivante.
 * **Homeostat lui-même** : sa version s'affiche sous le logo, suivie de « à jour », de « … disponible » ou de « non
-  vérifiée ». Un clic ouvre le détail : résultat, raison d'un échec, « Vérifier maintenant ». Le serveur demande la
-  dernière Release de `Dii4s/Homeostat` à chaque connexion (un essai de moins de 5 minutes est réutilisé) et une fois
+  vérifiée ». Un clic ouvre le détail : résultat, raison d'un échec, « Vérifier maintenant », nouveautés de toutes les
+  versions sorties depuis celle installée et, pour un administrateur, la commande de mise à jour (paquet Debian ou
+  Docker, selon l'installation reconnue ; Homeostat ne la lance pas lui-même). Le serveur demande les
+  dernières Releases de `Dii4s/Homeostat` à chaque connexion (un essai de moins de 5 minutes est réutilisé) et une fois
   par jour, que l'intégration GitHub soit activée ou non ; un administrateur peut arrêter ces demandes au même
-  endroit. Ce dépôt est privé : il faut un jeton « fine-grained » limité à ce dépôt, avec *Contents* en lecture,
-  partagé avec l'intégration. Sans réponse depuis trois jours, « à jour » ne se dit plus. Rien ne se met à jour tout seul.
-* **Contacts** : `release.available`, une seule fois par version.
+  endroit. Aucun jeton n'est utilisé, même si l'intégration en a un. Les préversions sont ignorées. Sans réponse depuis trois jours, « à jour » ne se dit plus. Rien ne se met à jour tout seul.
+* **Contacts** : `release.available`, une seule fois par version, pour les projets suivis comme pour Homeostat.
 
 ### Portainer
 
@@ -1187,6 +1188,11 @@ URL de redirection à déclarer chez l'IdP : `https://<serveur>:7272/auth/oidc/c
 Fichier `<data_dir>/homeostat.db` (mode WAL, clés étrangères actives). Migrations embarquées
 (`crates/server/migrations/`) appliquées automatiquement au démarrage.
 
+SQLite n'accepte qu'une écriture à la fois. Toute transaction passe par `db::write` (`BEGIN IMMEDIATE`), qui prend le
+verrou dès le début et attend son tour jusqu'à 15 s : une transaction ordinaire qui lit avant d'écrire serait refusée
+aussitôt (`database is locked`). `clippy.toml` interdit `begin()`. Au-delà de 15 s, le serveur répond 503 et l'agent
+(≥ 0.3.12) renvoie son inventaire après 3, 10 puis 30 s environ.
+
 | Table | Contenu |
 |---|---|
 | `users` | comptes (local/ldap/oidc), hash argon2, rôle, désactivation, changement de mot de passe obligatoire, secret de double authentification (chiffré) et dernier code accepté |
@@ -1408,8 +1414,7 @@ GitHub Actions :
 * **release.yml** : après une CI verte sur `main`, si la version de `Cargo.toml` n'a pas encore de tag
   (ou sur un tag `v*` poussé à la main) : `build-release.sh`, puis l'exe obtenu est lancé sous Windows et les agents
   Linux sont installés sur Debian 12 et 13, en amd64 et arm64, puis seulement tag `v<version>` et publication d'une **GitHub Release** (debs,
-  exe Windows, binaire Linux, `install-agent.ps1`, sommes SHA-256). Visibilité de la Release =
-  celle du dépôt (privé). **Aucune image n'est publiée sur un registre** : l'image Docker est
+  exe Windows, binaire Linux, `install-agent.ps1`, sommes SHA-256). **Aucune image n'est publiée sur un registre** : l'image Docker est
   construite localement (`docker compose up -d --build`, tag `homeostat:local`).
 
 Publier une version :
@@ -1506,7 +1511,7 @@ bloquée, et garde le fichier en place.
 * **0.3.4** : l'adresse de secours (IP) demande un agent 0.3.4.
 * **0.3.5** à 0.3.9 : rien à faire sur les agents 0.3.4, sauf mention dans `CHANGELOG.md`.
 * **0.3.10** : mettre les agents à jour, une dernière fois à la main.
-* **0.3.11** : rien à faire sur les agents 0.3.10.
+* **0.3.11**, **0.3.12** : rien à faire sur les agents 0.3.10.
 
 ### Dépannage
 
@@ -1529,7 +1534,8 @@ bloquée, et garde le fichier en place.
 | Patch planifié non déclenché | Vérifier fuseau horaire, jours, la fenêtre de 59 min, et que le host est `active` |
 | Conteneur « Non vérifié » | Registre injoignable, limite de demandes atteinte ou image privée : `sudo docker login <registre>` sur la machine |
 | Installation : « pas d'agent pour … sur ce serveur » | Serveur antérieur à l'arm64 : le mettre à jour. `armhf` : système 32 bits, non pris en charge |
-| Version « non vérifiée » à côté du logo | Cliquer dessus : la raison et la solution s'affichent. Le plus souvent, pas de jeton GitHub ayant accès au dépôt privé `Dii4s/Homeostat` |
+| Version « non vérifiée » à côté du logo | Cliquer dessus : la raison s'affiche. Le plus souvent, le serveur ne joint pas `api.github.com` en HTTPS |
+| `scan en échec : HTTP 500: erreur interne (base de données)`, journal `database is locked` | Scans de plusieurs hosts arrivés ensemble (serveur < 0.3.12) : relancer le scan, mettre le serveur à jour |
 | Intégration GitHub : « injoignable » | Le serveur doit joindre `api.github.com` en HTTPS |
 | Zabbix : `401` sur `homeostat.status` | Jeton remplacé ou révoqué : remettre le nouveau dans `{$HOMEOSTAT.TOKEN}` |
 | Mot de passe admin perdu | `homeostat-server reset-password admin` |

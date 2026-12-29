@@ -29,6 +29,9 @@ pub struct AppState {
     pub monitoring_read: Mutex<Option<chrono::DateTime<chrono::Utc>>>,
     /// Une interrogation de GitHub à la fois, et réveil de la tâche qui s'en charge.
     pub github_lock: tokio::sync::Mutex<()>,
+    /// Lire l'état d'un host puis aligner ses alertes : un seul à la fois, pour qu'un état
+    /// lu plus tôt n'écrase pas un plus récent.
+    pub alerts_lock: tokio::sync::Mutex<()>,
     pub github_wake: Notify,
     pub release: crate::integrations::release::Checker,
     pub language: crate::i18n::Language,
@@ -80,6 +83,7 @@ impl AppState {
             http,
             monitoring_read: Default::default(),
             github_lock: Default::default(),
+            alerts_lock: Default::default(),
             github_wake: Notify::new(),
             release: Default::default(),
             language: Default::default(),
@@ -199,6 +203,12 @@ impl From<sqlx::Error> for ApiError {
             }
         }
         tracing::error!("base de données: {e}");
+        if crate::db::is_busy(&e) {
+            return ApiError(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "base de données occupée, réessayez".into(),
+            );
+        }
         ApiError(
             StatusCode::INTERNAL_SERVER_ERROR,
             "erreur interne (base de données)".into(),

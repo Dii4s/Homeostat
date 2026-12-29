@@ -24,6 +24,21 @@ pub async fn connect(path: &Path) -> anyhow::Result<Db> {
     Ok(pool)
 }
 
+/// Transaction qui écrit. Le verrou est pris dès le début : une transaction ordinaire qui lit
+/// avant d'écrire est refusée aussitôt (« database is locked ») si une autre écriture est en
+/// cours, sans attendre `busy_timeout`. `clippy.toml` interdit donc `begin()`.
+pub async fn write(db: &Db) -> sqlx::Result<sqlx::Transaction<'static, sqlx::Sqlite>> {
+    db.begin_with("BEGIN IMMEDIATE").await
+}
+
+/// La base est restée occupée au-delà de `busy_timeout` : réessayer plus tard suffit.
+pub fn is_busy(e: &sqlx::Error) -> bool {
+    // Le code étendu porte la cause dans l'octet de poids faible : 5 SQLITE_BUSY, 6 SQLITE_LOCKED.
+    let code = e.as_database_error().and_then(|d| d.code());
+    code.and_then(|c| c.parse::<u32>().ok())
+        .is_some_and(|c| matches!(c & 0xff, 5 | 6))
+}
+
 pub async fn setting(db: &Db, key: &str) -> sqlx::Result<Option<String>> {
     sqlx::query_scalar("SELECT value FROM settings WHERE key = ?")
         .bind(key)

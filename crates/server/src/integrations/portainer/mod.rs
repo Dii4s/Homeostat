@@ -170,7 +170,7 @@ async fn digests(
             }
         }
     }
-    let mut tx = st.db.begin().await?;
+    let mut tx = crate::db::write(&st.db).await?;
     sqlx::query("DELETE FROM portainer_images WHERE portainer_id = ?")
         .bind(p.id)
         .execute(&mut *tx)
@@ -269,7 +269,7 @@ async fn read(st: &AppState, p: &Portainer, host_id: &str, force: bool) -> anyho
         .bind(host_id)
         .fetch_one(&st.db)
         .await?;
-    let mut tx = st.db.begin().await?;
+    let mut tx = crate::db::write(&st.db).await?;
     let rejected: HashMap<String, String> = sqlx::query_as::<_, (String, String)>(
         "SELECT name, rejected FROM containers WHERE host_id = ? AND rejected IS NOT NULL",
     )

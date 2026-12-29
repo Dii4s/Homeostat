@@ -234,6 +234,10 @@ pub(super) struct Release {
     #[serde(default)]
     pub published_at: Option<String>,
     #[serde(default)]
+    pub body: Option<String>,
+    #[serde(default)]
+    pub prerelease: bool,
+    #[serde(default)]
     draft: bool,
 }
 
@@ -332,61 +336,91 @@ async fn get(
     }
 }
 
-/// Dernière version publiée. `None` : rien de nouveau depuis `etag`.
-pub(super) async fn latest(
+/// Réponse du chemin demandé sous le dépôt. `None` : rien de nouveau depuis `etag`.
+async fn published<T: serde::de::DeserializeOwned>(
     st: &AppState,
     token: Option<&str>,
     repo: &str,
-    prereleases: bool,
+    path: &str,
     etag: Option<&str>,
-) -> Result<Option<(Release, Option<String>)>, Failure> {
+) -> Found<T> {
     let base = format!("/repos/{repo}");
-    let path = if prereleases {
-        format!("{base}/releases?per_page=20")
-    } else {
-        format!("{base}/releases/latest")
-    };
-    let r = get(st, token, &path, etag).await?;
-    let status = r.status().as_u16();
-    let none = || Failure::Project("aucune version publiée sur GitHub".into());
-    match status {
+    let r = get(st, token, &format!("{base}/{path}"), etag).await?;
+    match r.status().as_u16() {
         200 => {}
         304 => return Ok(None),
         404 => {
             // Même réponse pour un projet sans version et un projet inconnu.
             return Err(match get(st, token, &base, None).await?.status().as_u16() {
-                200 => none(),
+                200 => no_release(),
                 _ => Failure::Hidden,
             });
         }
         s => return Err(Failure::Project(format!("refusé par GitHub (réponse {s})"))),
     }
     let etag = header(&r, "etag").map(String::from);
-    let unreadable = |_| Failure::Unreachable("réponse de GitHub illisible".into());
-    let release = if prereleases {
-        // Triées par date : une correction d'une ancienne branche peut arriver en tête.
-        let list: Vec<Release> = r.json().await.map_err(unreadable)?;
-        let list: Vec<Release> = list.into_iter().filter(|r| !r.draft).collect();
-        let num = |r: &Release| numbers(tag_version(repo, &r.tag_name));
-        let mut best: Option<Release> = None;
-        for r in list {
-            let better = match &best {
-                None => true,
-                Some(b) => match (num(&r), num(b)) {
-                    (Some(x), Some(y)) => compare(&x, &y) == Some(Ordering::Greater),
-                    (Some(_), None) => true,
-                    _ => false,
-                },
-            };
-            if better {
-                best = Some(r);
-            }
+    let found = r
+        .json()
+        .await
+        .map_err(|_| Failure::Unreachable("réponse de GitHub illisible".into()))?;
+    Ok(Some((found, etag)))
+}
+
+fn no_release() -> Failure {
+    Failure::Project("aucune version publiée sur GitHub".into())
+}
+
+type Found<T> = Result<Option<(T, Option<String>)>, Failure>;
+
+/// Les 20 dernières versions publiées, préversions comprises, par date.
+pub(super) async fn recent(
+    st: &AppState,
+    token: Option<&str>,
+    repo: &str,
+    etag: Option<&str>,
+) -> Found<Vec<Release>> {
+    let found = published(st, token, repo, "releases?per_page=20", etag).await?;
+    Ok(found.map(|(mut list, etag): (Vec<Release>, _)| {
+        list.retain(|r| !r.draft);
+        (list, etag)
+    }))
+}
+
+/// La plus haute des versions : une correction d'une ancienne branche peut arriver en tête.
+pub(super) fn highest(repo: &str, list: Vec<Release>) -> Result<Release, Failure> {
+    let num = |r: &Release| numbers(tag_version(repo, &r.tag_name));
+    let mut best: Option<Release> = None;
+    for r in list {
+        let better = match &best {
+            None => true,
+            Some(b) => match (num(&r), num(b)) {
+                (Some(x), Some(y)) => compare(&x, &y) == Some(Ordering::Greater),
+                (Some(_), None) => true,
+                _ => false,
+            },
+        };
+        if better {
+            best = Some(r);
         }
-        best.ok_or_else(none)?
-    } else {
-        r.json().await.map_err(unreadable)?
-    };
-    Ok(Some((release, etag)))
+    }
+    best.ok_or_else(no_release)
+}
+
+/// Dernière version publiée. `None` : rien de nouveau depuis `etag`.
+async fn latest(
+    st: &AppState,
+    token: Option<&str>,
+    repo: &str,
+    prereleases: bool,
+    etag: Option<&str>,
+) -> Found<Release> {
+    if !prereleases {
+        return published(st, token, repo, "releases/latest", etag).await;
+    }
+    let found = recent(st, token, repo, etag).await?;
+    found
+        .map(|(list, etag)| Ok((highest(repo, list)?, etag)))
+        .transpose()
 }
 
 pub(super) fn token(st: &AppState, sealed: Option<&str>) -> anyhow::Result<Option<String>> {
@@ -707,9 +741,6 @@ pub async fn configure(
     .await?;
     if fresh {
         sqlx::query("UPDATE github_projects SET next_check = NULL, etag = NULL")
-            .execute(&st.db)
-            .await?;
-        sqlx::query("UPDATE homeostat_release SET next_check = NULL, etag = NULL, reason = NULL, error = NULL")
             .execute(&st.db)
             .await?;
     }

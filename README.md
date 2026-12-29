@@ -42,7 +42,7 @@ Centralised update management for **Debian** fleets (amd64 and Raspberry Pi arm6
 | Firewall | **7272/tcp** from admin workstations (web interface) · **7171/tcp** from every managed host (agents) |
 | Repository access | Each host downloads its updates from its usual sources (Debian mirrors, Windows Update / WSUS, winget). The server does not relay packages. |
 
-The repository is private: sign in first with `gh auth login`, or download the files from the [Releases](https://github.com/Dii4s/Homeostat/releases) page in a signed-in browser.
+All the files are on the [Releases](https://github.com/Dii4s/Homeostat/releases) page.
 
 ### 1. Install the server: choose **A** or **B**
 
@@ -51,7 +51,7 @@ The repository is private: sign in first with `gh auth login`, or download the f
 1. Get the project:
 
 ```bash
-gh repo clone Dii4s/Homeostat && cd Homeostat
+git clone https://github.com/Dii4s/Homeostat.git && cd Homeostat
 ```
 
 2. In `docker-compose.yml`, replace `HOMEOSTAT_SERVER__PUBLIC_HOST: "patch.example.lan"` with your own name or IP address.
@@ -74,7 +74,7 @@ Database, PKI and logs live in the `homeostat-data` volume (`/data` in the conta
 Download the latest version:
 
 ```bash
-gh release download -R Dii4s/Homeostat -p 'homeostat-server_*_amd64.deb'
+curl -fsSL https://api.github.com/repos/Dii4s/Homeostat/releases/latest | grep -o 'https://[^"]*/homeostat-server_[^"]*_amd64\.deb' | xargs curl -fLO
 ```
 
 Install it (the package also contains the agents to hand out to the hosts):
@@ -135,7 +135,7 @@ Related settings: security only or everything, reboot (never / if required / alw
 ### 5. Get notified and monitor
 
 - **Settings → Contacts**: e-mail, Discord, Telegram, ntfy, Gotify or webhook, with a choice of events and a test button.
-- **Integrations**: Zabbix (7.0 LTS or 8.0 template to import, token to create), GitHub (projects to follow, and Homeostat's own version next to the logo: needs a token that can read this private repository) and Portainer (address and API key; its stacks then appear in the host's **Containers** tab).
+- **Integrations**: Zabbix (7.0 LTS or 8.0 template to import, token to create), GitHub (projects to follow) and Portainer (address and API key; its stacks then appear in the host's **Containers** tab).
 
 ### 6. Check
 
@@ -145,7 +145,7 @@ Related settings: security only or everything, reboot (never / if required / alw
 
 ### 7. Update Homeostat
 
-Read the release notes ([`CHANGELOG.md`](CHANGELOG.md)) and make a backup. Server first, then the agents if the notes ask for it.
+The version next to the logo tells you when a new one is out. Click it to see what's new and the command to copy; your contacts can also be notified (**New version on GitHub** event). Make a backup, then update the server first, and the agents if the notes ask for it.
 
 | Installation | Server update |
 |---|---|
@@ -191,6 +191,10 @@ cargo run -p homeostat-server -- --config dev.toml run
 ```bash
 bash packaging/build-release.sh   # debs + agents (Linux/Windows) in dist/
 ```
+
+## License
+
+All rights reserved: the code can be read, and the official releases can be used free of charge on your own machines. See [`LICENSE`](LICENSE).
 
 ---
 ---
@@ -241,7 +245,7 @@ Gestion centralisée des mises à jour pour parcs **Debian** (amd64 et Raspberry
 | Pare-feu | **7272/tcp** depuis les postes d'admin (interface web) · **7171/tcp** depuis tous les hosts gérés (agents) |
 | Accès aux dépôts | Chaque host télécharge ses MAJ depuis ses sources habituelles (miroirs Debian, Windows Update / WSUS, winget). Le serveur ne relaie pas les paquets. |
 
-Le dépôt est privé : se connecter au préalable avec `gh auth login`, ou télécharger les fichiers depuis la page [Releases](https://github.com/Dii4s/Homeostat/releases) dans un navigateur connecté.
+Tous les fichiers sont sur la page [Releases](https://github.com/Dii4s/Homeostat/releases).
 
 ### 1. Installer le serveur : choisir **A** ou **B**
 
@@ -250,7 +254,7 @@ Le dépôt est privé : se connecter au préalable avec `gh auth login`, ou tél
 1. Récupérer le projet :
 
 ```bash
-gh repo clone Dii4s/Homeostat && cd Homeostat
+git clone https://github.com/Dii4s/Homeostat.git && cd Homeostat
 ```
 
 2. Dans `docker-compose.yml`, remplacer `HOMEOSTAT_SERVER__PUBLIC_HOST: "patch.example.lan"` par votre nom/IP.
@@ -273,7 +277,7 @@ Base, PKI et journaux sont dans le volume `homeostat-data` (`/data` dans le cont
 Télécharger la dernière version :
 
 ```bash
-gh release download -R Dii4s/Homeostat -p 'homeostat-server_*_amd64.deb'
+curl -fsSL https://api.github.com/repos/Dii4s/Homeostat/releases/latest | grep -o 'https://[^"]*/homeostat-server_[^"]*_amd64\.deb' | xargs curl -fLO
 ```
 
 L'installer (le paquet contient aussi les agents à distribuer aux hosts) :
@@ -334,7 +338,7 @@ Réglages associés : sécurité seulement ou tout, redémarrage (jamais / si re
 ### 5. Être prévenu et superviser
 
 - **Paramètres → Contacts** : e-mail, Discord, Telegram, ntfy, Gotify ou webhook, avec choix des événements et bouton d'essai.
-- **Intégrations** : Zabbix (modèle 7.0 LTS ou 8.0 à importer, jeton à créer), GitHub (projets à suivre, et version d'Homeostat à côté du logo : jeton en lecture sur ce dépôt privé) et Portainer (adresse et clé API ; ses stacks apparaissent ensuite dans l'onglet **Conteneurs** du host).
+- **Intégrations** : Zabbix (modèle 7.0 LTS ou 8.0 à importer, jeton à créer), GitHub (projets à suivre) et Portainer (adresse et clé API ; ses stacks apparaissent ensuite dans l'onglet **Conteneurs** du host).
 
 ### 6. Vérifier
 
@@ -344,7 +348,7 @@ Réglages associés : sécurité seulement ou tout, redémarrage (jamais / si re
 
 ### 7. Mettre à jour Homeostat
 
-Lire les notes de la version ([`CHANGELOG.md`](CHANGELOG.md)) et faire une sauvegarde. Le serveur d'abord, puis les agents si les notes le demandent.
+La version à côté du logo dit quand une nouvelle est sortie. Un clic montre les nouveautés et la commande à copier ; les contacts peuvent aussi être prévenus (événement **Nouvelle version sur GitHub**). Faire une sauvegarde, puis le serveur d'abord, et les agents si les notes le demandent.
 
 | Installation | Mise à jour du serveur |
 |---|---|
@@ -390,3 +394,7 @@ cargo run -p homeostat-server -- --config dev.toml run
 ```bash
 bash packaging/build-release.sh   # debs + agents (Linux/Windows) dans dist/
 ```
+
+## Licence
+
+Droits réservés : le code peut être lu, et les versions officielles utilisées gratuitement sur ses propres machines. Voir [`LICENSE`](LICENSE).
