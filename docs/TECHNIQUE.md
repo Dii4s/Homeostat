@@ -171,7 +171,7 @@ homeostat/
 │   └── build-release.sh          # construit dist/ (debs + agents)
 ├── Dockerfile, docker-compose.yml
 ├── rust-toolchain.toml          # version de Rust fixée
-├── README.md, CHANGELOG.md       # installation ; notes de version, reprises dans les Releases
+├── README.md, CHANGELOG.md       # installation (anglais puis français) ; notes de version, reprises dans les Releases
 ├── .github/workflows/            # ci.yml (tests, clippy, cross Windows), docker.yml (image, non publiée), release.yml (debs, GitHub Release)
 └── docs/TECHNIQUE.md             # ce document
 ```
