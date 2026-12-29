@@ -3,7 +3,7 @@
 Ce fichier alimente la description des Releases GitHub : une section par version, la plus récente en haut.
 La CI refuse une version sans section.
 
-## À venir
+## 0.3.12
 
 - **Correction, scans refusés** : lancer le scan de tout le parc pouvait en faire échouer un ou deux, avec « erreur interne (base de données) ». Quand plusieurs hosts répondaient ensemble, la base refusait une écriture au lieu d'attendre son tour. Inventaires, alertes et relevés Portainer attendent maintenant.
 - **Correction, alertes** : quand le contrôle périodique tombait en même temps qu'un inventaire, une alerte pouvait revenir un instant à son état d'avant.
