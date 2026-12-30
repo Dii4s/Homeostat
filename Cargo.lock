@@ -1108,7 +1108,7 @@ dependencies = [
 
 [[package]]
 name = "homeostat-agent"
-version = "0.3.13"
+version = "0.3.14"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1136,7 +1136,7 @@ dependencies = [
 
 [[package]]
 name = "homeostat-common"
-version = "0.3.13"
+version = "0.3.14"
 dependencies = [
  "chrono",
  "hex",
@@ -1147,7 +1147,7 @@ dependencies = [
 
 [[package]]
 name = "homeostat-server"
-version = "0.3.13"
+version = "0.3.14"
 dependencies = [
  "anyhow",
  "argon2",

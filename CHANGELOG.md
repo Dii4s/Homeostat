@@ -5,7 +5,7 @@
 This file and its French version feed the GitHub Release descriptions: one section per version, latest first.
 CI rejects a version that is missing from either file.
 
-## Unreleased
+## 0.3.14
 
 - **Update sources**: for each Debian machine, the list of its apt repositories, with the file that declares them and whether they answer. Each update shows the repository it comes from. Homeostat changes nothing on the machine.
 - **Vulnerabilities fixed (CVE)**: each update shows the vulnerabilities it fixes, their severity, and whether attackers already exploit them. For Debian and Windows Update.

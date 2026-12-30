@@ -1645,6 +1645,8 @@ bloquée, et garde le fichier en place.
 * **0.3.10** : mettre les agents à jour, une dernière fois à la main.
 * **0.3.11**, **0.3.12** : rien à faire sur les agents 0.3.10.
 * **0.3.13** : processeur et mémoire demandent un agent 0.3.13.
+* **0.3.14** : dépôts, failles Debian, scripts, vérifications et santé des disques demandent un agent 0.3.14. Le serveur
+  télécharge les listes de failles par défaut.
 
 ### Dépannage
 

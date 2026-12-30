@@ -1636,6 +1636,8 @@ Before that, or if the agent no longer answers:
 * **0.3.10**: update the agents, by hand one last time.
 * **0.3.11**, **0.3.12**: nothing to do on 0.3.10 agents.
 * **0.3.13**: processor and memory need a 0.3.13 agent.
+* **0.3.14**: repositories, Debian vulnerabilities, scripts, checks and disk health need a 0.3.14 agent. The server downloads
+  the vulnerability lists by default.
 
 ### Troubleshooting
 

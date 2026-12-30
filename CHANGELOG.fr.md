@@ -5,7 +5,7 @@
 Ce fichier et sa version anglaise alimentent la description des Releases GitHub : une section par version, la plus récente
 en haut. La CI refuse une version absente de l'un des deux.
 
-## À venir
+## 0.3.14
 
 - **Sources des mises à jour** : pour chaque machine Debian, la liste de ses dépôts apt, avec le fichier qui les déclare et s'ils répondent. Chaque mise à jour indique le dépôt d'où elle vient. Homeostat ne change rien sur la machine.
 - **Failles corrigées (CVE)** : chaque mise à jour montre les failles qu'elle corrige, leur gravité, et si elles sont déjà exploitées par des attaquants. Pour Debian et Windows Update.
