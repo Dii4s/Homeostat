@@ -1421,7 +1421,7 @@ Publishing a version:
 Increase `workspace.package.version` in `Cargo.toml` (and `Cargo.lock`), describe the version in `CHANGELOG.md` and
 `CHANGELOG.fr.md` (`## <version>` section, required by CI in both and used in the Release, English then French), push to
 `main`: the tag and the Release are created automatically once CI is green. Only the latest commit of `main` is
-published. A `v*` tag pushed by hand also works. Tags created by the workflow (`GITHUB_TOKEN` token) do not start other
+published. During a publication, do not push anything that touches `.github/workflows`: GitHub would refuse the tag. A `v*` tag pushed by hand also works. Tags created by the workflow (`GITHUB_TOKEN` token) do not start other
 workflows: the build takes place in the same workflow. Correcting an old section of one of these two files also updates
 the description of the corresponding Release.
 

@@ -6,6 +6,8 @@ name: Release
 # - ou par un tag v* poussé à la main.
 # Ordre : construction, essai des agents (Windows, Debian 12 et 13, amd64 et arm64), puis
 # seulement tag et Release. Un agent qui ne démarre pas ne laisse donc ni tag ni Release.
+# Pendant une publication, ne rien pousser qui touche .github/workflows : GitHub refuserait le
+# tag. Le commit suivant publierait alors la version, une fois sa CI verte.
 # La description vient de CHANGELOG.md (anglais) et CHANGELOG.fr.md. Le job « notes » la remet
 # aussi à jour sur les Releases déjà publiées : corriger ces fichiers suffit.
 on:

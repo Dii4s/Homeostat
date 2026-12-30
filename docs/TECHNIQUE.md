@@ -1428,7 +1428,8 @@ Publier une version :
 Incrémenter `workspace.package.version` dans `Cargo.toml` (et `Cargo.lock`), décrire la version dans
 `CHANGELOG.md` et `CHANGELOG.fr.md` (section `## <version>`, exigée par la CI dans les deux et reprise dans la Release,
 anglais puis français), pousser sur `main` :
-le tag et la Release sont créés automatiquement une fois la CI verte. Seul le dernier commit de `main` est publié. Un tag `v*` poussé à la main
+le tag et la Release sont créés automatiquement une fois la CI verte. Seul le dernier commit de `main` est publié. Pendant une
+publication, ne rien pousser qui touche `.github/workflows` : GitHub refuserait le tag. Un tag `v*` poussé à la main
 fonctionne aussi. Les tags créés par le workflow (jeton `GITHUB_TOKEN`) ne relancent pas
 d'autres workflows : la construction se fait dans le même workflow. Corriger une ancienne section de
 l'un de ces deux fichiers met aussi à jour la description de la Release correspondante.
