@@ -1145,9 +1145,74 @@ pub async fn collect(refresh: bool) -> Result<Collected> {
         warnings,
         update_error,
         disks: disk_usage().await,
+        hardware: hardware().await,
         boot_time: boot_time(),
         failed_units: failed_units().await,
     })
+}
+
+async fn hardware() -> Option<Hardware> {
+    let lscpu = |args: &'static [&'static str]| async move {
+        match run("lscpu", args, APT_ENV, Duration::from_secs(30)).await {
+            Ok(o) => o.stdout,
+            Err(e) => {
+                tracing::warn!("lscpu : {e:#}");
+                String::new()
+            }
+        }
+    };
+    let hw = parse_hardware(
+        &lscpu(&[]).await,
+        &lscpu(&["-p=CORE,SOCKET"]).await,
+        &std::fs::read_to_string("/proc/meminfo").unwrap_or_default(),
+    );
+    (hw != Hardware::default()).then_some(hw)
+}
+
+/// `lscpu` donne le modèle, `lscpu -p=CORE,SOCKET` une ligne « cœur,processeur » par thread.
+pub fn parse_hardware(lscpu: &str, topology: &str, meminfo: &str) -> Hardware {
+    // Plusieurs modèles sur certaines cartes ARM (cœurs rapides et économes).
+    let mut models: Vec<String> = vec![];
+    for m in lscpu
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("Model name:"))
+    {
+        let m = m.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !matches!(m.as_str(), "" | "-") && !models.contains(&m) {
+            models.push(m);
+        }
+    }
+    let threads: Vec<(&str, &str)> = topology
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .filter_map(|l| l.split_once(','))
+        .collect();
+    let distinct = |v: Vec<&(&str, &str)>| {
+        v.into_iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len() as u32
+    };
+    let kib = |k: &str| {
+        meminfo
+            .lines()
+            .find_map(|l| l.strip_prefix(k))
+            .and_then(|v| v.split_whitespace().next()?.parse::<u64>().ok())
+            .unwrap_or(0)
+            * 1024
+    };
+    Hardware {
+        cpu: models.join(" + "),
+        sockets: threads
+            .iter()
+            .map(|(_, s)| *s)
+            .filter(|s| !s.is_empty())
+            .collect::<std::collections::HashSet<_>>()
+            .len() as u32,
+        cores: distinct(threads.iter().filter(|(c, _)| !c.is_empty()).collect()),
+        threads: threads.len() as u32,
+        memory_bytes: kib("MemTotal:"),
+        memory_available_bytes: kib("MemAvailable:"),
+    }
 }
 
 /// Heure de démarrage : ligne `btime` (secondes depuis l'époque) de `/proc/stat`.
@@ -1841,6 +1906,31 @@ a-la-main:
         let ok = "Hit:1 http://deb.debian.org/debian trixie InRelease\nGet:2 http://security.debian.org trixie-security InRelease [43.4 kB]\n\
                   Reading package lists...\nW: http://repo.example/dists/x/InRelease: Key is stored in legacy trusted.gpg keyring\n";
         assert!(apt_update_errors(ok).is_empty());
+    }
+
+    #[test]
+    fn hardware_from_lscpu() {
+        let mem = "MemTotal:       16473216 kB\nMemFree:  1 kB\nMemAvailable:   10485760 kB\n";
+        // Deux processeurs de deux cœurs, deux threads par cœur.
+        let topo = "# commentaire\n0,0\n1,0\n2,1\n3,1\n0,0\n1,0\n2,1\n3,1\n";
+        let hw = parse_hardware(
+            "BIOS Model name:  CPU @ 2.0GHz\nModel name:    Intel(R) Xeon(R)  CPU E5\nModel:  62\n",
+            topo,
+            mem,
+        );
+        assert_eq!(hw.cpu, "Intel(R) Xeon(R) CPU E5");
+        assert_eq!((hw.sockets, hw.cores, hw.threads), (2, 4, 8));
+        assert_eq!(hw.memory_bytes, 16473216 * 1024);
+        assert_eq!(hw.memory_available_bytes, 10485760 * 1024);
+        // Carte ARM à deux sortes de cœurs, sans numéro de processeur.
+        let arm = "Model name:  Cortex-A55\n  Model name:  Cortex-A76\n";
+        let hw = parse_hardware(arm, "0,\n1,\n", "");
+        assert_eq!(hw.cpu, "Cortex-A55 + Cortex-A76");
+        assert_eq!((hw.sockets, hw.cores, hw.threads), (0, 2, 2));
+        // Machine virtuelle sans modèle, topologie inconnue : rien d'inventé.
+        let hw = parse_hardware("Model name:  -\n", ",\n,\n", "");
+        assert_eq!((hw.cpu.as_str(), hw.cores, hw.threads), ("", 0, 2));
+        assert_eq!(parse_hardware("", "", ""), Hardware::default());
     }
 
     /// Retour 4, point O : un autre apt en cours n'est pas un dépôt injoignable.

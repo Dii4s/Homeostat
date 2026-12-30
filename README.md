@@ -134,7 +134,7 @@ Related settings: security only or everything, reboot (never / if required / alw
 
 ### 5. Get notified and monitor
 
-- **Settings → Contacts**: e-mail, Discord, Telegram, ntfy, Gotify or webhook, with a choice of events and a test button.
+- **Settings → Notifications**: e-mail, Discord, Telegram, ntfy, Gotify or webhook, with a choice of events and a test button.
 - **Integrations**: Zabbix (7.0 LTS or 8.0 template to import, token to create), GitHub (projects to follow) and Portainer (address and API key; its stacks then appear in the host's **Containers** tab).
 
 ### 6. Check
@@ -145,7 +145,7 @@ Related settings: security only or everything, reboot (never / if required / alw
 
 ### 7. Update Homeostat
 
-The version next to the logo tells you when a new one is out. Click it to see what's new and the command to copy; your contacts can also be notified (**New version on GitHub** event). Make a backup, then update the server first, and the agents if the notes ask for it.
+The version next to the logo tells you when a new one is out. Click it to see what's new and the command to copy; Homeostat can also send you a notification (**New version on GitHub** event). Make a backup, then update the server first, and the agents if the notes ask for it.
 
 | Installation | Server update |
 |---|---|
@@ -337,7 +337,7 @@ Réglages associés : sécurité seulement ou tout, redémarrage (jamais / si re
 
 ### 5. Être prévenu et superviser
 
-- **Paramètres → Contacts** : e-mail, Discord, Telegram, ntfy, Gotify ou webhook, avec choix des événements et bouton d'essai.
+- **Paramètres → Notifications** : e-mail, Discord, Telegram, ntfy, Gotify ou webhook, avec choix des événements et bouton d'essai.
 - **Intégrations** : Zabbix (modèle 7.0 LTS ou 8.0 à importer, jeton à créer), GitHub (projets à suivre) et Portainer (adresse et clé API ; ses stacks apparaissent ensuite dans l'onglet **Conteneurs** du host).
 
 ### 6. Vérifier
@@ -348,7 +348,7 @@ Réglages associés : sécurité seulement ou tout, redémarrage (jamais / si re
 
 ### 7. Mettre à jour Homeostat
 
-La version à côté du logo dit quand une nouvelle est sortie. Un clic montre les nouveautés et la commande à copier ; les contacts peuvent aussi être prévenus (événement **Nouvelle version sur GitHub**). Faire une sauvegarde, puis le serveur d'abord, et les agents si les notes le demandent.
+La version à côté du logo dit quand une nouvelle est sortie. Un clic montre les nouveautés et la commande à copier ; Homeostat peut aussi envoyer une notification (événement **Nouvelle version sur GitHub**). Faire une sauvegarde, puis le serveur d'abord, et les agents si les notes le demandent.
 
 | Installation | Mise à jour du serveur |
 |---|---|

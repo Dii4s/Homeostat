@@ -724,7 +724,7 @@ pub async fn test(
         c.target.keep_secret(&load_target(&st, id).await?);
     }
     c.target.validate()?;
-    let text = "Message d'essai : ce contact recevra bien les notifications d'Homeostat.";
+    let text = "Message d'essai : les notifications d'Homeostat arriveront bien ici.";
     let n = Notice {
         topic: "patch_success",
         level: Level::Good,

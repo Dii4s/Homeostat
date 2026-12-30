@@ -398,6 +398,7 @@ pub async fn collect(paths: &Paths) -> Result<Collected> {
         warnings,
         update_error,
         disks: disk_usage().await,
+        hardware: hardware().await,
         boot_time: boot.as_ref().and_then(|b| b.boot_time()),
         failed_units: boot.map(|b| b.failed).unwrap_or_default(),
     })
@@ -458,6 +459,44 @@ $f = @(Get-CimInstance Win32_Service -Filter \"StartMode='Auto' AND State='Stopp
         }
         Err(e) => {
             tracing::warn!("démarrage / services : {e:#}");
+            None
+        }
+    }
+}
+
+/// Processeurs et mémoire. WMI compte la mémoire en Kio.
+async fn hardware() -> Option<Hardware> {
+    let cmd =
+        "$c = @(Get-CimInstance Win32_Processor); $o = Get-CimInstance Win32_OperatingSystem; \
+@{ cpu = [string]$c[0].Name; sockets = $c.Count; \
+cores = [int]($c | Measure-Object NumberOfCores -Sum).Sum; \
+threads = [int]($c | Measure-Object NumberOfLogicalProcessors -Sum).Sum; \
+memory_bytes = [uint64]$o.TotalVisibleMemorySize * 1024; \
+memory_available_bytes = [uint64]$o.FreePhysicalMemory * 1024 } | ConvertTo-Json -Compress";
+    match run(
+        &powershell(),
+        &["-NoProfile", "-NonInteractive", "-Command", cmd],
+        &[],
+        Duration::from_secs(60),
+    )
+    .await
+    {
+        Ok(o) if o.ok() => match serde_json::from_str::<Hardware>(o.stdout.trim()) {
+            Ok(mut hw) => {
+                hw.cpu = hw.cpu.split_whitespace().collect::<Vec<_>>().join(" ");
+                Some(hw)
+            }
+            Err(e) => {
+                tracing::warn!("processeur et mémoire : {e}");
+                None
+            }
+        },
+        Ok(o) => {
+            tracing::warn!("processeur et mémoire : {}", o.combined().trim());
+            None
+        }
+        Err(e) => {
+            tracing::warn!("processeur et mémoire : {e:#}");
             None
         }
     }

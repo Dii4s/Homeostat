@@ -5,9 +5,18 @@
 This file and its French version feed the GitHub Release descriptions: one section per version, latest first.
 CI rejects a version that is missing from either file.
 
-## Unreleased
+## 0.3.13
 
+- **Rename a machine**: pencil next to its name, on its page. Zabbix, Portainer, the policy and the history follow; the machine's own hostname does not change.
+- **Processor and memory**: model, number of cores and threads, and RAM, in the machine's **System** tab.
+- **"Contacts" becomes "Notifications"**, in the settings. What is already configured stays as it is.
 - **Release notes**: in the "Version" window, in French or English depending on the application's language. GitHub Releases and the technical documentation also exist in both languages.
+
+**Upgrading**: the server first, then the agents.
+
+- **Agents**: use "Update the agent" to get the processor and memory. Older agents keep working without them.
+- **Zabbix template**: unchanged, nothing to import again.
+- **Database**: one automatic migration at startup (one column added to the hosts), no data touched. To go back to 0.3.12 afterwards, restore a backup made before the update.
 
 ## 0.3.12
 

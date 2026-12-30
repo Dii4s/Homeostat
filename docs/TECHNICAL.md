@@ -39,7 +39,7 @@ Homeostat centralises the **software inventory** and **update installation** of 
 
 | Function | Details |
 |---|---|
-| Inventory | dpkg packages (Debian), applications from the *Uninstall* registry (Windows), OS, kernel, IP, reboot required |
+| Inventory | dpkg packages (Debian), applications from the *Uninstall* registry (Windows), OS, kernel, processor, memory, IP, reboot required |
 | Update detection | `apt` (Debian, security told apart), Windows Update (WUA API, KB, MSRC severity), `winget` (third-party Windows applications) |
 | Installation | Automatic (check every 5 min, 30 min, 1 h or 1 day, installed at once), scheduled (days + time + time zone) or manual, per **host** or **host group** |
 | Targeting | *All* / *security only* scope, filter by source, exclusions with wildcards, manual selection of updates |
@@ -52,7 +52,7 @@ Homeostat centralises the **software inventory** and **update installation** of 
 | UI authentication | Local accounts (argon2), LDAP / Active Directory, OIDC (Authentik, Keycloak, Entra ID…) |
 | Deployment | Docker image **or** native `.deb` package that creates the service automatically |
 | Logs | stdout + files rotated daily (server and agents), audit in the database, full output of every job |
-| Notifications | E-mail (SMTP), Discord, Telegram, ntfy, Gotify and JSON webhook (Slack, Mattermost, Teams Workflows, n8n…), with a choice of events per contact |
+| Notifications | E-mail (SMTP), Discord, Telegram, ntfy, Gotify and JSON webhook (Slack, Mattermost, Teams Workflows, n8n…), with a choice of events for each |
 | Monitoring | **Zabbix** 7.0 LTS and 8.0 templates, in three languages, for a native or containerised server |
 | Integrations | **GitHub**: versions published but not yet in apt, reported without installing anything. **Portainer**: updates the stacks it deployed from Git |
 
@@ -141,7 +141,7 @@ homeostat/
 │   │       ├── scheduler.rs      # 30 s loop: automatic, scheduled, expiry, purge
 │   │       ├── containers.rs     # containers: inventory, eligibility, job creation
 │   │       ├── notify.rs         # events, webhook from server.toml
-│   │       ├── contacts.rs       # contacts: e-mail, Discord, Telegram, ntfy, Gotify, webhook
+│   │       ├── contacts.rs       # notifications: e-mail, Discord, Telegram, ntfy, Gotify, webhook
 │   │       ├── monitoring.rs     # /api/monitoring and Zabbix templates
 │   │       ├── integrations/     # services queried by the server: github.rs, portainer/
 │   │       ├── logging.rs        # tracing to stdout + rotated files
@@ -187,7 +187,7 @@ homeostat/
 | **7272/tcp** | browser → server | HTTPS (self-signed by default) or HTTP behind a reverse proxy | Web interface + REST API + `/install.*` + `/downloads/*` when they are needed (§ 5.2) |
 | **7171/tcp** | agent → server | HTTPS **mTLS** (internal CA) | Enrolment, long-poll, inventory, results + installation scripts/binaries |
 | agent outbound | agent → Internet/WSUS | depends on the OS | Debian repositories, Windows Update / WSUS, winget sources, Docker image registries |
-| server outbound (optional) | server → IdP / directory / contacts | HTTPS / LDAP(S) / SMTP | OIDC, LDAP, notifications |
+| server outbound (optional) | server → IdP / directory / messaging services | HTTPS / LDAP(S) / SMTP | OIDC, LDAP, notifications |
 | server outbound (optional) | server → `api.github.com` | HTTPS | GitHub integration, one request per project per day, and one for Homeostat |
 | server outbound (optional) | server → Portainer | HTTPS (9443 by default) | Portainer integration: reading every 5 min, redeployments |
 | monitoring (optional) | Zabbix → server | HTTPS on 7272 | `GET /api/monitoring` |
@@ -357,7 +357,7 @@ first five apply to the whole fleet or to some **host groups**:
 | Scheduling and bans | change policies, ban or allow an update |
 | Alerts | mark as resolved |
 | Audit | (read only) |
-| Settings | contacts, agent addresses, state of the integrations (only administrators can configure them) |
+| Settings | notifications, agent addresses, state of the integrations (only administrators can configure them) |
 | Accounts | manage accounts; never by granting or touching rights you do not have yourself |
 
 * Any right on hosts includes reading them. A host outside the scope appears nowhere (lists, search,
@@ -420,6 +420,7 @@ In 0.3.0: `Inventory.docker` (`DockerReport`: cause of the problem, points check
 In 0.3.4: `settings.servers` (server addresses, see 5.3 bis).
 In 0.3.10: `Inventory.self_update` and the `agent{version, file, sha256}` job, sent only to an agent that
 announces it (see 7.5).
+In 0.3.13: `Inventory.hardware` (processor, cores, threads, memory).
 
 **Live log** (0.2.0): during a patch, a repair or the resumption of a patch, the agent sends what has
 changed every second. `text` replaces the end of the log from byte `at`; `step` is `refresh`,
@@ -467,7 +468,7 @@ is retried 30 times (backoff up to 5 min). A job that was "sent" but never start
 
 * **Inventory**: `dpkg-query -W` (`ii` and `hi` packages, version, architecture, maintainer, project page
   if it is on GitHub, in that case with its repository according to `apt-cache policy`), `/etc/os-release`,
-  `/etc/debian_version`, running kernel, **disk space** of `/`, `/boot` and `/var` (`df -P -B1`,
+  `/etc/debian_version`, running kernel, processor (`lscpu`), memory (`/proc/meminfo`), **disk space** of `/`, `/boot` and `/var` (`df -P -B1`,
   a mount point is only listed once).
 * **Available updates**: `apt-get update` then an `apt-get -s dist-upgrade` simulation, parsing the
   `Inst package [old] (new origin [arch])` lines. **Security** = origin containing `security`
@@ -567,7 +568,8 @@ is retried 30 times (backoff up to 5 min). A job that was "sent" but never start
 
 * **Inventory**: `HKLM\…\Uninstall` registry (64-bit and 32-bit views), excluding `SystemComponent=1` and
   patches (`ParentKeyName`); OS from `CurrentVersion` (Windows 11 detected by build number ≥ 22000);
-  disk space of local volumes (`Win32_LogicalDisk`, `DriveType=3`).
+  disk space of local volumes (`Win32_LogicalDisk`, `DriveType=3`), processors (`Win32_Processor`) and
+  memory (`Win32_OperatingSystem`).
 * **Per-user applications**: the agent runs as **SYSTEM**; applications installed in a user's profile
   (`HKCU\…\Uninstall`: Teams, Zoom, VS Code "user setup", Chrome without admin rights…) are invisible to
   its winget. They are read from the **loaded** hives
@@ -820,9 +822,9 @@ most one open per host and per type:
 An alert closes by itself when the problem disappears. An operator can **mark it as resolved**: it does not
 open again as long as it is the same incident, but a new failure opens another one.
 
-### Contacts
+### Notifications
 
-**Settings → Contacts**: as many contacts as you like, each with its own events and a test button.
+**Settings → Notifications**: as many notifications as you like, each with its own events and a test button.
 
 | Channel | Settings |
 |---|---|
@@ -838,14 +840,14 @@ Docker not found, server backup failed, new version on GitHub.
 
 * Events are grouped for 5 s; beyond 3, a single message summarises them (`"event":"digest"` for a webhook).
 * A failed delivery is retried after 15 s then 2 min, unless definitively refused. The last delivery and the
-  last error are shown on the contact.
+  last error are shown on the notification.
 * Passwords, tokens and webhook URLs are in the database (to be protected along with its backups) and are never
-  returned by the API. Changing a contact's server requires entering its secret again.
+  returned by the API. Changing a notification's server requires entering its secret again.
 * STARTTLS is required when chosen: nothing is sent in clear text if the server does not offer it.
 
 ### Webhook
 
-The webhook in `server.toml` (`[notify]`) remains available alongside contacts. JSON payload (`text` field for
+The webhook in `server.toml` (`[notify]`) remains available alongside these notifications. JSON payload (`text` field for
 Slack/Mattermost/Teams, `content` for Discord):
 
 ```json
@@ -853,7 +855,7 @@ Slack/Mattermost/Teams, `content` for Discord):
  "content":"…","host":"srv-01","last_seen":"2026-12-21T23:02:52Z"}
 ```
 
-A *Webhook* contact also receives `backup.failed` (`error`) and `backup.local` (`detail`: backup made on the
+A *Webhook* notification also receives `backup.failed` (`error`) and `backup.local` (`detail`: backup made on the
 server's disk, when taking over a folder set in 0.3.4).
 
 `host.disk_low` adds `"alerts":["/boot: 120 MiB free of 470 MiB (minimum 200 MiB)"]`.
@@ -894,7 +896,7 @@ date" state and its counter.
   GitHub integration is enabled or not; an administrator can stop these requests in the same place. No token is used,
   even if the integration has one. Pre-releases are ignored. After three days without an answer, "up to date" is no
   longer claimed. Nothing updates by itself.
-* **Contacts**: `release.available`, only once per version, for followed projects as well as for Homeostat.
+* **Notifications**: `release.available`, only once per version, for followed projects as well as for Homeostat.
 
 ### Portainer
 
@@ -986,7 +988,7 @@ and CI checks that the files match.
 | Menu | Content |
 |---|---|
 | **Dashboard** | Hosts online, pending updates (including security), reboots required, successful patches over 30 days; hosts by state and by system; 30-day chart of pending updates (one reading per day, from the installation of 0.2.0); latest patches; open alerts. Every figure leads to the filtered list. |
-| **Hosts** | Filterable list (name/IP, state, need: updates, security or reboot, OS, group), multiple selection and group actions, including **Change group**. **Add a host**: available architectures, installation command, then live progress (agent connected, inventory received, ready). Host page: state, problems to deal with, tabs **Updates** (targeted installation, **Ban** / **Allow**, disks, automatic setting), **Containers** (if Docker is managed), **System** (kernel, boot, group, notes), **Network**, **Applications**, **Patches**, **Policy**. Actions: Scan, Reboot, Repair, Re-enrol, Delete, Patch. |
+| **Hosts** | Filterable list (name/IP, state, need: updates, security or reboot, OS, group), multiple selection and group actions, including **Change group**. **Add a host**: available architectures, installation command, then live progress (agent connected, inventory received, ready). Host page: state, problems to deal with, tabs **Updates** (targeted installation, **Ban** / **Allow**, disks, automatic setting), **Containers** (if Docker is managed), **System** (kernel, processor, memory, boot, group, notes), **Network**, **Applications**, **Patches**, **Policy**. Actions: Rename (pencil next to the name; the machine's hostname does not change), Scan, Reboot, Repair, Re-enrol, Delete, Patch. |
 | **Groups** | CRUD, colour (palette of 40, fine tuning or `#RRGGBB` code, or none; those of other groups are marked), members (*Add hosts*), group policy, *Scan all* / *Update containers* / *Patch all*. Moving hosts to a group that has its own policy shows a warning |
 | **Scheduling** | Global policy + table of specific policies with the next run |
 | **Software** | Fleet-wide inventory: a program/package → versions present → hosts concerned |
@@ -995,7 +997,7 @@ and CI checks that the files match.
 | **Logs** | Audit (filterable); server technical log (admin) |
 | **Users** | Accounts: role, groups, activation, reset, removal of two-factor authentication; LDAP/OIDC accounts created automatically. User groups and their rights (5.5) |
 | **Integrations** | GitHub (token, followed and suggested projects, check), Portainer (address, key, certificate), Zabbix (templates, token); state of each service |
-| **Settings** | Backup and restore (admin), contacts, agent channel (addresses, fingerprint), mandatory two-factor authentication, state of the authentication providers, downloadable agents |
+| **Settings** | Backup and restore (admin), notifications, agent channel (addresses, fingerprint), mandatory two-factor authentication, state of the authentication providers, downloadable agents |
 | **My account** (name at the bottom of the menu) | Two-factor authentication, recovery codes, password |
 
 The menu and buttons follow the account's rights (5.5); the API checks them on its side.
@@ -1017,7 +1019,7 @@ Licences: `crates/server/ui/LICENCES-TIERCES.txt`.
 * **Interface**: every text goes through `` T`…` `` or `T('…')` (`ui/i18n.js`). In the key, `{0}` is a value and
   `<1>…</1>` a tag of the sentence. Agreement in number: `plural(n, 'tâche')`, or `many(n) ? … : …`.
 * **Server**: messages stay in French in the code and in the database. They are translated on the way out
-  (`src/i18n.rs`): API responses, contacts, webhook. What has already been recorded therefore follows a change of
+  (`src/i18n.rs`): API responses, notifications, webhook. What has already been recorded therefore follows a change of
   language too.
 * **Remaining in French**: a task's log, written by the agent, the `homeostat-server` and `homeostat-agent` commands, and
   the technical log. List: `packaging/i18n/untranslated.txt`.
@@ -1205,11 +1207,11 @@ at once (`database is locked`). `clippy.toml` forbids `begin()`. Beyond 15 s, th
 | `sessions` | token hash, CSRF, expiry |
 | `oidc_states` | transient state/nonce/verifier (15 min) |
 | `groups` | host groups, with their colour |
-| `hosts` | id (UUID = certificate CN), name, declared OS, group, status, enrolment token (hash), certificate fingerprint, system information, last contact, last scheduled slot, update refresh error (and since when), disk space (`disks`, JSON), alerts already sent (`disk_low_notified`, `offline_notified`), address through which the agent reaches the server (`via`), ignored services (`ignored_units`) |
+| `hosts` | id (UUID = certificate CN), name, declared OS, group, status, enrolment token (hash), certificate fingerprint, system information, last contact, last scheduled slot, update refresh error (and since when), disk space (`disks`, JSON), processor and memory (`hardware`, JSON), alerts already sent (`disk_low_notified`, `offline_notified`), address through which the agent reaches the server (`via`), ignored services (`ignored_units`) |
 | `packages` | installed inventory (replaced at each inventory), `user_name` = account for a per-user Windows application, GitHub page (`homepage`) and apt repository (`origin`) |
 | `updates` | available updates (replaced at each inventory), APT/winget origin, WU category, `banned` = reason or NULL, `held` = held by `apt-mark hold` |
 | `containers` | containers read: image, Compose project and service, state, `banned`, `rejected` = rejected version |
-| `contacts` | notification contacts: channel and settings (secrets included), events, last delivery, last error |
+| `contacts` | notifications (Settings): channel and settings (secrets included), events, last delivery, last error |
 | `integrations` | per service: enabled, encrypted token, last contact, last error, requested wait |
 | `github_projects` | followed projects: packages, latest version, ETag, next check, ignored version, announced version |
 | `homeostat_release` | latest published version of Homeostat, last attempt and reason for a failure (one row) |
@@ -1448,9 +1450,9 @@ the description of the corresponding Release.
   backup fails and nothing is written: without it, the backup would go to the server's disk, into the empty mount point.
   Mount the share **before** setting the folder. Disk replaced or folder emptied: save the settings again and confirm.
   * Folder set in 0.3.4, without a marker: taken over if it is on a different disk from the server, or if it contains
-    backups of this server. In the latter case, contacts are notified once: 0.3.4 may have written them there because no
+    backups of this server. In the latter case, a notification is sent once: 0.3.4 may have written them there because no
     share was mounted.
-* Server stopped at the scheduled time: the backup is made when it is back. A failure notifies contacts (*Backup
+* Server stopped at the scheduled time: the backup is made when it is back. A failure sends a notification (*Backup
   failed*), with one reminder a day as long as it lasts, and can be seen in `/api/monitoring`.
 * Rotation only deletes files of **this** server: several can share a folder.
 
@@ -1509,6 +1511,7 @@ Before that, or if the agent no longer answers:
 * **0.3.5** to 0.3.9: nothing to do on 0.3.4 agents, unless stated in `CHANGELOG.md`.
 * **0.3.10**: update the agents, by hand one last time.
 * **0.3.11**, **0.3.12**: nothing to do on 0.3.10 agents.
+* **0.3.13**: processor and memory need a 0.3.13 agent.
 
 ### Troubleshooting
 

@@ -103,6 +103,20 @@ pub struct OsInfo {
     pub arch: String,
 }
 
+/// Processeur et mémoire. Une valeur inconnue reste à zéro, ou vide.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(default)]
+pub struct Hardware {
+    pub cpu: String,
+    pub sockets: u32,
+    /// Cœurs physiques, tous processeurs confondus.
+    pub cores: u32,
+    pub threads: u32,
+    pub memory_bytes: u64,
+    /// Mémoire disponible au moment de l'inventaire.
+    pub memory_available_bytes: u64,
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum PackageSource {
@@ -218,6 +232,9 @@ pub struct Inventory {
     /// Espace disque, pour alerter avant qu'un patch échoue faute de place.
     #[serde(default)]
     pub disks: Vec<DiskUsage>,
+    /// Absent d'un agent antérieur à 0.3.13.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardware: Option<Hardware>,
     /// Heure de démarrage de la machine (vérification après redémarrage). Absente
     /// d'un agent antérieur à 0.1.3.
     #[serde(default, skip_serializing_if = "Option::is_none")]

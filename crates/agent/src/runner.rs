@@ -330,6 +330,7 @@ impl Agent {
             // Windows interroge toujours Windows Update : liste fraîche.
             refreshed: refresh || cfg!(windows),
             disks: c.disks,
+            hardware: c.hardware,
             boot_time: c.boot_time,
             failed_units: c.failed_units,
             docker: None,

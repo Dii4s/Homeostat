@@ -88,6 +88,9 @@ wait_for "$VERSION" 60 "version vue par le serveur" host .agent_version
 wait_for true 180 "inventaire reçu" host '.last_inventory_at != null'
 is "$(uname -m)" "$(host .arch)" "architecture"
 is "$(uname -r)" "$(host .kernel)" "noyau"
+is "$(nproc --all)" "$(host '.hardware | fromjson | .threads')" "threads du processeur"
+is "$(awk '/^MemTotal/ { print $2 * 1024 }' /proc/meminfo)" "$(host '.hardware | fromjson | .memory_bytes')" "mémoire"
+echo "  $(host .hardware)"
 [ "$(host .package_count)" -gt 100 ] && ok "$(host .package_count) paquets"
 echo "  redémarrage requis : $(host .reboot_required) ; services en échec : $(host .failed_units)"
 

@@ -482,7 +482,7 @@ pub async fn save_inventory(
         "UPDATE hosts SET hostname = ?, os_name = ?, os_version = ?, kernel = ?, arch = ?, ip_addresses = ?,
          agent_version = ?, self_update = ?, reboot_required = ?, warnings = ?, last_inventory_at = ?,
          disks = CASE WHEN ? = '[]' THEN disks ELSE ? END,
-         boot_time = COALESCE(?, boot_time), failed_units = ? WHERE id = ?",
+         hardware = COALESCE(?, hardware), boot_time = COALESCE(?, boot_time), failed_units = ? WHERE id = ?",
     )
     .bind(&inv.hostname)
     .bind(&inv.os_info.name)
@@ -497,6 +497,7 @@ pub async fn save_inventory(
     .bind(db::now())
     .bind(serde_json::to_string(&inv.disks).unwrap())
     .bind(serde_json::to_string(&inv.disks).unwrap())
+    .bind(inv.hardware.as_ref().map(|h| serde_json::to_string(h).unwrap()))
     .bind(inv.boot_time.map(db::fmt))
     .bind(serde_json::to_string(&inv.failed_units).unwrap())
     .bind(host_id)
@@ -760,6 +761,7 @@ mod tests {
             update_error: update_error.map(String::from),
             refreshed: true,
             disks: vec![],
+            hardware: None,
             boot_time: None,
             failed_units: vec![],
             docker: None,
@@ -838,6 +840,27 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(host_state(&db).await, (1, None, None));
+    }
+
+    /// Un agent plus ancien n'envoie ni processeur ni mémoire : les derniers connus restent.
+    #[tokio::test]
+    async fn hardware_is_kept() {
+        let db = test_db::new("inventory-hardware").await;
+        let mut i = inv(vec![], None);
+        i.hardware = Some(Hardware {
+            cpu: "Xeon".into(),
+            cores: 4,
+            ..Default::default()
+        });
+        for i in [i, inv(vec![], None)] {
+            save_inventory(&db, "h1", &i).await.unwrap();
+            let hw: String = sqlx::query_scalar("SELECT hardware FROM hosts WHERE id = 'h1'")
+                .fetch_one(&db)
+                .await
+                .unwrap();
+            let hw: Hardware = serde_json::from_str(&hw).unwrap();
+            assert_eq!((hw.cpu.as_str(), hw.cores), ("Xeon", 4));
+        }
     }
 
     /// Retour 2, point B : l'inventaire non rafraîchi envoyé après un patch refusé

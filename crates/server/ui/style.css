@@ -78,6 +78,7 @@ h3 { font-size: 14px; font-weight: 600; margin: 0 0 8px; }
 .page-head .back, .page-head .back + .live { vertical-align: top; }
 .page-head .back + .live { margin-left: 14px; }
 .page-head .sub { margin-top: 3px; }
+#rename { display: inline-flex; vertical-align: middle; margin-left: 6px; }
 .page-head .back { display: inline-flex; align-items: center; gap: 5px; font-size: 13px; color: var(--ink2); margin-bottom: 4px; }
 .actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
 

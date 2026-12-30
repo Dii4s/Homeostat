@@ -38,6 +38,7 @@ pub struct Collected {
     /// Liste des MAJ non rafraîchie ou incomplète (voir `Inventory::update_error`).
     pub update_error: Option<String>,
     pub disks: Vec<DiskUsage>,
+    pub hardware: Option<Hardware>,
     pub boot_time: Option<chrono::DateTime<chrono::Utc>>,
     pub failed_units: Vec<String>,
 }
@@ -504,6 +505,7 @@ fn main() -> Result<()> {
                     update_error: c.update_error,
                     refreshed: refresh || cfg!(windows),
                     disks: c.disks,
+                    hardware: c.hardware,
                     boot_time: c.boot_time,
                     failed_units: c.failed_units,
                     docker: match runner::load_settings(&paths) {

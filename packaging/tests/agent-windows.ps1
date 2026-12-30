@@ -222,6 +222,10 @@ try {
     }
     if ($h.last_inventory_at) {
         Write-Host "  $($h.os_name) $($h.os_version) : $($h.package_count) applications, $($h.pending_updates) MAJ"
+        $hw = $h.hardware | ConvertFrom-Json
+        Write-Host "  $($h.hardware)"
+        Check ($hw.threads -eq [Environment]::ProcessorCount -and $hw.cores -ge 1 -and $hw.cpu) 'le processeur est relevé'
+        Check ($hw.memory_bytes -gt 1GB -and $hw.memory_available_bytes -lt $hw.memory_bytes) 'la mémoire est relevée'
         Write-Host "  avertissements : $($h.warnings) $($h.update_error)"
     } else { Write-Host '  pas encore reçu après 3 minutes' }
 

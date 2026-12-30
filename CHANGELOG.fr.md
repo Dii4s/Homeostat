@@ -5,9 +5,18 @@
 Ce fichier et sa version anglaise alimentent la description des Releases GitHub : une section par version, la plus récente
 en haut. La CI refuse une version absente de l'un des deux.
 
-## À venir
+## 0.3.13
 
+- **Renommer une machine** : crayon à côté de son nom, sur sa page. Zabbix, Portainer, la politique et l'historique suivent ; le nom d'hôte de la machine ne change pas.
+- **Processeur et mémoire** : modèle, nombre de cœurs et de threads, et RAM, dans l'onglet **Système** de la machine.
+- **« Contacts » devient « Notifications »**, dans les paramètres. Ce qui est déjà réglé reste en place.
 - **Notes de version** : dans la fenêtre « Version », en français ou en anglais selon la langue de l'application. Les Releases GitHub et la documentation technique existent aussi dans les deux langues.
+
+**Mise à niveau** : le serveur d'abord, puis les agents.
+
+- **Agents** : « Mettre à jour l'agent » pour avoir le processeur et la mémoire. Les agents plus anciens continuent de marcher sans.
+- **Modèle Zabbix** : inchangé, rien à réimporter.
+- **Base de données** : une migration automatique au démarrage (une colonne ajoutée aux hosts), aucune donnée touchée. Pour revenir ensuite à la 0.3.12, il faut restaurer une sauvegarde faite avant.
 
 ## 0.3.12
 

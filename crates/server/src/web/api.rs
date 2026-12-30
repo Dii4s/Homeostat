@@ -47,6 +47,7 @@ pub struct HostRow {
     pub update_error_since: Option<String>,
     /// JSON `[{mount, total_bytes, free_bytes}]`.
     pub disks: String,
+    pub hardware: Option<String>,
     /// JSON : services en échec au dernier inventaire, sans ceux à ne pas signaler.
     pub failed_units: String,
     /// JSON : services dont l'échec n'est plus signalé.
@@ -151,7 +152,7 @@ impl HostRow {
 const HOST_SELECT: &str = "
 SELECT h.id, h.name, h.os, h.group_id, g.name AS group_name, g.color AS group_color, h.status, h.notes, h.hostname, h.os_name, h.os_version,
        h.kernel, h.arch, h.ip_addresses, h.agent_version, h.self_update, h.reboot_required, h.warnings, h.update_error, h.update_error_since,
-       h.disks, h.failed_units, h.ignored_units, h.reboot_pending_since, h.reboot_job_id, h.reboot_check, h.reboot_late_notified, h.offline_notified, h.last_seen, h.last_inventory_at,
+       h.disks, h.hardware, h.failed_units, h.ignored_units, h.reboot_pending_since, h.reboot_job_id, h.reboot_check, h.reboot_late_notified, h.offline_notified, h.last_seen, h.last_inventory_at,
        h.boot_time, h.enrolled_at, h.cert_expires_at, h.via,
        h.created_at, h.enroll_expires_at,
        (SELECT COUNT(*) FROM updates u WHERE u.host_id = h.id AND u.banned IS NULL) AS pending_updates,
@@ -347,6 +348,14 @@ async fn new_token(st: &AppState, host_id: &str) -> ApiResult<EnrollInfo> {
     })
 }
 
+fn valid_name(name: &str) -> ApiResult<&str> {
+    let name = name.trim();
+    if name.is_empty() || name.len() > 128 {
+        return Err(ApiError::bad("nom invalide"));
+    }
+    Ok(name)
+}
+
 const DOCKER_DEBIAN_ONLY: &str = "conteneurs gérés uniquement sur les hosts Debian";
 
 /// Ajouter ou ranger un host dans un groupe demande la modification de ce groupe ; sans
@@ -368,10 +377,7 @@ pub async fn create_host(
     Json(n): Json<NewHost>,
 ) -> ApiResult<Json<Value>> {
     enough_for_group(&u, n.group_id)?;
-    let name = n.name.trim();
-    if name.is_empty() || name.len() > 128 {
-        return Err(ApiError::bad("nom invalide"));
-    }
+    let name = valid_name(&n.name)?;
     let os =
         OsKind::parse(&n.os).ok_or_else(|| ApiError::bad("OS invalide (debian ou windows)"))?;
     if n.docker {
@@ -477,7 +483,10 @@ pub async fn update_host(
     if p.docker == Some(true) && h.os != "debian" {
         return Err(ApiError::bad(DOCKER_DEBIAN_ONLY));
     }
-    if let Some(n) = p.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+    let mut details = String::new();
+    let name = p.name.as_deref().map(valid_name).transpose()?;
+    if let Some(n) = name.filter(|n| *n != h.name) {
+        details = format!("renommé en {n}");
         sqlx::query("UPDATE hosts SET name = ? WHERE id = ?")
             .bind(n)
             .bind(&id)
@@ -498,14 +507,14 @@ pub async fn update_host(
             .execute(&st.db)
             .await?;
     }
-    let mut details = "";
     if let Some(on) = p.docker {
         if containers::set_enabled(&st.db, &id, on).await? {
             details = if on {
                 "gestion des conteneurs activée"
             } else {
                 "gestion des conteneurs désactivée"
-            };
+            }
+            .into();
             if on && h.status == "active" {
                 // Un scan déjà en attente convient aussi.
                 let _ = policy::create_job(&st, &id, &JobKind::Scan, "system", &u.username).await;

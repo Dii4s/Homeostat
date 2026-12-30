@@ -983,6 +983,27 @@ function addHostModal(onDone) {
 }
 
 const fmtBytes = (b) => (b >= 10 * 2 ** 30 ? T`${Math.round(b / 2 ** 30)} Gio` : b >= 2 ** 30 ? T`${decimal(b / 2 ** 30)} Gio` : T`${Math.round(b / 2 ** 20)} Mio`);
+// Processeur et mémoire, relevés à chaque inventaire par un agent 0.3.13.
+function hardwareRows(h) {
+  const hw = JSON.parse(h.hardware || 'null');
+  if (!hw) return h.agent_old ? T('<dt>Processeur, mémoire</dt><dd class="muted">après la mise à jour de l\'agent</dd>') : '';
+  const cores = [hw.sockets > 1 && plural(hw.sockets, 'processeur'), hw.cores && plural(hw.cores, 'cœur'), hw.threads && plural(hw.threads, 'thread')].filter(Boolean).join(', ');
+  const used = hw.memory_available_bytes ? hw.memory_bytes - hw.memory_available_bytes : 0;
+  return T`<dt>Processeur</dt><dd>${esc(hw.cpu || '—')}${cores ? `<div class="small muted">${cores}</div>` : ''}</dd>
+    <dt>Mémoire</dt><dd>${hw.memory_bytes ? fmtBytes(hw.memory_bytes) : '—'}${used > 0 ? T`<div class="small muted">${fmtBytes(used)} utilisés au dernier inventaire</div>` : ''}</dd>`;
+}
+function renameModal(h, done) {
+  const m = modal(T('Renommer la machine'), T`<form id="rn-form"><label>Nom<input name="name" required maxlength="128" autocomplete="off" value="${esc(h.name)}"></label>
+      <p class="small muted" style="margin:0">Change le nom affiché dans Homeostat et dans les notifications. Le nom d'hôte de la machine reste le même.</p></form>`,
+  { foot: T('<button class="btn" data-close>Annuler</button><button class="btn primary" type="submit" form="rn-form">Renommer</button>') });
+  const f = $('#rn-form', m.root);
+  f.name.select();
+  f.onsubmit = async (e) => {
+    e.preventDefault();
+    await run(() => api('PATCH', `/hosts/${h.id}`, { name: f.name.value }), T('Machine renommée'));
+    m.close(); done();
+  };
+}
 function diskPanel(h) {
   const d = JSON.parse(h.disks || '[]');
   return T`<section class="panel"><h2>Espace disque</h2>${d.length ? d.map((x) => {
@@ -1077,7 +1098,7 @@ async function pageHost(id) {
     const kept = $('#tab') && $('#tab').dataset.tab === tab ? $('#tab').innerHTML : '';
     const scroll = $('.tabs')?.scrollLeft || 0;
     main().innerHTML = T`
-      <div class="page-head"><div><a class="back" href="#/hosts">${ico('arrow-left', 's')}Hosts</a>${h.active_jobs ? T('<span class="live">Tâche en cours</span>') : ''}<h1>${esc(h.name)}</h1>
+      <div class="page-head"><div><a class="back" href="#/hosts">${ico('arrow-left', 's')}Hosts</a>${h.active_jobs ? T('<span class="live">Tâche en cours</span>') : ''}<h1>${esc(h.name)}${manage ? T`<button class="icon-btn" id="rename" title="Renommer" aria-label="Renommer">${ico('pencil', 's')}</button>` : ''}</h1>
         <div class="pills">${h.state === 'error' ? statePill('online') : statePill(h.state)}
           ${active && h.last_inventory_at && seen.updates ? (h.pending_updates ? pill(h.security_updates ? 'err' : 'warn', h.security_updates ? 'shield-alert' : 'package', `${plural(h.pending_updates, 'mise à jour', 'mises à jour')}${h.security_updates ? T`, dont ${h.security_updates} de sécurité` : ''}`) : pill('ok', 'circle-check', T('À jour'))) : ''}
           ${h.pending_containers ? pill('warn', 'container', T`${plural(h.pending_containers, 'conteneur')} à mettre à jour`) : ''}
@@ -1105,6 +1126,7 @@ async function pageHost(id) {
     };
     $$('[data-act]').forEach((b) => (b.onclick = () => hostAction(h, b.dataset.act, render)));
     bindIgnore(main(), render);
+    if ($('#rename')) $('#rename').onclick = () => renameModal(h, render);
     if ($('#del')) $('#del').onclick = async () => {
       if (!(await confirmBox(T('Supprimer le host'), T`Supprimer <b>${esc(h.name)}</b> ? Son certificat agent sera révoqué et son historique effacé.`))) return;
       await run(() => api('DELETE', `/hosts/${id}`), T('Host supprimé'));
@@ -1124,6 +1146,7 @@ async function pageHost(id) {
       el.innerHTML = T`<div class="grid two"><section class="panel"><h2>Système</h2><dl class="dl">
           <dt>Distribution</dt><dd>${osName(h)}</dd><dt>Version</dt><dd>${esc(h.os_version || '—')}${h.arch ? `, ${esc(h.arch)}` : ''}</dd>
           <dt>${h.os === 'windows' ? T('Build') : T('Noyau en cours')}</dt><dd class="mono">${esc(h.kernel || '—')}</dd>
+          ${hardwareRows(h)}
           <dt>Démarrée le</dt><dd>${fmtDate(h.boot_time)}</dd><dt>Dernier redémarrage</dt><dd>${rebootCheck(h)}</dd>
           <dt>Dernier inventaire</dt><dd>${fmtDate(h.last_inventory_at)}</dd>
           <dt>Agent</dt><dd>${esc(h.agent_version || '—')}${h.cert_expires_at ? T`, certificat valable jusqu'au ${new Date(h.cert_expires_at).toLocaleDateString(I18N.locale)}` : ''}</dd></dl></section>
@@ -2030,7 +2053,7 @@ const AREAS = [
   ['policies', T('Planification et bannissements'), T('décider quoi et quand patcher'), true],
   ['alerts', T('Alertes'), T('marquer résolues'), true],
   ['audit', T('Audit'), T('lecture seulement'), false],
-  ['settings', T('Paramètres'), T('contacts, adresses des agents, état des intégrations'), false],
+  ['settings', T('Paramètres'), T('notifications, adresses des agents, état des intégrations'), false],
   ['users', T('Comptes'), T('gérer les comptes qui n\'ont pas plus de droits'), false],
 ];
 const LEVELS = [['none', T('Aucun')], ['read', T('Lecture')], ['write', T('Lecture et modification')]];
@@ -2225,7 +2248,7 @@ async function pageAccount() {
 }
 
 // ---------------------------------------------------------------------------
-// Contacts
+// Notifications (table et API : contacts)
 // ---------------------------------------------------------------------------
 const TOPICS = [['patch_failed', T('Patch en échec'), T('système ou conteneurs')], ['patch_success', T('Patch réussi'), T('système ou conteneurs')], ['presence', T('Host hors ligne'), T('et retour en ligne')],
   ['disk', T('Disque presque plein'), ''], ['reboot', T('Redémarrage'), T('confirmé ou machine pas revenue')], ['docker', T('Docker introuvable'), T('sur un host où il est attendu')], ['backup', T('Sauvegarde en échec'), T('configuration de ce serveur')],
@@ -2246,13 +2269,13 @@ const SMTP_PORT = { starttls: 587, tls: 465, none: 25 };
 function contactModal(c, done) {
   const t = c ? c.target : { kind: 'email', port: 587, security: 'starttls' };
   const events = c ? c.events : ['patch_failed', 'presence', 'disk', 'docker', 'backup'];
-  const m = modal(c ? T`Modifier ${c.name}` : T('Ajouter un contact'), T`<form id="ct-form">
+  const m = modal(c ? T`Modifier ${c.name}` : T('Ajouter une notification'), T`<form id="ct-form">
       <div class="form-row"><label>Moyen<select name="kind" ${c ? 'disabled' : ''}>${Object.entries(CONTACT).map(([k, v]) => `<option value="${k}" ${k === t.kind ? 'selected' : ''}>${v.name}</option>`).join('')}</select></label>
         <label>Nom<input name="name" required maxlength="100" value="${esc(c ? c.name : '')}" placeholder="Équipe système"></label></div>
       <div id="ct-fields"></div>
       <div class="field-title">Prévenir pour</div>
       <div class="checks block-checks">${TOPICS.map(([k, l, d]) => `<label class="inline"><input type="checkbox" name="ev" value="${k}" ${events.includes(k) ? 'checked' : ''}><span>${l}${d ? `<br><span class="muted small">${d}</span>` : ''}</span></label>`).join('')}</div>
-      ${c ? T`<label class="inline"><input type="checkbox" name="enabled" ${c.enabled ? 'checked' : ''}> Contact actif</label>` : ''}
+      ${c ? T`<label class="inline"><input type="checkbox" name="enabled" ${c.enabled ? 'checked' : ''}> Notification active</label>` : ''}
       <div class="alert hidden" id="ct-res" role="status" style="margin:14px 0 0"></div></form>`,
   { foot: T`${c ? T('<button class="btn danger" id="ct-del">Supprimer</button>') : ''}<span style="flex:1"></span><button class="btn" id="ct-test">Envoyer un essai</button><button class="btn primary" type="submit" form="ct-form">Enregistrer</button>` });
   const f = $('#ct-form', m.root);
@@ -2282,12 +2305,12 @@ function contactModal(c, done) {
   f.onsubmit = async (e) => {
     e.preventDefault();
     try { await api(c ? 'PUT' : 'POST', c ? `/contacts/${c.id}` : '/contacts', body()); } catch (x) { return say('error', x.message); }
-    m.close(); toast(T('Contact enregistré'), 'ok'); done();
+    m.close(); toast(T('Notification enregistrée'), 'ok'); done();
   };
   if ($('#ct-del', m.root)) $('#ct-del', m.root).onclick = async () => {
     m.close();
-    if (!(await confirmBox(T('Supprimer le contact'), T`<b>${esc(c.name)}</b> ne recevra plus rien.`))) return;
-    await run(() => api('DELETE', `/contacts/${c.id}`), T('Contact supprimé')); done();
+    if (!(await confirmBox(T('Supprimer la notification'), T`<b>${esc(c.name)}</b> ne recevra plus rien.`))) return;
+    await run(() => api('DELETE', `/contacts/${c.id}`), T('Notification supprimée')); done();
   };
 }
 
@@ -2296,13 +2319,13 @@ async function contactsPanel(el) {
   if (!el.isConnected) return;
   const label = Object.fromEntries(TOPICS.map(([k, l]) => [k, l]));
   const where = (t) => (t.kind === 'email' ? t.to : t.kind === 'telegram' ? T`conversation ${t.chat_id}` : t.kind === 'ntfy' ? T`${t.url}, sujet ${t.topic}` : t.kind === 'gotify' ? t.url : '');
-  el.innerHTML = T`<div class="panel-head"><h2>Contacts</h2>${can('settings') ? T`<button class="btn small" id="ct-add">${ico('plus', 's')}Ajouter</button>` : ''}</div>
-    ${list.length ? T`<div class="table-wrap"><table><thead><tr><th>Contact</th><th>Prévenu pour</th><th>Dernier envoi</th><th></th></tr></thead><tbody>${list.map((c) => `<tr class="${c.enabled ? '' : 'banned'}">
+  el.innerHTML = T`<div class="panel-head"><h2>Notifications</h2>${can('settings') ? T`<button class="btn small" id="ct-add">${ico('plus', 's')}Ajouter</button>` : ''}</div>
+    ${list.length ? T`<div class="table-wrap"><table><thead><tr><th>Notification</th><th>Envoyée pour</th><th>Dernier envoi</th><th></th></tr></thead><tbody>${list.map((c) => `<tr class="${c.enabled ? '' : 'banned'}">
       <td><b>${esc(c.name)}</b><div class="small muted" style="overflow-wrap:anywhere">${CONTACT[c.target.kind].name}${where(c.target) ? `, ${esc(where(c.target))}` : ''}</div></td>
       <td class="small muted">${c.events.length === TOPICS.length ? T('Tous les événements') : c.events.map((e) => esc(label[e] || e)).join(', ')}</td>
       <td class="small">${!c.enabled ? pill('', 'ban', T('Désactivé')) : c.last_error ? `${pill('err', 'circle-x', T('Échec'))} <span class="muted">${ago(c.error_at)}</span><div class="muted" style="overflow-wrap:anywhere">${esc(c.last_error)}</div>` : c.last_sent ? `<span class="muted">${ago(c.last_sent)}</span>` : T('<span class="muted">aucun</span>')}</td>
       <td class="num">${can('settings') ? T`<button class="btn small" data-ct="${c.id}">Modifier</button>` : ''}</td></tr>`).join('')}</tbody></table></div>`
-      : T('<div class="empty">Aucun contact. Ajoutez-en un par e-mail, Discord, Telegram, ntfy, Gotify ou webhook.</div>')}`;
+      : T('<div class="empty">Aucune notification. Ajoutez-en une par e-mail, Discord, Telegram, ntfy, Gotify ou webhook.</div>')}`;
   const again = () => contactsPanel(el);
   if ($('#ct-add', el)) $('#ct-add', el).onclick = () => contactModal(null, again);
   $$('[data-ct]', el).forEach((b) => (b.onclick = () => contactModal(list.find((c) => String(c.id) === b.dataset.ct), again)));

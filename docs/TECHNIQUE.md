@@ -39,7 +39,7 @@ Homeostat centralise l'**inventaire logiciel** et l'**application des mises à j
 
 | Fonction | Détail |
 |---|---|
-| Inventaire | Paquets dpkg (Debian), applications du registre *Uninstall* (Windows), OS, noyau, IP, redémarrage requis |
+| Inventaire | Paquets dpkg (Debian), applications du registre *Uninstall* (Windows), OS, noyau, processeur, mémoire, IP, redémarrage requis |
 | Détection des MAJ | `apt` (Debian, distinction sécurité), Windows Update (API WUA, KB, sévérité MSRC), `winget` (applications tierces Windows) |
 | Application | Automatique (vérification toutes les 5 min, 30 min, 1 h ou 1 jour, installation aussitôt), planifiée (jours + heure + fuseau) ou manuelle, par **host** ou **groupe de hosts** |
 | Ciblage | Portée *toutes* / *sécurité uniquement*, filtre par source, exclusions avec joker, sélection manuelle de MAJ |
@@ -52,7 +52,7 @@ Homeostat centralise l'**inventaire logiciel** et l'**application des mises à j
 | Auth UI | Comptes locaux (argon2), LDAP / Active Directory, OIDC (Authentik, Keycloak, Entra ID…) |
 | Déploiement | Image Docker **ou** paquet `.deb` natif qui crée le service automatiquement |
 | Journaux | stdout + fichiers à rotation quotidienne (serveur et agents), audit en base, sortie complète de chaque job |
-| Notifications | E-mail (SMTP), Discord, Telegram, ntfy, Gotify et webhook JSON (Slack, Mattermost, Teams Workflows, n8n…), avec choix des événements par contact |
+| Notifications | E-mail (SMTP), Discord, Telegram, ntfy, Gotify et webhook JSON (Slack, Mattermost, Teams Workflows, n8n…), avec choix des événements pour chacun |
 | Supervision | Modèles **Zabbix** 7.0 LTS et 8.0, en trois langues, pour un serveur natif ou en conteneur |
 | Intégrations | **GitHub** : versions publiées et pas encore dans apt, signalées sans rien installer. **Portainer** : mise à jour des stacks qu'il a déployées depuis Git |
 
@@ -142,7 +142,7 @@ homeostat/
 │   │       ├── scheduler.rs      # boucle 30 s : automatique, planifié, expiration, purge
 │   │       ├── containers.rs     # conteneurs : inventaire, éligibilité, création des jobs
 │   │       ├── notify.rs         # événements, webhook de server.toml
-│   │       ├── contacts.rs       # contacts : e-mail, Discord, Telegram, ntfy, Gotify, webhook
+│   │       ├── contacts.rs       # notifications : e-mail, Discord, Telegram, ntfy, Gotify, webhook
 │   │       ├── monitoring.rs     # /api/monitoring et modèles Zabbix
 │   │       ├── integrations/     # services interrogés par le serveur : github.rs, portainer/
 │   │       ├── logging.rs        # tracing stdout + fichiers à rotation
@@ -188,7 +188,7 @@ homeostat/
 | **7272/tcp** | navigateur → serveur | HTTPS (auto-signé par défaut) ou HTTP derrière reverse proxy | Interface web + API REST + `/install.*` + `/downloads/*` quand ils servent (§ 5.2) |
 | **7171/tcp** | agent → serveur | HTTPS **mTLS** (CA interne) | Enrôlement, long-poll, inventaire, résultats + scripts/binaires d'installation |
 | sortant agents | agent → Internet/WSUS | selon OS | dépôts Debian, Windows Update / WSUS, sources winget, registres d'images Docker |
-| sortant serveur (optionnel) | serveur → IdP / annuaire / contacts | HTTPS / LDAP(S) / SMTP | OIDC, LDAP, notifications |
+| sortant serveur (optionnel) | serveur → IdP / annuaire / messageries | HTTPS / LDAP(S) / SMTP | OIDC, LDAP, notifications |
 | sortant serveur (optionnel) | serveur → `api.github.com` | HTTPS | intégration GitHub, une demande par projet et par jour, et une pour Homeostat |
 | sortant serveur (optionnel) | serveur → Portainer | HTTPS (9443 par défaut) | intégration Portainer : relevé toutes les 5 min, redéploiements |
 | supervision (optionnel) | Zabbix → serveur | HTTPS sur 7272 | `GET /api/monitoring` |
@@ -358,7 +358,7 @@ Un **groupe d'utilisateurs** (Utilisateurs → Groupes d'utilisateurs) donne, pa
 | Planification et bannissements | modifier les politiques, bannir ou autoriser une mise à jour |
 | Alertes | marquer résolues |
 | Audit | (lecture seulement) |
-| Paramètres | contacts, adresses des agents, état des intégrations (les régler est réservé aux administrateurs) |
+| Paramètres | notifications, adresses des agents, état des intégrations (les régler est réservé aux administrateurs) |
 | Comptes | gérer les comptes ; jamais en donnant ni en touchant des droits que l'on n'a pas soi-même |
 
 * Tout droit sur des hosts donne leur lecture. Un host hors du périmètre n'apparaît nulle part (listes, recherche,
@@ -421,6 +421,7 @@ job `containers`, jamais envoyé à un agent plus ancien.
 En 0.3.4 : `settings.servers` (adresses du serveur, voir 5.3 bis).
 En 0.3.10 : `Inventory.self_update` et le job `agent{version, file, sha256}`, envoyé seulement à un agent qui l'annonce
 (voir 7.5).
+En 0.3.13 : `Inventory.hardware` (processeur, cœurs, threads, mémoire).
 
 **Journal en direct** (0.2.0) : pendant un patch, une réparation ou la reprise d'un patch, l'agent
 envoie chaque seconde ce qui a changé. `text` remplace la fin du journal à partir de l'octet `at` ;
@@ -467,7 +468,7 @@ résultat est réessayé 30 fois (backoff jusqu'à 5 min). Un job « envoyé » 
 
 * **Inventaire** : `dpkg-query -W` (paquets `ii` et `hi`, version, architecture, mainteneur, page du projet
   si elle est sur GitHub, avec alors son dépôt d'après `apt-cache policy`), `/etc/os-release`,
-  `/etc/debian_version`, noyau courant, **espace disque** de `/`, `/boot` et `/var` (`df -P -B1`,
+  `/etc/debian_version`, noyau courant, processeur (`lscpu`), mémoire (`/proc/meminfo`), **espace disque** de `/`, `/boot` et `/var` (`df -P -B1`,
   un point de montage n'est listé qu'une fois).
 * **MAJ disponibles** : `apt-get update` puis simulation `apt-get -s dist-upgrade`, analyse des
   lignes `Inst paquet [ancienne] (nouvelle origine [arch])`. **Sécurité** = origine contenant
@@ -569,7 +570,7 @@ résultat est réessayé 30 fois (backoff jusqu'à 5 min). Un job « envoyé » 
 * **Inventaire** : registre `HKLM\…\Uninstall` (vues 64 et 32 bits), en excluant
   `SystemComponent=1` et les correctifs (`ParentKeyName`) ; OS depuis `CurrentVersion`
   (détection Windows 11 par numéro de build ≥ 22000) ; espace disque des volumes locaux
-  (`Win32_LogicalDisk`, `DriveType=3`).
+  (`Win32_LogicalDisk`, `DriveType=3`), processeurs (`Win32_Processor`) et mémoire (`Win32_OperatingSystem`).
 * **Applications par utilisateur** : l'agent tourne en **SYSTEM** ; les applications installées
   dans le profil d'un utilisateur (`HKCU\…\Uninstall` : Teams, Zoom, VS Code « user setup »,
   Chrome sans droits admin…) sont invisibles de son winget. Elles sont lues dans les ruches
@@ -825,9 +826,9 @@ de l'état des hosts, au plus une ouverte par host et par type :
 Une alerte se ferme d'elle-même quand le problème disparaît. Un opérateur peut la **marquer résolue** :
 elle ne se rouvre pas tant que c'est le même incident, mais un nouvel échec en ouvre une autre.
 
-### Contacts
+### Notifications
 
-**Paramètres → Contacts** : autant de contacts que voulu, chacun avec ses événements et un bouton
+**Paramètres → Notifications** : autant de notifications que voulu, chacune avec ses événements et un bouton
 d'essai.
 
 | Moyen | Réglages |
@@ -845,21 +846,21 @@ redémarrage, Docker introuvable, sauvegarde du serveur en échec, nouvelle vers
 * Les événements sont réunis pendant 5 s ; au-delà de 3, un seul message les résume (`"event":"digest"`
   pour un webhook).
 * Un envoi raté est retenté après 15 s puis 2 min, sauf refus définitif. Le dernier envoi et la dernière
-  erreur s'affichent sur le contact.
+  erreur s'affichent sur la notification.
 * Mots de passe, jetons et URL de webhook sont dans la base (à protéger avec ses sauvegardes) et ne sont
-  jamais rendus par l'API. Changer le serveur d'un contact oblige à ressaisir son secret.
+  jamais rendus par l'API. Changer le serveur d'une notification oblige à ressaisir son secret.
 * STARTTLS est exigé quand il est choisi : pas d'envoi en clair si le serveur ne le propose pas.
 
 ### Webhook
 
-Le webhook de `server.toml` (`[notify]`) reste disponible, à côté des contacts. Charge utile JSON (champ `text` pour Slack/Mattermost/Teams, `content` pour Discord) :
+Le webhook de `server.toml` (`[notify]`) reste disponible, à côté de ces notifications. Charge utile JSON (champ `text` pour Slack/Mattermost/Teams, `content` pour Discord) :
 
 ```json
 {"event":"host.offline","text":"🔌 Homeostat — srv-01 hors ligne (dernier contact …)",
  "content":"…","host":"srv-01","last_seen":"2026-12-21T23:02:52Z"}
 ```
 
-Un contact *Webhook* reçoit en plus `backup.failed` (`error`) et `backup.local` (`detail` : sauvegarde faite sur le disque
+Une notification *Webhook* reçoit en plus `backup.failed` (`error`) et `backup.local` (`detail` : sauvegarde faite sur le disque
 du serveur, à la reprise d'un dossier réglé en 0.3.4).
 
 `host.disk_low` ajoute `"alerts":["/boot : 120 Mio libres sur 470 Mio (minimum 200 Mio)"]`.
@@ -898,7 +899,7 @@ paquet pris sur GitHub ne passe pas par la signature du dépôt. Le host garde s
   dernières Releases de `Dii4s/Homeostat` à chaque connexion (un essai de moins de 5 minutes est réutilisé) et une fois
   par jour, que l'intégration GitHub soit activée ou non ; un administrateur peut arrêter ces demandes au même
   endroit. Aucun jeton n'est utilisé, même si l'intégration en a un. Les préversions sont ignorées. Sans réponse depuis trois jours, « à jour » ne se dit plus. Rien ne se met à jour tout seul.
-* **Contacts** : `release.available`, une seule fois par version, pour les projets suivis comme pour Homeostat.
+* **Notifications** : `release.available`, une seule fois par version, pour les projets suivis comme pour Homeostat.
 
 ### Portainer
 
@@ -987,7 +988,7 @@ l'arrête, et la CI vérifie que les fichiers correspondent.
 | Menu | Contenu |
 |---|---|
 | **Dashboard** | Hosts en ligne, MAJ en attente (dont sécurité), redémarrages requis, patchs réussis sur 30 jours ; répartition des hosts par état et par système ; courbe des MAJ en attente sur 30 jours (un relevé par jour, à partir de l'installation de la 0.2.0) ; derniers patchs ; alertes ouvertes. Chaque chiffre mène à la liste filtrée. |
-| **Hosts** | Liste filtrable (nom/IP, état, besoin : MAJ, sécurité ou redémarrage, OS, groupe), sélection multiple et actions groupées, dont **Changer de groupe**. **Ajouter un host** : architectures disponibles, commande d'installation, puis suivi en direct (agent connecté, inventaire reçu, prêt). Fiche host : état, problèmes à traiter, onglets **Mises à jour** (installation ciblée, **Bannir** / **Autoriser**, disques, réglage automatique), **Conteneurs** (si Docker est géré), **Système** (noyau, démarrage, groupe, notes), **Réseau**, **Applications**, **Patchs**, **Politique**. Actions : Scanner, Redémarrer, Réparer, Réenrôler, Supprimer, Patcher. |
+| **Hosts** | Liste filtrable (nom/IP, état, besoin : MAJ, sécurité ou redémarrage, OS, groupe), sélection multiple et actions groupées, dont **Changer de groupe**. **Ajouter un host** : architectures disponibles, commande d'installation, puis suivi en direct (agent connecté, inventaire reçu, prêt). Fiche host : état, problèmes à traiter, onglets **Mises à jour** (installation ciblée, **Bannir** / **Autoriser**, disques, réglage automatique), **Conteneurs** (si Docker est géré), **Système** (noyau, processeur, mémoire, démarrage, groupe, notes), **Réseau**, **Applications**, **Patchs**, **Politique**. Actions : Renommer (crayon à côté du nom ; le nom d'hôte de la machine ne change pas), Scanner, Redémarrer, Réparer, Réenrôler, Supprimer, Patcher. |
 | **Groupes** | CRUD, couleur (palette de 40, réglage fin ou code `#RRGGBB`, ou aucune ; celles des autres groupes sont marquées), membres (*Ajouter des hosts*), politique de groupe, *Scanner tout* / *Mettre à jour les conteneurs* / *Patcher tout*. Déplacer des hosts vers un groupe qui a sa propre politique affiche un avertissement |
 | **Planification** | Politique globale + tableau des politiques spécifiques avec prochaine exécution |
 | **Logiciels** | Inventaire transverse : un logiciel/paquet → versions présentes → hosts concernés |
@@ -996,7 +997,7 @@ l'arrête, et la CI vérifie que les fichiers correspondent.
 | **Journaux** | Audit (filtrable) ; journal technique du serveur (admin) |
 | **Utilisateurs** | Comptes : rôle, groupes, activation, réinitialisation, retrait de la double authentification ; comptes LDAP/OIDC provisionnés automatiquement. Groupes d'utilisateurs et leurs droits (5.5) |
 | **Intégrations** | GitHub (jeton, projets suivis et proposés, vérification), Portainer (adresse, clé, certificat), Zabbix (modèles, jeton) ; état de chaque service |
-| **Paramètres** | Sauvegarde et restauration (admin), contacts, canal agents (adresses, empreinte), double authentification imposée, état des fournisseurs d'authentification, agents téléchargeables |
+| **Paramètres** | Sauvegarde et restauration (admin), notifications, canal agents (adresses, empreinte), double authentification imposée, état des fournisseurs d'authentification, agents téléchargeables |
 | **Mon compte** (nom en bas du menu) | Double authentification, codes de secours, mot de passe |
 
 Le menu et les boutons suivent les droits du compte (5.5) ; l'API les vérifie de son côté.
@@ -1018,7 +1019,7 @@ aucun site tiers. Licences : `crates/server/ui/LICENCES-TIERCES.txt`.
 * **Interface** : tout texte passe par `` T`…` `` ou `T('…')` (`ui/i18n.js`). Dans la clé, `{0}` est une valeur et
   `<1>…</1>` une balise de la phrase. Nombres accordés : `plural(n, 'tâche')`, ou `many(n) ? … : …`.
 * **Serveur** : les messages restent en français dans le code et en base. Ils sont traduits en sortant (`src/i18n.rs`) :
-  réponses de l'API, contacts, webhook. Ce qui est déjà enregistré suit donc aussi un changement de langue.
+  réponses de l'API, notifications, webhook. Ce qui est déjà enregistré suit donc aussi un changement de langue.
 * **Restent en français** : le journal d'une tâche, écrit par l'agent, les commandes `homeostat-server` et
   `homeostat-agent`, et le journal technique. Liste : `packaging/i18n/untranslated.txt`.
 * **CI** : `packaging/i18n/check.py` échoue si un texte n'a pas sa traduction, ou si une traduction ne sert plus.
@@ -1207,11 +1208,11 @@ aussitôt (`database is locked`). `clippy.toml` interdit `begin()`. Au-delà de 
 | `sessions` | hash du jeton, CSRF, expiration |
 | `oidc_states` | state/nonce/verifier transitoires (15 min) |
 | `groups` | groupes de hosts, avec leur couleur |
-| `hosts` | id (UUID = CN du certificat), nom, OS déclaré, groupe, statut, jeton d'enrôlement (hash), empreinte du certificat, infos système, dernier contact, dernier créneau planifié, erreur de rafraîchissement des MAJ (et depuis quand), espace disque (`disks`, JSON), alertes déjà envoyées (`disk_low_notified`, `offline_notified`), adresse par laquelle l'agent joint le serveur (`via`), services ignorés (`ignored_units`) |
+| `hosts` | id (UUID = CN du certificat), nom, OS déclaré, groupe, statut, jeton d'enrôlement (hash), empreinte du certificat, infos système, dernier contact, dernier créneau planifié, erreur de rafraîchissement des MAJ (et depuis quand), espace disque (`disks`, JSON), processeur et mémoire (`hardware`, JSON), alertes déjà envoyées (`disk_low_notified`, `offline_notified`), adresse par laquelle l'agent joint le serveur (`via`), services ignorés (`ignored_units`) |
 | `packages` | inventaire installé (remplacé à chaque inventaire), `user_name` = compte pour une application Windows par utilisateur, page GitHub (`homepage`) et dépôt apt (`origin`) |
 | `updates` | MAJ disponibles (remplacées à chaque inventaire), origine APT/winget, catégorie WU, `banned` = raison ou NULL, `held` = retenue par `apt-mark hold` |
 | `containers` | conteneurs relevés : image, projet et service Compose, état, `banned`, `rejected` = version refusée |
-| `contacts` | contacts de notification : moyen et réglages (secrets compris), événements, dernier envoi, dernière erreur |
+| `contacts` | notifications (Paramètres) : moyen et réglages (secrets compris), événements, dernier envoi, dernière erreur |
 | `integrations` | par service : activé, jeton chiffré, dernier contact, dernière erreur, attente demandée |
 | `github_projects` | projets suivis : paquets, dernière version, ETag, prochaine vérification, version ignorée, version annoncée |
 | `homeostat_release` | dernière version d'Homeostat publiée, dernier essai et raison d'un échec (une ligne) |
@@ -1458,9 +1459,9 @@ pour reconstruire le serveur **sans réenrôler un seul agent**.
   vide. Monter le partage **avant** de régler le dossier. Disque remplacé ou dossier vidé : enregistrer de nouveau les
   réglages et confirmer.
   * Dossier réglé en 0.3.4, sans témoin : repris s'il est sur un autre disque que le serveur, ou s'il contient des
-    sauvegardes de ce serveur. Dans ce second cas, les contacts sont prévenus une fois : la 0.3.4 a pu les écrire là
+    sauvegardes de ce serveur. Dans ce second cas, une notification part une fois : la 0.3.4 a pu les écrire là
     faute de partage.
-* Serveur arrêté à l'heure prévue : la sauvegarde se fait à son retour. Un échec prévient les contacts (*Sauvegarde
+* Serveur arrêté à l'heure prévue : la sauvegarde se fait à son retour. Un échec envoie une notification (*Sauvegarde
   en échec*), avec un rappel par jour tant qu'il dure, et se voit dans `/api/monitoring`.
 * La rotation ne supprime que les fichiers de **ce** serveur : plusieurs peuvent partager un dossier.
 
@@ -1520,6 +1521,7 @@ bloquée, et garde le fichier en place.
 * **0.3.5** à 0.3.9 : rien à faire sur les agents 0.3.4, sauf mention dans `CHANGELOG.fr.md`.
 * **0.3.10** : mettre les agents à jour, une dernière fois à la main.
 * **0.3.11**, **0.3.12** : rien à faire sur les agents 0.3.10.
+* **0.3.13** : processeur et mémoire demandent un agent 0.3.13.
 
 ### Dépannage
 

@@ -495,6 +495,30 @@ async fn rights_stop_at_the_group() {
     assert_eq!(n, 2);
 }
 
+#[tokio::test]
+async fn renaming_a_host() {
+    let app = App::new("renommer").await;
+    app.fleet().await;
+    let reader = app.user("lecteur", "viewer", &[]).await;
+    let name = |n: &str| json!({ "name": n });
+    let admin = |b: Value| app.call(Some(&app.admin), "PATCH", "/hosts/a", b);
+    let (s, h) = admin(name("  NAS du salon ")).await;
+    assert_eq!((s, &h["name"]), (200, &json!("NAS du salon")));
+    assert_eq!(h["group_id"], 1, "le reste ne change pas");
+    let long = "x".repeat(129);
+    for bad in ["", "   ", long.as_str()] {
+        assert_eq!(admin(name(bad)).await.0, 400, "{bad:?}");
+    }
+    let refused = app.call(Some(&reader), "PATCH", "/hosts/a", name("autre"));
+    assert_eq!(refused.await.0, 403);
+    assert_eq!(
+        app.get(&app.admin, "/hosts/a").await.1["host"]["name"],
+        "NAS du salon"
+    );
+    let audit = app.get(&app.admin, "/audit").await.1.to_string();
+    assert!(audit.contains("renommé en NAS du salon"), "{audit}");
+}
+
 /// Un gestionnaire de comptes ne peut pas se hisser au-dessus de ses droits.
 #[tokio::test]
 async fn account_managers_cannot_climb() {
