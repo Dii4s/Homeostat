@@ -69,6 +69,10 @@ pub async fn check_disks(
             .await?;
         return Ok(());
     }
+    // En maintenance, rien n'est noté : le premier inventaire d'après préviendra si besoin.
+    if crate::maintenance::active(&st.db, host_id).await? {
+        return Ok(());
+    }
     let r = sqlx::query(
         "UPDATE hosts SET disk_low_notified = 1 WHERE id = ? AND disk_low_notified = 0",
     )
@@ -108,6 +112,9 @@ pub async fn check_presence(st: &AppState) -> anyhow::Result<()> {
         };
         let online = (now - seen).num_seconds() < limit;
         if !online && notified == 0 {
+            if crate::maintenance::active(&st.db, &id).await? {
+                continue;
+            }
             let r = sqlx::query(
                 "UPDATE hosts SET offline_notified = 1 WHERE id = ? AND offline_notified = 0",
             )
@@ -343,7 +350,7 @@ pub async fn check_reboot(
     )
     .await;
     let extra = json!({ "job_id": r.job_id, "minutes": r.minutes, "failed_units": r.failed });
-    if !r.new_failed.is_empty() {
+    if !r.new_failed.is_empty() && !crate::maintenance::active(&st.db, host_id).await? {
         crate::notify::host_event(
             st,
             "host.reboot_failed_units",
@@ -401,8 +408,10 @@ pub async fn check_late_reboots(st: &AppState) -> anyhow::Result<()> {
     let timeout = st.cfg.agents.reboot_timeout_minutes.max(1);
     let rows: Vec<(String, String, String, Option<String>, Option<i64>, i64)> = sqlx::query_as(
         "SELECT id, name, reboot_pending_since, last_seen, reboot_job_id, reboot_late_notified FROM hosts
-         WHERE status = 'active' AND reboot_pending_since IS NOT NULL AND reboot_late_notified < 2",
+         WHERE status = 'active' AND reboot_pending_since IS NOT NULL AND reboot_late_notified < 2
+           AND COALESCE(maintenance_until, '') <= ?",
     )
+    .bind(db::fmt(now))
     .fetch_all(&st.db)
     .await?;
     for (id, name, since, last_seen, job_id, notified) in rows {

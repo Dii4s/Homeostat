@@ -445,15 +445,17 @@ async fn finish(
         }
         let action = if ok { "job.success" } else { "job.failed" };
         db::audit(&st.db, by, action, &host, details).await;
-        crate::notify::job_finished(
-            st,
-            &host,
-            id,
-            "containers",
-            ok,
-            r.applied.len(),
-            error.as_deref(),
-        );
+        if !crate::maintenance::active(&st.db, host_id).await? {
+            crate::notify::job_finished(
+                st,
+                &host,
+                id,
+                "containers",
+                ok,
+                r.applied.len(),
+                error.as_deref(),
+            );
+        }
     }
     crate::live::flush(st).await?;
     crate::alerts::check_host(st, host_id).await;

@@ -22,7 +22,10 @@ Centralised update management for **Debian** fleets (amd64 and Raspberry Pi arm6
 - Daily **encrypted backup**, restored from the interface
 - **Docker** or **native `.deb` package** deployment (the service is created for you)
 - Rotating log files, full audit trail, output of every patch
-- **Notifications**: e-mail, Discord, Telegram, ntfy, Gotify, webhook
+- **Notifications**: e-mail, Discord, Telegram, ntfy, Gotify, webhook, with an optional **weekly summary**
+- **Maintenance mode**: no alerts for a machine while you work on it
+- **CSV export** of the hosts
+- **[Homepage](https://gethomepage.dev) widget**: machines with security updates, updates, a pending reboot or a problem, and the list of those needing action
 - **Zabbix** 7.0 LTS and 8.0 templates, in English, French or Spanish, for a native or containerised server
 - **Portainer**: updates the stacks it deployed from Git, and goes back to the previous image on failure
 - **GitHub**: reports releases that are published but not yet in apt, without installing anything
@@ -41,6 +44,29 @@ Centralised update management for **Debian** fleets (amd64 and Raspberry Pi arm6
 | Reachable name | A DNS name or IP address **that agents will use to reach the server** (e.g. `homeostat.lab.lan`). It is written into the certificate presented to the agents. |
 | Firewall | **7272/tcp** from admin workstations (web interface) · **7171/tcp** from every managed host (agents) |
 | Repository access | Each host downloads its updates from its usual sources (Debian mirrors, Windows Update / WSUS, winget). The server does not relay packages. |
+
+**Prerequisites to install**
+
+| Where | What is needed |
+|---|---|
+| Server, native package | Debian 13 amd64 with `systemd`, plus `curl`, `sudo` and `ca-certificates` |
+| Server, Docker | `git`, and Docker with its Compose plugin (`docker compose version` must answer) |
+| Debian host | `systemd`, plus `curl`, `sudo` and `ca-certificates` |
+| Windows host | Nothing to install: Windows PowerShell 5.1 comes with Windows 10, 11 and Server 2016 or later. `winget` is optional, for third-party applications |
+
+A minimal Debian has neither `curl` nor, if a root password was set during installation, `sudo`. As `root` (`su -`), on the server and on each Debian host:
+
+```bash
+apt update && apt install -y curl sudo ca-certificates
+```
+
+Then either stay `root`, or give your account the right to use `sudo` (sign out and in again afterwards):
+
+```bash
+/usr/sbin/usermod -aG sudo <your-account>
+```
+
+Everything else is brought in by the packages: no database, web server or runtime to install.
 
 All the files are on the [Releases](https://github.com/Dii4s/Homeostat/releases) page.
 
@@ -134,8 +160,9 @@ Related settings: security only or everything, reboot (never / if required / alw
 
 ### 5. Get notified and monitor
 
-- **Settings → Notifications**: e-mail, Discord, Telegram, ntfy, Gotify or webhook, with a choice of events and a test button.
-- **Integrations**: Zabbix (7.0 LTS or 8.0 template to import, token to create), GitHub (projects to follow) and Portainer (address and API key; its stacks then appear in the host's **Containers** tab).
+- **Settings → Notifications**: e-mail, Discord, Telegram, ntfy, Gotify or webhook, with a choice of events and a test button. Tick **Weekly summary** to get the state of the fleet once a week.
+- **Integrations**: Zabbix (7.0 LTS or 8.0 template to import, token to create), GitHub (projects to follow) and Portainer (address and API key; its stacks then appear in the host's **Containers** tab), and Homepage (block to paste into `services.yaml`).
+- **Maintenance**, on a host's page: turns its alerts off for 1 h, 4 h, until tomorrow or 7 days.
 
 ### 6. Check
 
@@ -225,7 +252,10 @@ Gestion centralisée des mises à jour pour parcs **Debian** (amd64 et Raspberry
 - **Sauvegarde chiffrée** quotidienne et restauration depuis l'interface
 - Déploiement **Docker** ou **paquet `.deb` natif** (le service se crée tout seul)
 - Journaux fichiers à rotation, audit complet, sortie de chaque patch
-- **Notifications** : e-mail, Discord, Telegram, ntfy, Gotify, webhook
+- **Notifications** : e-mail, Discord, Telegram, ntfy, Gotify, webhook, avec un **résumé hebdomadaire** facultatif
+- **Mode maintenance** : aucune alerte pour une machine pendant qu'on y travaille
+- **Export CSV** des hosts
+- **Widget [Homepage](https://gethomepage.dev)** : machines avec des MAJ de sécurité, des MAJ, un redémarrage à faire ou un problème, et la liste de celles à traiter
 - Modèles **Zabbix** 7.0 LTS et 8.0, en français, anglais ou espagnol, serveur natif ou en conteneur
 - **Portainer** : met à jour les stacks qu'il a déployées depuis Git, avec retour à l'ancienne image en cas d'échec
 - **GitHub** : signale les versions publiées et pas encore dans apt, sans rien installer
@@ -244,6 +274,29 @@ Gestion centralisée des mises à jour pour parcs **Debian** (amd64 et Raspberry
 | Nom joignable | Un nom DNS ou une IP **par lequel les agents joindront le serveur** (ex. `homeostat.lab.lan`). Il est inscrit dans le certificat présenté aux agents. |
 | Pare-feu | **7272/tcp** depuis les postes d'admin (interface web) · **7171/tcp** depuis tous les hosts gérés (agents) |
 | Accès aux dépôts | Chaque host télécharge ses MAJ depuis ses sources habituelles (miroirs Debian, Windows Update / WSUS, winget). Le serveur ne relaie pas les paquets. |
+
+**Prérequis à installer**
+
+| Où | Ce qu'il faut |
+|---|---|
+| Serveur, paquet natif | Debian 13 amd64 avec `systemd`, plus `curl`, `sudo` et `ca-certificates` |
+| Serveur, Docker | `git`, et Docker avec son module Compose (`docker compose version` doit répondre) |
+| Host Debian | `systemd`, plus `curl`, `sudo` et `ca-certificates` |
+| Host Windows | Rien à installer : Windows PowerShell 5.1 est fourni avec Windows 10, 11 et Server 2016 ou plus récent. `winget` est facultatif, pour les applications tierces |
+
+Une Debian minimale n'a pas `curl` ni, si un mot de passe root a été choisi à l'installation, `sudo`. En `root` (`su -`), sur le serveur et sur chaque host Debian :
+
+```bash
+apt update && apt install -y curl sudo ca-certificates
+```
+
+Ensuite, rester en `root`, ou donner à son compte le droit d'utiliser `sudo` (se déconnecter puis se reconnecter après) :
+
+```bash
+/usr/sbin/usermod -aG sudo <votre-compte>
+```
+
+Le reste vient avec les paquets : ni base de données, ni serveur web, ni environnement d'exécution à installer.
 
 Tous les fichiers sont sur la page [Releases](https://github.com/Dii4s/Homeostat/releases).
 
@@ -337,8 +390,9 @@ Réglages associés : sécurité seulement ou tout, redémarrage (jamais / si re
 
 ### 5. Être prévenu et superviser
 
-- **Paramètres → Notifications** : e-mail, Discord, Telegram, ntfy, Gotify ou webhook, avec choix des événements et bouton d'essai.
-- **Intégrations** : Zabbix (modèle 7.0 LTS ou 8.0 à importer, jeton à créer), GitHub (projets à suivre) et Portainer (adresse et clé API ; ses stacks apparaissent ensuite dans l'onglet **Conteneurs** du host).
+- **Paramètres → Notifications** : e-mail, Discord, Telegram, ntfy, Gotify ou webhook, avec choix des événements et bouton d'essai. Cocher **Résumé hebdomadaire** pour recevoir l'état du parc une fois par semaine.
+- **Intégrations** : Zabbix (modèle 7.0 LTS ou 8.0 à importer, jeton à créer), GitHub (projets à suivre) et Portainer (adresse et clé API ; ses stacks apparaissent ensuite dans l'onglet **Conteneurs** du host), et Homepage (bloc à coller dans `services.yaml`).
+- **Maintenance**, sur la page d'un host : coupe ses alertes pendant 1 h, 4 h, jusqu'au lendemain ou 7 jours.
 
 ### 6. Vérifier
 

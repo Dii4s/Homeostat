@@ -53,7 +53,7 @@ Homeostat centralise l'**inventaire logiciel** et l'**application des mises à j
 | Déploiement | Image Docker **ou** paquet `.deb` natif qui crée le service automatiquement |
 | Journaux | stdout + fichiers à rotation quotidienne (serveur et agents), audit en base, sortie complète de chaque job |
 | Notifications | E-mail (SMTP), Discord, Telegram, ntfy, Gotify et webhook JSON (Slack, Mattermost, Teams Workflows, n8n…), avec choix des événements pour chacun |
-| Supervision | Modèles **Zabbix** 7.0 LTS et 8.0, en trois langues, pour un serveur natif ou en conteneur |
+| Supervision | Modèles **Zabbix** 7.0 LTS et 8.0, en trois langues, pour un serveur natif ou en conteneur ; widget **Homepage** |
 | Intégrations | **GitHub** : versions publiées et pas encore dans apt, signalées sans rien installer. **Portainer** : mise à jour des stacks qu'il a déployées depuis Git |
 
 **Ce que Homeostat n'est pas** : un miroir de paquets (les agents téléchargent depuis leurs
@@ -143,7 +143,9 @@ homeostat/
 │   │       ├── containers.rs     # conteneurs : inventaire, éligibilité, création des jobs
 │   │       ├── notify.rs         # événements, webhook de server.toml
 │   │       ├── contacts.rs       # notifications : e-mail, Discord, Telegram, ntfy, Gotify, webhook
-│   │       ├── monitoring.rs     # /api/monitoring et modèles Zabbix
+│   │       ├── monitoring.rs     # /api/monitoring, /api/homepage et modèles Zabbix
+│   │       ├── maintenance.rs    # mode maintenance d'un host
+│   │       ├── weekly.rs         # résumé hebdomadaire
 │   │       ├── integrations/     # services interrogés par le serveur : github.rs, portainer/
 │   │       ├── logging.rs        # tracing stdout + fichiers à rotation
 │   │       └── web/              # API REST UI : auth.rs (local/LDAP/OIDC), mfa.rs, api.rs, console.rs, users.rs
@@ -191,7 +193,7 @@ homeostat/
 | sortant serveur (optionnel) | serveur → IdP / annuaire / messageries | HTTPS / LDAP(S) / SMTP | OIDC, LDAP, notifications |
 | sortant serveur (optionnel) | serveur → `api.github.com` | HTTPS | intégration GitHub, une demande par projet et par jour, et une pour Homeostat |
 | sortant serveur (optionnel) | serveur → Portainer | HTTPS (9443 par défaut) | intégration Portainer : relevé toutes les 5 min, redéploiements |
-| supervision (optionnel) | Zabbix → serveur | HTTPS sur 7272 | `GET /api/monitoring` |
+| supervision (optionnel) | Zabbix, Homepage → serveur | HTTPS sur 7272 | `GET /api/monitoring`, `GET /api/homepage` |
 
 Règles de pare-feu minimales : autoriser **7171** depuis les réseaux des agents, **7272** depuis
 les postes d'administration. Aucun port entrant sur les agents.
@@ -841,7 +843,7 @@ d'essai.
 | Webhook | URL ; reçoit le JSON décrit ci-dessous |
 
 Événements au choix : patch en échec, patch réussi, host hors ligne et retour, disque presque plein,
-redémarrage, Docker introuvable, sauvegarde du serveur en échec, nouvelle version sur GitHub.
+redémarrage, Docker introuvable, sauvegarde du serveur en échec, nouvelle version sur GitHub, résumé hebdomadaire.
 
 * Les événements sont réunis pendant 5 s ; au-delà de 3, un seul message les résume (`"event":"digest"`
   pour un webhook).
@@ -850,6 +852,22 @@ redémarrage, Docker introuvable, sauvegarde du serveur en échec, nouvelle vers
 * Mots de passe, jetons et URL de webhook sont dans la base (à protéger avec ses sauvegardes) et ne sont
   jamais rendus par l'API. Changer le serveur d'une notification oblige à ressaisir son secret.
 * STARTTLS est exigé quand il est choisi : pas d'envoi en clair si le serveur ne le propose pas.
+
+**Résumé hebdomadaire** : un message par semaine aux notifications qui ont cet événement (désactivé par défaut), lundi à
+8 h sauf réglage contraire (*Jour et heure*, ou *Envoyer maintenant*). Il donne les patchs réussis et en échec des
+7 derniers jours, puis les machines hors ligne, en échec, au disque presque plein, avec des MAJ en attente ou à
+redémarrer. Il porte sur tout le parc.
+
+### Mode maintenance
+
+Bouton *Maintenance* de la fiche host (droit *Alertes*), jusqu'à 30 jours par l'API. Jusqu'à la fin :
+
+* aucune alerte ne s'ouvre et aucune notification de problème ne part pour ce host ; les alertes déjà ouvertes se ferment normalement ;
+* il ne compte plus dans « Problèmes » du widget Homepage, et les déclencheurs Zabbix de ce host se taisent ;
+* les patchs automatiques et planifiés **continuent**.
+
+À la fin, ce qui dure encore apparaît dans *Alertes*. Un message part aussi pour une machine toujours hors ligne, un disque
+presque plein ou un redémarrage non terminé, mais pas pour un patch raté pendant la maintenance. Mise en place et fin sont dans l'audit (`host.maintenance`).
 
 ### Webhook
 
@@ -865,7 +883,7 @@ du serveur, à la reprise d'un dossier réglé en 0.3.4).
 
 `host.disk_low` ajoute `"alerts":["/boot : 120 Mio libres sur 470 Mio (minimum 200 Mio)"]`.
 
-`release.available` (intégration GitHub) porte `project`, `version` et `url`.
+`release.available` (intégration GitHub) porte `project`, `version` et `url`. `report.weekly` porte le résumé dans `text`.
 
 ### Intégrations
 
@@ -979,6 +997,25 @@ Modifier un modèle : éditer `packaging/zabbix/generate.py` (textes français) 
 `generate.py` (`python3-yaml`) ; il écrit les six fichiers, embarqués dans le serveur. Un texte sans traduction
 l'arrête, et la CI vérifie que les fichiers correspondent.
 
+En maintenance, un host a `maintenance` à `true` dans la réponse, et ses quatre déclencheurs (hors ligne, disque, dernier
+patch, Docker) se taisent. Le modèle marche aussi avec un serveur plus ancien : l'élément vaut alors 0.
+
+### Widget Homepage
+
+**Intégrations → Homepage → Créer le bloc à coller** : le bloc va dans le `services.yaml` de Homepage. Il utilise son widget
+`customapi`, sans rien installer. Le jeton n'est affiché qu'une fois, ne sert qu'à cette lecture et est indépendant de
+celui de Zabbix. L'adresse doit être joignable depuis le serveur de Homepage.
+
+| Case | Nombre de machines |
+|---|---|
+| Sécurité | avec au moins une MAJ de sécurité |
+| Mises à jour | avec au moins une MAJ, sécurité ou non, ou un conteneur à mettre à jour |
+| À redémarrer | avec un redémarrage à faire |
+| Problèmes | hors ligne, dernier patch en échec ou disque presque plein ; pas pendant une maintenance |
+
+Homepage montre quatre cases au plus par widget. Sous les cases, la liste des machines à traiter (les problèmes d'abord),
+avec un lien vers leur fiche.
+
 ---
 
 ## 10. Interface web et API REST (7272)
@@ -988,7 +1025,7 @@ l'arrête, et la CI vérifie que les fichiers correspondent.
 | Menu | Contenu |
 |---|---|
 | **Dashboard** | Hosts en ligne, MAJ en attente (dont sécurité), redémarrages requis, patchs réussis sur 30 jours ; répartition des hosts par état et par système ; courbe des MAJ en attente sur 30 jours (un relevé par jour, à partir de l'installation de la 0.2.0) ; derniers patchs ; alertes ouvertes. Chaque chiffre mène à la liste filtrée. |
-| **Hosts** | Liste filtrable (nom/IP, état, besoin : MAJ, sécurité ou redémarrage, OS, groupe), sélection multiple et actions groupées, dont **Changer de groupe**. **Ajouter un host** : architectures disponibles, commande d'installation, puis suivi en direct (agent connecté, inventaire reçu, prêt). Fiche host : état, problèmes à traiter, onglets **Mises à jour** (installation ciblée, **Bannir** / **Autoriser**, disques, réglage automatique), **Conteneurs** (si Docker est géré), **Système** (noyau, processeur, mémoire, démarrage, groupe, notes), **Réseau**, **Applications**, **Patchs**, **Politique**. Actions : Renommer (crayon à côté du nom ; le nom d'hôte de la machine ne change pas), Scanner, Redémarrer, Réparer, Réenrôler, Supprimer, Patcher. |
+| **Hosts** | Liste filtrable (nom/IP, état, besoin : MAJ, sécurité ou redémarrage, OS, groupe), sélection multiple et actions groupées, dont **Changer de groupe**. **Exporter** : les hosts affichés, en CSV. **Ajouter un host** : architectures disponibles, commande d'installation, puis suivi en direct (agent connecté, inventaire reçu, prêt). Fiche host : état, problèmes à traiter, onglets **Mises à jour** (installation ciblée, **Bannir** / **Autoriser**, disques, réglage automatique), **Conteneurs** (si Docker est géré), **Système** (noyau, processeur, mémoire, démarrage, groupe, notes), **Réseau**, **Applications**, **Patchs**, **Politique**. Actions : Renommer (crayon à côté du nom ; le nom d'hôte de la machine ne change pas), Scanner, Redémarrer, Réparer, Réenrôler, Supprimer, Patcher. |
 | **Groupes** | CRUD, couleur (palette de 40, réglage fin ou code `#RRGGBB`, ou aucune ; celles des autres groupes sont marquées), membres (*Ajouter des hosts*), politique de groupe, *Scanner tout* / *Mettre à jour les conteneurs* / *Patcher tout*. Déplacer des hosts vers un groupe qui a sa propre politique affiche un avertissement |
 | **Planification** | Politique globale + tableau des politiques spécifiques avec prochaine exécution |
 | **Logiciels** | Inventaire transverse : un logiciel/paquet → versions présentes → hosts concernés |
@@ -996,7 +1033,7 @@ l'arrête, et la CI vérifie que les fichiers correspondent.
 | **Alertes** | Ouvertes et résolues, avec gravité, durée et auteur de la résolution |
 | **Journaux** | Audit (filtrable) ; journal technique du serveur (admin) |
 | **Utilisateurs** | Comptes : rôle, groupes, activation, réinitialisation, retrait de la double authentification ; comptes LDAP/OIDC provisionnés automatiquement. Groupes d'utilisateurs et leurs droits (5.5) |
-| **Intégrations** | GitHub (jeton, projets suivis et proposés, vérification), Portainer (adresse, clé, certificat), Zabbix (modèles, jeton) ; état de chaque service |
+| **Intégrations** | GitHub (jeton, projets suivis et proposés, vérification), Portainer (adresse, clé, certificat), Zabbix (modèles, jeton), Homepage (bloc à coller) ; état de chaque service |
 | **Paramètres** | Sauvegarde et restauration (admin), notifications, canal agents (adresses, empreinte), double authentification imposée, état des fournisseurs d'authentification, agents téléchargeables |
 | **Mon compte** (nom en bas du menu) | Double authentification, codes de secours, mot de passe |
 
@@ -1049,6 +1086,7 @@ Droits : rubrique et niveau (5.5), « L » lecture, « M » modification, sur le
 | POST | `/hosts/group` `{host_ids[], group_id \| null}` → `{moved, skipped}`, une ligne d'audit par host | hosts M (host et groupe d'arrivée) |
 | GET/PATCH/DELETE | `/hosts/{id}` | hosts L · M |
 | POST | `/hosts/{id}/units` `{unit, ignored}` (service à ne plus signaler) | alertes M |
+| POST | `/hosts/{id}/maintenance` `{until}` (date de fin, ou `null` pour finir) | alertes M |
 | POST | `/hosts/{id}/token` (nouveau jeton + commandes) | hosts M |
 | GET | `/hosts/{id}/packages?search&source` · `/hosts/{id}/updates` · `/hosts/{id}/containers` | hosts · tâches · conteneurs L |
 | POST | `/hosts/{id}/actions` `{action: scan\|upgrade\|containers\|reboot\|repair\|agent, scope?, reboot?, only?[], apply?, from_job?}` | tâches ou conteneurs M |
@@ -1064,7 +1102,10 @@ Droits : rubrique et niveau (5.5), « L » lecture, « M » modification, sur le
 | PUT | `/settings/addresses` `{fallbacks: null \| [..]}` | paramètres M |
 | PUT | `/settings/mfa` `{required: none\|write\|all}` | admin |
 | GET/POST | `/contacts` · PUT/DELETE `/contacts/{id}` · POST `/contacts/test` | paramètres L · M |
+| GET/PUT | `/contacts/weekly` `{day, time, timezone}` · POST `/contacts/weekly/run` | paramètres L · M |
 | GET | `/monitoring` (état du parc) | jeton Zabbix |
+| GET | `/homepage` (compteurs et machines à traiter) | jeton Homepage |
+| POST/DELETE | `/homepage/token` | admin |
 | POST/DELETE | `/monitoring/token` | admin |
 | GET | `/monitoring/templates/zabbix-{7.0\|8.0}[-en\|-es].yaml` | connecté |
 | GET | `/integrations` (projets GitHub : admin seulement) | paramètres L |
@@ -1208,7 +1249,7 @@ aussitôt (`database is locked`). `clippy.toml` interdit `begin()`. Au-delà de 
 | `sessions` | hash du jeton, CSRF, expiration |
 | `oidc_states` | state/nonce/verifier transitoires (15 min) |
 | `groups` | groupes de hosts, avec leur couleur |
-| `hosts` | id (UUID = CN du certificat), nom, OS déclaré, groupe, statut, jeton d'enrôlement (hash), empreinte du certificat, infos système, dernier contact, dernier créneau planifié, erreur de rafraîchissement des MAJ (et depuis quand), espace disque (`disks`, JSON), processeur et mémoire (`hardware`, JSON), alertes déjà envoyées (`disk_low_notified`, `offline_notified`), adresse par laquelle l'agent joint le serveur (`via`), services ignorés (`ignored_units`) |
+| `hosts` | id (UUID = CN du certificat), nom, OS déclaré, groupe, statut, jeton d'enrôlement (hash), empreinte du certificat, infos système, dernier contact, dernier créneau planifié, erreur de rafraîchissement des MAJ (et depuis quand), espace disque (`disks`, JSON), processeur et mémoire (`hardware`, JSON), fin de maintenance (`maintenance_until`), alertes déjà envoyées (`disk_low_notified`, `offline_notified`), adresse par laquelle l'agent joint le serveur (`via`), services ignorés (`ignored_units`) |
 | `packages` | inventaire installé (remplacé à chaque inventaire), `user_name` = compte pour une application Windows par utilisateur, page GitHub (`homepage`) et dépôt apt (`origin`) |
 | `updates` | MAJ disponibles (remplacées à chaque inventaire), origine APT/winget, catégorie WU, `banned` = raison ou NULL, `held` = retenue par `apt-mark hold` |
 | `containers` | conteneurs relevés : image, projet et service Compose, état, `banned`, `rejected` = version refusée |
@@ -1224,7 +1265,7 @@ aussitôt (`database is locked`). `clippy.toml` interdit `begin()`. Au-delà de 
 | `alerts` | alertes ouvertes et résolues : host, type, gravité, message, job, dates, auteur de la résolution |
 | `fleet_daily` | un relevé par jour : hosts, MAJ en attente, dont sécurité (courbe du dashboard) |
 | `audit_log` | piste d'audit |
-| `settings` | clé/valeur : jeton Zabbix (empreinte), obligation de double authentification, adresses de secours, réglage et état des sauvegardes (mot de passe : seulement la clé dérivée, chiffrée) |
+| `settings` | clé/valeur : jetons Zabbix et Homepage (empreintes), résumé hebdomadaire, obligation de double authentification, adresses de secours, réglage et état des sauvegardes (mot de passe : seulement la clé dérivée, chiffrée) |
 
 ---
 
@@ -1578,7 +1619,7 @@ Limites actuelles :
 * Conteneurs : Docker Compose sous Debian seulement (ni Swarm, ni Podman, ni Docker Desktop sous Windows).
 * Portainer : stacks Docker Compose déployées depuis Git seulement.
 * LDAP/OIDC configurés par fichier (pas encore depuis l'UI).
-* Pas d'export de rapports (CSV/PDF) ni de métriques Prometheus.
+* Pas de rapport PDF ni de métriques Prometheus. L'export CSV porte sur la liste des hosts.
 
 Suggestions d'évolution (par priorité) :
 
@@ -1587,6 +1628,6 @@ Suggestions d'évolution (par priorité) :
 3. **Vagues / canary** : patcher d'abord un sous-groupe, attendre N heures sans échec, puis le reste.
 4. **Fenêtres de maintenance** (début/fin) et report automatique.
 5. **Corrélation CVE** (Debian Security Tracker / MSRC) et score de risque par host.
-6. Export **CSV/PDF** de conformité, endpoint **/metrics** Prometheus.
+6. Rapport **PDF** de conformité, endpoint **/metrics** Prometheus.
 7. Support **Ubuntu** et **RHEL/dnf**, paquet **MSI** signé pour GPO/Intune.
 8. Haute disponibilité : PostgreSQL en option.

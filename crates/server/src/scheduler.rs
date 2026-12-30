@@ -41,6 +41,9 @@ pub fn spawn(st: Shared) {
             if let Err(e) = crate::backup::tick(&st).await {
                 tracing::error!("scheduler/backup: {e:#}");
             }
+            if let Err(e) = crate::weekly::tick(&st, Utc::now()).await {
+                tracing::error!("scheduler/weekly: {e:#}");
+            }
             if n.is_multiple_of(120) {
                 if let Err(e) = cleanup(&st).await {
                     tracing::error!("scheduler/cleanup: {e:#}");

@@ -10,7 +10,7 @@ pub mod users;
 
 use crate::integrations::{self, github, portainer, release};
 use crate::state::Shared;
-use crate::{addresses, backup, contacts, monitoring, scripts};
+use crate::{addresses, backup, contacts, maintenance, monitoring, scripts, weekly};
 use axum::http::{header, HeaderValue, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
@@ -47,6 +47,7 @@ pub fn router(st: Shared) -> Router {
         )
         .route("/hosts/{id}/token", post(api::regen_token))
         .route("/hosts/{id}/units", post(api::ignore_unit))
+        .route("/hosts/{id}/maintenance", post(maintenance::set))
         .route("/hosts/{id}/packages", get(api::host_packages))
         .route("/hosts/{id}/updates", get(api::host_updates))
         .route("/hosts/{id}/containers", get(api::host_containers))
@@ -84,6 +85,8 @@ pub fn router(st: Shared) -> Router {
         .route("/settings", get(api::settings))
         .route("/contacts", get(contacts::list).post(contacts::create))
         .route("/contacts/test", post(contacts::test))
+        .route("/contacts/weekly", get(weekly::get).put(weekly::save))
+        .route("/contacts/weekly/run", post(weekly::run_now))
         .route(
             "/contacts/{id}",
             put(contacts::update).delete(contacts::delete),
@@ -126,6 +129,11 @@ pub fn router(st: Shared) -> Router {
         .route(
             "/monitoring/token",
             post(monitoring::create_token).delete(monitoring::delete_token),
+        )
+        .route("/homepage", get(monitoring::homepage))
+        .route(
+            "/homepage/token",
+            post(monitoring::create_homepage_token).delete(monitoring::delete_homepage_token),
         )
         .route("/monitoring/templates/{file}", get(monitoring::template))
         .route("/users", get(users::list).post(users::create))

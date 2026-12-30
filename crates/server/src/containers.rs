@@ -91,6 +91,9 @@ pub async fn notify_issue(
     host: &str,
     r: &DockerReport,
 ) -> sqlx::Result<()> {
+    if r.issue.is_some() && crate::maintenance::active(&st.db, host_id).await? {
+        return Ok(());
+    }
     let changed = sqlx::query(
         "UPDATE hosts SET docker_notified = ?1 WHERE id = ?2 AND docker = 1 AND docker_notified <> ?1",
     )

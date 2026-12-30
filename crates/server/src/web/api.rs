@@ -69,6 +69,8 @@ pub struct HostRow {
     pub last_inventory_at: Option<String>,
     pub created_at: String,
     pub enroll_expires_at: Option<String>,
+    /// Mode maintenance en cours, jusqu'à cette date.
+    pub maintenance_until: Option<String>,
     pub pending_updates: i64,
     pub security_updates: i64,
     pub banned_updates: i64,
@@ -154,7 +156,7 @@ SELECT h.id, h.name, h.os, h.group_id, g.name AS group_name, g.color AS group_co
        h.kernel, h.arch, h.ip_addresses, h.agent_version, h.self_update, h.reboot_required, h.warnings, h.update_error, h.update_error_since,
        h.disks, h.hardware, h.failed_units, h.ignored_units, h.reboot_pending_since, h.reboot_job_id, h.reboot_check, h.reboot_late_notified, h.offline_notified, h.last_seen, h.last_inventory_at,
        h.boot_time, h.enrolled_at, h.cert_expires_at, h.via,
-       h.created_at, h.enroll_expires_at,
+       h.created_at, h.enroll_expires_at, h.maintenance_until,
        (SELECT COUNT(*) FROM updates u WHERE u.host_id = h.id AND u.banned IS NULL) AS pending_updates,
        (SELECT COUNT(*) FROM updates u WHERE u.host_id = h.id AND u.banned IS NULL AND u.security = 1) AS security_updates,
        (SELECT COUNT(*) FROM updates u WHERE u.host_id = h.id AND u.banned IS NOT NULL AND u.held = 0) AS banned_updates,
@@ -184,6 +186,7 @@ fn reachable(silent: Option<i64>, uptime: i64, limit: i64, known_offline: bool) 
 }
 
 fn compute_state(st: &AppState, h: &mut HostRow) {
+    h.maintenance_until = h.maintenance_until.take().filter(|t| *t > db::now());
     h.agent_old = h.status == "active"
         && older(
             h.agent_version.as_deref().unwrap_or_default(),

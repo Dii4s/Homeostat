@@ -5,6 +5,19 @@
 Ce fichier et sa version anglaise alimentent la description des Releases GitHub : une section par version, la plus récente
 en haut. La CI refuse une version absente de l'un des deux.
 
+## À venir
+
+- **Widget Homepage** : quatre compteurs en nombre de machines (sécurité, mises à jour, à redémarrer, problèmes) et la liste des machines à traiter, cliquable. Le bloc à coller est dans **Intégrations → Homepage**.
+- **Mode maintenance** : bouton sur la page d'une machine, pour couper ses alertes pendant 1 h, 4 h, jusqu'au lendemain ou 7 jours. Les patchs planifiés continuent ; ce qui n'est pas réglé à la fin est signalé.
+- **Résumé hebdomadaire** : un message par semaine avec les patchs faits, les échecs et les machines à traiter. À cocher dans une notification, dans les paramètres.
+- **Export CSV** : bouton **Exporter** sur la page Hosts, pour les machines affichées.
+- **README** : ce qu'il faut installer avant (`curl`, `sudo`…), pour le serveur et les machines.
+
+**Mise à niveau** : le serveur suffit, les agents 0.3.13 n'ont rien à recevoir.
+
+- **Modèle Zabbix** : à réimporter seulement pour qu'il se taise aussi pendant une maintenance, après la mise à jour du serveur.
+- **Base de données** : une migration automatique au démarrage (une colonne ajoutée aux hosts), aucune donnée touchée. Pour revenir ensuite à la 0.3.13, il faut restaurer une sauvegarde faite avant.
+
 ## 0.3.13
 
 - **Renommer une machine** : crayon à côté de son nom, sur sa page. Zabbix, Portainer, la politique et l'historique suivent ; le nom d'hôte de la machine ne change pas.

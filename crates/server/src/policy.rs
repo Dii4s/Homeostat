@@ -219,23 +219,32 @@ impl Policy {
         if self.mode != "scheduled" {
             return None;
         }
-        let tz: Tz = self.timezone.parse().ok()?;
-        let t = NaiveTime::parse_from_str(&self.time, "%H:%M").ok()?;
-        let days = self.day_list();
-        let local = now.with_timezone(&tz);
-        for add in 0..8 {
-            let d = local.date_naive() + chrono::Duration::days(add);
-            if !days.contains(&d.weekday().number_from_monday()) {
-                continue;
-            }
-            if let Some(dt) = tz.from_local_datetime(&d.and_time(t)).earliest() {
-                if dt > local {
-                    return Some(dt.with_timezone(&Utc));
-                }
+        next_slot(&self.day_list(), &self.time, &self.timezone, now)
+    }
+}
+
+/// Prochain passage d'une heure locale (`HH:MM`), l'un de ces jours (1 = lundi).
+pub fn next_slot(
+    days: &[u32],
+    time: &str,
+    timezone: &str,
+    now: chrono::DateTime<Utc>,
+) -> Option<chrono::DateTime<Utc>> {
+    let tz: Tz = timezone.parse().ok()?;
+    let t = NaiveTime::parse_from_str(time, "%H:%M").ok()?;
+    let local = now.with_timezone(&tz);
+    for add in 0..8 {
+        let d = local.date_naive() + chrono::Duration::days(add);
+        if !days.contains(&d.weekday().number_from_monday()) {
+            continue;
+        }
+        if let Some(dt) = tz.from_local_datetime(&d.and_time(t)).earliest() {
+            if dt > local {
+                return Some(dt.with_timezone(&Utc));
             }
         }
-        None
     }
+    None
 }
 
 pub async fn get(db: &Db, scope: &str, scope_id: &str) -> sqlx::Result<Option<Policy>> {
@@ -643,7 +652,9 @@ pub async fn close_lost(st: &AppState, jobs: Vec<LostJob>, error: &str) -> sqlx:
         if j.kind != "scan" {
             let text = format!("job #{} {} : {error}", j.id, j.kind);
             db::audit(&st.db, "system", "job.failed", &host, text).await;
-            crate::notify::job_finished(st, &host, j.id, &j.kind, false, 0, Some(error));
+            if !crate::maintenance::active(&st.db, &j.host_id).await? {
+                crate::notify::job_finished(st, &host, j.id, &j.kind, false, 0, Some(error));
+            }
         }
     }
     Ok(())

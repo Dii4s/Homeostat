@@ -382,5 +382,9 @@
  "État du parc (brut)": {
   "en": "Fleet status (raw)",
   "es": "Estado del parque (en bruto)"
+ },
+ "en maintenance": {
+  "en": "in maintenance",
+  "es": "en mantenimiento"
  }
 }

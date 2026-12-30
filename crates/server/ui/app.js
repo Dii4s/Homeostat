@@ -733,12 +733,36 @@ function bindRefresh(load) {
   };
 }
 
+// Tableau CSV des machines affichées.
+function exportHosts(hosts) {
+  if (!hosts.length) return void toast(T('Aucune machine à exporter'), 'err');
+  const yes = (x) => (x ? T('oui') : T('non'));
+  const patches = (f) => (h) => (canOn(h, 'patches', 'read') ? f(h) : '');
+  const hw = (h) => JSON.parse(h.hardware || '{}');
+  const gib = (b) => (b ? (b / 2 ** 30).toLocaleString(I18N.locale, { maximumFractionDigits: 1, useGrouping: false }) : '');
+  const at = (d) => (d ? new Date(d).toLocaleString(I18N.locale) : '');
+  const cols = [[T('Nom'), (h) => h.name], [T('Nom d\'hôte'), (h) => h.hostname], [T('Adresses IP'), (h) => JSON.parse(h.ip_addresses || '[]').join(' ')],
+    [T('Groupe'), (h) => h.group_name], [T('État'), (h) => (STATE[h.state] || [])[2]], [T('Système'), (h) => h.os_name || osFamily(h.os)], [T('Version'), (h) => h.os_version], [T('Architecture'), (h) => h.arch],
+    [T('Processeur'), (h) => hw(h).cpu], [T('Cœurs'), (h) => hw(h).cores], [T('Threads'), (h) => hw(h).threads], [T('Mémoire (Gio)'), (h) => gib(hw(h).memory_bytes)],
+    [T('Mises à jour'), patches((h) => h.pending_updates)], [T('Dont sécurité'), patches((h) => h.security_updates)], [T('Conteneurs à mettre à jour'), (h) => (canOn(h, 'containers', 'read') ? h.pending_containers : '')],
+    [T('Redémarrage requis'), (h) => yes(h.reboot_required)], [T('Agent'), (h) => h.agent_version], [T('Dernier inventaire'), (h) => at(h.last_inventory_at)], [T('Dernier contact'), (h) => at(h.last_seen)], [T('Notes'), (h) => h.notes]];
+  // Excel lit « ; » là où la virgule sert aux décimales. L'apostrophe empêche un texte d'être pris pour une formule.
+  const sep = I18N.code === 'en' ? ',' : ';';
+  const cell = (v) => `"${String(v ?? '').replace(/^[=+\-@\t\r]/, "'$&").replaceAll('"', '""')}"`;
+  const lines = [cols.map(([t]) => cell(t)), ...hosts.map((h) => cols.map(([, f]) => cell(f(h))))].map((l) => l.join(sep));
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([`\ufeff${lines.join('\r\n')}\r\n`], { type: 'text/csv;charset=utf-8' }));
+  a.download = `homeostat-${new Date().toLocaleDateString('sv')}.csv`;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+}
+
 async function pageHosts() {
   await loadGroups();
   const params = new URLSearchParams(location.hash.split('?')[1] || '');
   main().innerHTML = T`
     <div class="page-head"><div><h1>Hosts</h1><div class="sub muted" id="hosts-sub"></div></div>
-      <div class="actions">${refreshButton()}${can('hosts') ? T`<button class="btn primary" id="add-host">${ico('plus', 's')}Ajouter un host</button>` : ''}</div></div>
+      <div class="actions">${refreshButton()}<button class="btn" id="csv" title="${T('Les machines affichées, dans un tableau à ouvrir avec Excel ou LibreOffice')}">${ico('download', 's')}Exporter</button>${can('hosts') ? T`<button class="btn primary" id="add-host">${ico('plus', 's')}Ajouter un host</button>` : ''}</div></div>
     <div class="toolbar">
       <input type="search" id="f-search" placeholder="Filtrer par nom ou adresse IP" aria-label="Filtrer">
       <select id="f-state" aria-label="État"><option value="">Tous les états</option><option value="online">En ligne</option><option value="offline">Hors ligne</option><option value="error">En erreur</option><option value="pending">À enrôler</option></select>
@@ -755,6 +779,7 @@ async function pageHosts() {
   if (params.get('filter')) $('#f-need').value = params.get('filter');
   if (params.get('state')) $('#f-state').value = params.get('state');
   const sel = new Set(), seen = new Map();
+  let shown = [];
   const render = async () => {
     const q = new URLSearchParams({ search: $('#f-search').value, os: $('#f-os').value, state: $('#f-state').value });
     if ($('#f-group').value) q.set('group', $('#f-group').value);
@@ -763,7 +788,7 @@ async function pageHosts() {
     if (!$('#hosts-table')) return;
     all_.forEach((h) => seen.set(h.id, h));
     refreshed();
-    const hosts = need ? all_.filter(need) : all_;
+    const hosts = shown = need ? all_.filter(need) : all_;
     const filtered = need || [...q.values()].some(Boolean);
     $('#hosts-sub').textContent = `${plural(hosts.length, 'host')}${filtered ? T(' avec ces filtres') : ''}`;
     const top = $('#hosts-table').scrollTop;
@@ -779,6 +804,7 @@ async function pageHosts() {
         h.docker_issue && pill('warn', 'container', 'Docker', DOCKER_ISSUE[h.docker_issue]),
         h.container_faults && pill('err', 'container', T('Conteneurs'), h.container_faults),
         !h.container_faults && h.last_containers_status === 'failed' && pill(h.broken_containers ? 'err' : 'warn', 'container', T('Conteneurs'), h.last_containers_error || ''),
+        inMaintenance(h),
       ].filter(Boolean); return `<tr class="clickable" data-href="#/hosts/${h.id}">
         ${canPick() ? T`<td class="check"><input type="checkbox" class="sel" value="${h.id}" aria-label="Sélectionner ${esc(h.name)}" ${sel.has(h.id) ? 'checked' : ''} ${canOn(h, 'hosts') || (h.status === 'active' && (canOn(h, 'patches') || canOn(h, 'containers'))) ? '' : 'disabled'}></td>` : ''}
         <td>${hostLink(h.id, h.name)}<div class="small muted">${esc(JSON.parse(h.ip_addresses || '[]').slice(0, 1).join('') || h.hostname || '')}</div></td>
@@ -809,6 +835,7 @@ async function pageHosts() {
     bulkToast(r);
     sel.clear(); render();
   }));
+  $('#csv').onclick = () => exportHosts(shown);
   if ($('#bulk-group')) $('#bulk-group').onclick = () => moveModal([...sel], () => { sel.clear(); render(); });
   if ($('#add-host')) $('#add-host').onclick = () => addHostModal(render);
   bindRefresh(render);
@@ -992,6 +1019,18 @@ function hardwareRows(h) {
   return T`<dt>Processeur</dt><dd>${esc(hw.cpu || '—')}${cores ? `<div class="small muted">${cores}</div>` : ''}</dd>
     <dt>Mémoire</dt><dd>${hw.memory_bytes ? fmtBytes(hw.memory_bytes) : '—'}${used > 0 ? T`<div class="small muted">${fmtBytes(used)} utilisés au dernier inventaire</div>` : ''}</dd>`;
 }
+const inMaintenance = (h) => h.maintenance_until && pill('accent', 'wrench', T('Maintenance'), T`Alertes coupées jusqu'au ${fmtDate(h.maintenance_until)}`);
+function maintenanceModal(h, done) {
+  const at = (n) => { const d = new Date(); d.setDate(d.getDate() + n); d.setHours(8, 0, 0, 0); return d; };
+  const until = { h1: () => new Date(Date.now() + 3600000), h4: () => new Date(Date.now() + 4 * 3600000), d1: () => at(1), d7: () => at(7) };
+  const m = modal(T('Mettre en maintenance'), T`<p style="margin-top:0">Aucune alerte ni notification pour <b>${esc(h.name)}</b> pendant ce temps. Les patchs planifiés continuent. Ce qui n'est pas réglé à la fin est signalé à ce moment-là.</p>
+    <label style="margin:0">Durée<select id="mt-d"><option value="h1">1 heure</option><option value="h4" selected>4 heures</option><option value="d1">Jusqu'à demain 8 h</option><option value="d7">7 jours</option></select></label>`,
+  { foot: T('<button class="btn" data-close>Annuler</button><button class="btn primary" id="mt-ok">Mettre en maintenance</button>') });
+  $('#mt-ok', m.root).onclick = async () => {
+    await run(() => api('POST', `/hosts/${h.id}/maintenance`, { until: until[$('#mt-d', m.root).value]().toISOString() }), T('Alertes coupées'));
+    m.close(); done();
+  };
+}
 function renameModal(h, done) {
   const m = modal(T('Renommer la machine'), T`<form id="rn-form"><label>Nom<input name="name" required maxlength="128" autocomplete="off" value="${esc(h.name)}"></label>
       <p class="small muted" style="margin:0">Change le nom affiché dans Homeostat et dans les notifications. Le nom d'hôte de la machine reste le même.</p></form>`,
@@ -1104,8 +1143,9 @@ async function pageHost(id) {
           ${h.pending_containers ? pill('warn', 'container', T`${plural(h.pending_containers, 'conteneur')} à mettre à jour`) : ''}
           ${h.reboot_required ? pill('warn', 'rotate-cw', T('Redémarrage requis')) : ''}
           ${h.agent_old ? pill('', 'circle-arrow-up', T('Agent ancien'), agentOldWhy(h)) : ''}
-          ${h.last_patch_status === 'failed' ? pill('err', 'circle-x', T('Dernier patch en échec')) : ''}</div></div>
+          ${h.last_patch_status === 'failed' ? pill('err', 'circle-x', T('Dernier patch en échec')) : ''}${h.maintenance_until ? pill('accent', 'wrench', T`Maintenance jusqu'au ${fmtDate(h.maintenance_until)}`, T('Alertes coupées')) : ''}</div></div>
         <div class="actions">${active && (patch || canOn(h, 'containers')) ? btn('scan', 'refresh-cw', T('Scanner')) : ''}${patch && active ? `${btn('reboot', 'rotate-cw', T('Redémarrer'))}${h.os === 'debian' ? btn('repair', 'wrench', T('Réparer'), '', T('Aperçu puis réparation d\'un système de paquets cassé')) : ''}${h.agent_old ? btn('agent', 'circle-arrow-up', T('Mettre à jour l\'agent')) : ''}` : ''}
+          ${active && canOn(h, 'alerts') ? `<button class="btn" id="maint">${ico('bell', 's')}${h.maintenance_until ? T('Finir la maintenance') : T('Maintenance')}</button>` : ''}
           ${manage ? T`<button class="btn" id="regen">${ico('key-round', 's')}${active ? T('Réenrôler') : T('Commande d\'installation')}</button><button class="btn danger" id="del">${ico('trash-2', 's')}Supprimer</button>` : ''}
           ${patch && active ? btn('upgrade', 'play', T('Patcher'), 'primary') : ''}</div></div>
       <dl class="panel strip facts"><div><dt>Système</dt><dd>${h.os_name ? esc(h.os_name) : T`${osFamily(h.os)}, inventaire non reçu`}</dd></div><div><dt>En marche depuis</dt><dd>${h.state === 'offline' ? T('hors ligne') : uptime(h.boot_time)}</dd></div>
@@ -1126,6 +1166,11 @@ async function pageHost(id) {
     };
     $$('[data-act]').forEach((b) => (b.onclick = () => hostAction(h, b.dataset.act, render)));
     bindIgnore(main(), render);
+    if ($('#maint')) $('#maint').onclick = async () => {
+      if (!h.maintenance_until) return maintenanceModal(h, render);
+      await run(() => api('POST', `/hosts/${id}/maintenance`, { until: null }), T('Alertes rétablies'));
+      refreshCounts(); render();
+    };
     if ($('#rename')) $('#rename').onclick = () => renameModal(h, render);
     if ($('#del')) $('#del').onclick = async () => {
       if (!(await confirmBox(T('Supprimer le host'), T`Supprimer <b>${esc(h.name)}</b> ? Son certificat agent sera révoqué et son historique effacé.`))) return;
@@ -2252,7 +2297,7 @@ async function pageAccount() {
 // ---------------------------------------------------------------------------
 const TOPICS = [['patch_failed', T('Patch en échec'), T('système ou conteneurs')], ['patch_success', T('Patch réussi'), T('système ou conteneurs')], ['presence', T('Host hors ligne'), T('et retour en ligne')],
   ['disk', T('Disque presque plein'), ''], ['reboot', T('Redémarrage'), T('confirmé ou machine pas revenue')], ['docker', T('Docker introuvable'), T('sur un host où il est attendu')], ['backup', T('Sauvegarde en échec'), T('configuration de ce serveur')],
-  ['release', T('Nouvelle version sur GitHub'), T('Homeostat et projets suivis dans Intégrations')]];
+  ['release', T('Nouvelle version sur GitHub'), T('Homeostat et projets suivis dans Intégrations')], ['weekly', T('Résumé hebdomadaire'), T('patchs faits, échecs, machines à traiter')]];
 // Champ : [clé, libellé, type, exemple, aide]
 const SECRET = 'password';
 const CONTACT = {
@@ -2314,8 +2359,23 @@ function contactModal(c, done) {
   };
 }
 
+const WEEK = [T('lundi'), T('mardi'), T('mercredi'), T('jeudi'), T('vendredi'), T('samedi'), T('dimanche')];
+function weeklyModal(w, done) {
+  const zone = Intl.DateTimeFormat().resolvedOptions().timeZone || w.timezone;
+  const m = modal(T('Résumé hebdomadaire'), T`<form id="wk-form"><div class="form-row"><label>Jour<select name="day">${WEEK.map((d, i) => `<option value="${i + 1}" ${w.day === i + 1 ? 'selected' : ''}>${d}</option>`).join('')}</select></label>
+      <label>Heure<input type="time" name="time" value="${esc(w.time)}" required></label></div><p class="small muted" style="margin:0">Fuseau horaire : ${esc(zone)}</p></form>`,
+  { foot: T`${w.wanted ? T('<button class="btn" id="wk-now">Envoyer maintenant</button>') : ''}<span style="flex:1"></span><button class="btn" data-close>Annuler</button><button class="btn primary" type="submit" form="wk-form">Enregistrer</button>` });
+  const f = $('#wk-form', m.root);
+  f.onsubmit = async (e) => {
+    e.preventDefault();
+    await run(() => api('PUT', '/contacts/weekly', { day: +f.day.value, time: f.time.value, timezone: zone }), T('Réglage enregistré'));
+    m.close(); done();
+  };
+  if ($('#wk-now', m.root)) $('#wk-now', m.root).onclick = () => run(() => api('POST', '/contacts/weekly/run'), T('Résumé envoyé'));
+}
+
 async function contactsPanel(el) {
-  const list = await api('GET', '/contacts');
+  const [list, week] = await Promise.all([api('GET', '/contacts'), api('GET', '/contacts/weekly')]);
   if (!el.isConnected) return;
   const label = Object.fromEntries(TOPICS.map(([k, l]) => [k, l]));
   const where = (t) => (t.kind === 'email' ? t.to : t.kind === 'telegram' ? T`conversation ${t.chat_id}` : t.kind === 'ntfy' ? T`${t.url}, sujet ${t.topic}` : t.kind === 'gotify' ? t.url : '');
@@ -2325,8 +2385,10 @@ async function contactsPanel(el) {
       <td class="small muted">${c.events.length === TOPICS.length ? T('Tous les événements') : c.events.map((e) => esc(label[e] || e)).join(', ')}</td>
       <td class="small">${!c.enabled ? pill('', 'ban', T('Désactivé')) : c.last_error ? `${pill('err', 'circle-x', T('Échec'))} <span class="muted">${ago(c.error_at)}</span><div class="muted" style="overflow-wrap:anywhere">${esc(c.last_error)}</div>` : c.last_sent ? `<span class="muted">${ago(c.last_sent)}</span>` : T('<span class="muted">aucun</span>')}</td>
       <td class="num">${can('settings') ? T`<button class="btn small" data-ct="${c.id}">Modifier</button>` : ''}</td></tr>`).join('')}</tbody></table></div>`
-      : T('<div class="empty">Aucune notification. Ajoutez-en une par e-mail, Discord, Telegram, ntfy, Gotify ou webhook.</div>')}`;
+      : T('<div class="empty">Aucune notification. Ajoutez-en une par e-mail, Discord, Telegram, ntfy, Gotify ou webhook.</div>')}
+    <div class="panel-head" style="margin:12px 0 0"><span class="small muted">${week.wanted ? T`Résumé hebdomadaire : prochain envoi le ${fmtDate(week.next_at)}` : T('Résumé hebdomadaire : cochez cet événement dans une notification pour le recevoir.')}</span>${can('settings') ? T('<button class="btn small" id="wk">Jour et heure</button>') : ''}</div>`;
   const again = () => contactsPanel(el);
+  if ($('#wk', el)) $('#wk', el).onclick = () => weeklyModal(week, again);
   if ($('#ct-add', el)) $('#ct-add', el).onclick = () => contactModal(null, again);
   $$('[data-ct]', el).forEach((b) => (b.onclick = () => contactModal(list.find((c) => String(c.id) === b.dataset.ct), again)));
 }
@@ -2336,13 +2398,14 @@ async function contactsPanel(el) {
 // ---------------------------------------------------------------------------
 async function pageIntegrations() {
   main().innerHTML = T`<div class="page-head"><div><h1>Intégrations</h1><div class="sub muted">Services reliés à ce serveur.</div></div></div>
-    <div class="grid half"><div class="panel" id="github"></div><div class="panel" id="zabbix"></div></div><div class="panel flush" id="portainer"></div><div id="gh-projects"></div>`;
+    <div class="grid half"><div class="panel" id="github"></div><div class="panel" id="zabbix"></div></div><div class="panel" id="homepage"></div><div class="panel flush" id="portainer"></div><div id="gh-projects"></div>`;
   const load = async () => {
     const d = await api('GET', '/integrations');
     if (!$('#github')) return;
     githubCard($('#github'), d.github, load);
     githubProjects($('#gh-projects'), d.github, load);
     zabbixCard($('#zabbix'), d.zabbix, load);
+    homepageCard($('#homepage'), d.homepage, load);
     portainerCard($('#portainer'), d.portainer, load);
   };
   await load();
@@ -2467,6 +2530,40 @@ function zabbixCard(el, z, again) {
   if ($('#mon-del', el)) $('#mon-del', el).onclick = async () => {
     if (!(await confirmBox(T('Désactiver Zabbix'), T('Le jeton est révoqué : la supervision ne pourra plus lire l\'état du parc.')))) return;
     await run(() => api('DELETE', '/monitoring/token'), T('Jeton révoqué')); again();
+  };
+}
+
+// Objets, listes, textes et nombres : de quoi écrire un réglage à coller.
+function toYaml(v, pad = '') {
+  const deep = (x) => x && typeof x === 'object';
+  if (Array.isArray(v)) return v.map((x) => `${pad}- ${toYaml(x, `${pad}  `).trimStart()}`).join('\n');
+  return Object.entries(v).map(([k, x]) => `${pad}${k}:${deep(x) ? `\n${toYaml(x, `${pad}  `)}` : ` ${JSON.stringify(x)}`}`).join('\n');
+}
+// Bloc à coller dans services.yaml. Homepage montre quatre cases au plus.
+function homepageYaml(url, token) {
+  const widget = (more) => ({ type: 'customapi', url: `${url}/api/homepage`, refreshInterval: 60000, headers: { Authorization: `Bearer ${token}` }, ...more });
+  const boxes = [['security', T('Sécurité')], ['updates', T('Mises à jour')], ['reboot', T('À redémarrer')], ['problems', T('Problèmes')]];
+  return `${toYaml([{ Homeostat: [{ Homeostat: { href: url, icon: 'mdi-shield-sync', description: T('Mises à jour du parc'), widgets: [
+    widget({ mappings: boxes.map(([field, label]) => ({ field, label, format: 'number' })) }),
+    widget({ display: 'dynamic-list', mappings: { items: 'todo', name: 'name', label: 'what', limit: 8, target: `${url}/#/hosts/{id}` } }),
+  ] } }] }])}\n`;
+}
+function homepageCard(el, p, again) {
+  el.innerHTML = T`${integrationHead('Homepage', p)}<p class="muted" style="margin:0 0 10px">Ajoute à votre page Homepage quatre compteurs, en nombre de machines (sécurité, mises à jour, à redémarrer, problèmes), et la liste des machines à traiter. Un problème : machine hors ligne, dernier patch en échec ou disque presque plein, sauf en maintenance.</p>
+    <dl class="dl"><dt>Adresse</dt><dd class="mono small">${esc(`${p.url}/api/homepage`)}</dd><dt>Jeton</dt><dd>${p.enabled ? T('créé') : T('pas de jeton')}</dd>
+      <dt>Dernière lecture</dt><dd>${p.last_read ? ago(p.last_read) : T('<span class="muted">aucune depuis le démarrage du serveur</span>')}</dd></dl>
+    ${isAdmin() ? `<div class="actions" style="margin-top:12px"><button class="btn ${p.enabled ? '' : 'primary'}" id="hp-new">${p.enabled ? T('Refaire le bloc à coller') : T('Créer le bloc à coller')}</button>${p.enabled ? T('<button class="btn danger" id="hp-del">Désactiver</button>') : ''}</div>` : ''}`;
+  if ($('#hp-new', el)) $('#hp-new', el).onclick = async () => {
+    if (p.enabled && !(await confirmBox(T('Refaire le bloc à coller'), T('Un nouveau jeton remplace l\'ancien : Homepage ne lira plus rien tant que son bloc n\'est pas remplacé.'), false))) return;
+    const r = await run(() => api('POST', '/homepage/token'));
+    const yaml = homepageYaml(p.url, r.token), file = 'services.yaml';
+    modal(T('Bloc pour Homepage'), T`<p style="margin-top:0">À ajouter dans ${file}, à copier maintenant : le jeton ne sera plus affiché. Il ne donne qu'un accès en lecture à ces compteurs et à cette liste.</p>
+      <div class="cmd-head"><span class="mono small">${file}</span>${copyBtn(yaml)}</div><div class="cmd" id="hp-yaml" style="max-height:46vh;overflow:auto">${esc(yaml)}</div>`, { wide: true, foot: T('<button class="btn primary" data-close>Fermer</button>') });
+    again();
+  };
+  if ($('#hp-del', el)) $('#hp-del', el).onclick = async () => {
+    if (!(await confirmBox(T('Désactiver Homepage'), T('Le jeton est révoqué : Homepage ne pourra plus lire ces compteurs.')))) return;
+    await run(() => api('DELETE', '/homepage/token'), T('Jeton révoqué')); again();
   };
 }
 

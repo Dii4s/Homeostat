@@ -59,6 +59,7 @@ pub async fn record(st: &AppState, kind: &str, r: Result<(), &str>) -> sqlx::Res
 pub async fn list(State(st): State<Shared>, u: CurrentUser) -> ApiResult<Json<Value>> {
     u.need(Area::Settings, Right::Read)?;
     let last_read = *st.monitoring_read.lock().unwrap();
+    let homepage_read = *st.homepage_read.lock().unwrap();
     Ok(Json(json!({
         "github": github::describe(&st, u.access.admin).await?,
         "portainer": if u.access.admin { portainer::describe(&st).await? } else { vec![] },
@@ -66,6 +67,11 @@ pub async fn list(State(st): State<Shared>, u: CurrentUser) -> ApiResult<Json<Va
             "enabled": crate::monitoring::enabled(&st).await?,
             "url": format!("{}/api/monitoring", st.cfg.web_url()),
             "last_read": last_read.map(db::fmt),
+        },
+        "homepage": {
+            "enabled": crate::monitoring::homepage_enabled(&st).await?,
+            "url": st.cfg.web_url(),
+            "last_read": homepage_read.map(db::fmt),
         },
     })))
 }

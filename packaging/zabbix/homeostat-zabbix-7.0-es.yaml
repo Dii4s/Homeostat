@@ -16,7 +16,7 @@ zabbix_export:
       4. La máquina debe tener Zabbix agent 2, y su usuario acceso a Docker: «usermod -aG docker zabbix», y después reinicie el agente.
     vendor:
       name: Homeostat
-      version: 7.0-2
+      version: 7.0-3
     groups:
     - name: Templates/Applications
     items:
@@ -454,15 +454,22 @@ zabbix_export:
           value: '{#NAME}'
         valuemap: &id004
           name: Sí / no
-        trigger_prototypes:
-        - uuid: 0840e92d12c84888bc08357db5143389
-          expression: last(/Homeostat conteneur/homeostat.host.online["{#ID}"])=0
-          name: '{#NAME} ya no contacta con Homeostat'
-          priority: AVERAGE
-          description: Máquina apagada, red cortada o agente detenido.
-          tags:
-          - tag: scope
-            value: availability
+      - uuid: 5815a4005de74c94a0bba800c02ef82e
+        name: '{#NAME}: en mantenimiento'
+        type: DEPENDENT
+        key: homeostat.host.maintenance["{#ID}"]
+        delay: '0'
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.fleet[?(@.id == '{#ID}')].maintenance.first()
+          error_handler: CUSTOM_VALUE
+          error_handler_params: '0'
+        - *id002
+        master_item:
+          key: homeostat.status
+        tags: *id003
+        valuemap: *id004
       - uuid: dc7b388d2a7e47628f8f579df092981f
         name: '{#NAME}: actualizaciones pendientes'
         type: DEPENDENT
@@ -546,15 +553,6 @@ zabbix_export:
           key: homeostat.status
         tags: *id003
         valuemap: *id004
-        trigger_prototypes:
-        - uuid: 6754a8f945a948a49e1aa43fbfb3a761
-          expression: last(/Homeostat conteneur/homeostat.host.disk_low["{#ID}"])=1
-          name: '{#NAME}: disco casi lleno'
-          priority: WARNING
-          description: Un parche puede fallar por falta de espacio.
-          tags:
-          - tag: scope
-            value: notice
       - uuid: e1fb924cc58a4c1fbd6ab9acbc331882
         name: '{#NAME}: último parche fallido'
         type: DEPENDENT
@@ -569,15 +567,6 @@ zabbix_export:
           key: homeostat.status
         tags: *id003
         valuemap: *id004
-        trigger_prototypes:
-        - uuid: ad770d01498f4c0c9e2420bb351cc507
-          expression: last(/Homeostat conteneur/homeostat.host.last_patch_failed["{#ID}"])=1
-          name: '{#NAME}: último parche fallido'
-          priority: AVERAGE
-          description: El registro completo está en Homeostat, en la ficha del host.
-          tags:
-          - tag: scope
-            value: availability
       - uuid: 5abfb0593e67458c9ad2d82362e0ef3a
         name: '{#NAME}: Docker esperado pero inutilizable'
         type: DEPENDENT
@@ -592,15 +581,6 @@ zabbix_export:
           key: homeostat.status
         tags: *id003
         valuemap: *id004
-        trigger_prototypes:
-        - uuid: 476e1825fe9b4cc282a472cb5c106cc5
-          expression: last(/Homeostat conteneur/homeostat.host.docker_problem["{#ID}"])=1
-          name: '{#NAME}: Docker no encontrado o detenido'
-          priority: WARNING
-          description: La ficha del host, pestaña Contenedores, indica qué falta y cómo solucionarlo.
-          tags:
-          - tag: scope
-            value: notice
       - uuid: dd5ccd6e6999439bbec188bed097b062
         name: '{#NAME}: alertas abiertas'
         type: DEPENDENT
@@ -627,6 +607,39 @@ zabbix_export:
         master_item:
           key: homeostat.status
         tags: *id003
+      trigger_prototypes:
+      - uuid: 0840e92d12c84888bc08357db5143389
+        expression: last(/Homeostat conteneur/homeostat.host.online["{#ID}"])=0 and last(/Homeostat conteneur/homeostat.host.maintenance["{#ID}"])=0
+        name: '{#NAME} ya no contacta con Homeostat'
+        priority: AVERAGE
+        description: Máquina apagada, red cortada o agente detenido.
+        tags:
+        - tag: scope
+          value: availability
+      - uuid: 6754a8f945a948a49e1aa43fbfb3a761
+        expression: last(/Homeostat conteneur/homeostat.host.disk_low["{#ID}"])=1 and last(/Homeostat conteneur/homeostat.host.maintenance["{#ID}"])=0
+        name: '{#NAME}: disco casi lleno'
+        priority: WARNING
+        description: Un parche puede fallar por falta de espacio.
+        tags:
+        - tag: scope
+          value: notice
+      - uuid: ad770d01498f4c0c9e2420bb351cc507
+        expression: last(/Homeostat conteneur/homeostat.host.last_patch_failed["{#ID}"])=1 and last(/Homeostat conteneur/homeostat.host.maintenance["{#ID}"])=0
+        name: '{#NAME}: último parche fallido'
+        priority: AVERAGE
+        description: El registro completo está en Homeostat, en la ficha del host.
+        tags:
+        - tag: scope
+          value: availability
+      - uuid: 476e1825fe9b4cc282a472cb5c106cc5
+        expression: last(/Homeostat conteneur/homeostat.host.docker_problem["{#ID}"])=1 and last(/Homeostat conteneur/homeostat.host.maintenance["{#ID}"])=0
+        name: '{#NAME}: Docker no encontrado o detenido'
+        priority: WARNING
+        description: La ficha del host, pestaña Contenedores, indica qué falta y cómo solucionarlo.
+        tags:
+        - tag: scope
+          value: notice
       master_item:
         key: homeostat.status
       lld_macro_paths:
@@ -719,7 +732,7 @@ zabbix_export:
       4. La máquina debe tener Zabbix agent 2 (estado del servicio systemd).
     vendor:
       name: Homeostat
-      version: 7.0-2
+      version: 7.0-3
     groups:
     - name: Templates/Applications
     items:
@@ -1094,15 +1107,22 @@ zabbix_export:
           value: '{#NAME}'
         valuemap: &id007
           name: Sí / no
-        trigger_prototypes:
-        - uuid: 80eb82d8fd67427ba8c822bf645ed608
-          expression: last(/Homeostat natif/homeostat.host.online["{#ID}"])=0
-          name: '{#NAME} ya no contacta con Homeostat'
-          priority: AVERAGE
-          description: Máquina apagada, red cortada o agente detenido.
-          tags:
-          - tag: scope
-            value: availability
+      - uuid: 6b165b71989a4765ab478071b1ef8e4c
+        name: '{#NAME}: en mantenimiento'
+        type: DEPENDENT
+        key: homeostat.host.maintenance["{#ID}"]
+        delay: '0'
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.fleet[?(@.id == '{#ID}')].maintenance.first()
+          error_handler: CUSTOM_VALUE
+          error_handler_params: '0'
+        - *id005
+        master_item:
+          key: homeostat.status
+        tags: *id006
+        valuemap: *id007
       - uuid: 876f37c4bc2b4c5c849c9e375dfc6436
         name: '{#NAME}: actualizaciones pendientes'
         type: DEPENDENT
@@ -1186,15 +1206,6 @@ zabbix_export:
           key: homeostat.status
         tags: *id006
         valuemap: *id007
-        trigger_prototypes:
-        - uuid: bd3c3078f30c4fc4a3ad88da8a2f09af
-          expression: last(/Homeostat natif/homeostat.host.disk_low["{#ID}"])=1
-          name: '{#NAME}: disco casi lleno'
-          priority: WARNING
-          description: Un parche puede fallar por falta de espacio.
-          tags:
-          - tag: scope
-            value: notice
       - uuid: 6b0532a99d434faa9d945a03265e8727
         name: '{#NAME}: último parche fallido'
         type: DEPENDENT
@@ -1209,15 +1220,6 @@ zabbix_export:
           key: homeostat.status
         tags: *id006
         valuemap: *id007
-        trigger_prototypes:
-        - uuid: b279d9f380b2402681268309eb85938a
-          expression: last(/Homeostat natif/homeostat.host.last_patch_failed["{#ID}"])=1
-          name: '{#NAME}: último parche fallido'
-          priority: AVERAGE
-          description: El registro completo está en Homeostat, en la ficha del host.
-          tags:
-          - tag: scope
-            value: availability
       - uuid: 6abc42330d984604ae9f30539945d9a8
         name: '{#NAME}: Docker esperado pero inutilizable'
         type: DEPENDENT
@@ -1232,15 +1234,6 @@ zabbix_export:
           key: homeostat.status
         tags: *id006
         valuemap: *id007
-        trigger_prototypes:
-        - uuid: e6698b85be23413591df956968e13d68
-          expression: last(/Homeostat natif/homeostat.host.docker_problem["{#ID}"])=1
-          name: '{#NAME}: Docker no encontrado o detenido'
-          priority: WARNING
-          description: La ficha del host, pestaña Contenedores, indica qué falta y cómo solucionarlo.
-          tags:
-          - tag: scope
-            value: notice
       - uuid: a285d3c9e2b54b179de3d732b3808a51
         name: '{#NAME}: alertas abiertas'
         type: DEPENDENT
@@ -1267,6 +1260,39 @@ zabbix_export:
         master_item:
           key: homeostat.status
         tags: *id006
+      trigger_prototypes:
+      - uuid: 80eb82d8fd67427ba8c822bf645ed608
+        expression: last(/Homeostat natif/homeostat.host.online["{#ID}"])=0 and last(/Homeostat natif/homeostat.host.maintenance["{#ID}"])=0
+        name: '{#NAME} ya no contacta con Homeostat'
+        priority: AVERAGE
+        description: Máquina apagada, red cortada o agente detenido.
+        tags:
+        - tag: scope
+          value: availability
+      - uuid: bd3c3078f30c4fc4a3ad88da8a2f09af
+        expression: last(/Homeostat natif/homeostat.host.disk_low["{#ID}"])=1 and last(/Homeostat natif/homeostat.host.maintenance["{#ID}"])=0
+        name: '{#NAME}: disco casi lleno'
+        priority: WARNING
+        description: Un parche puede fallar por falta de espacio.
+        tags:
+        - tag: scope
+          value: notice
+      - uuid: b279d9f380b2402681268309eb85938a
+        expression: last(/Homeostat natif/homeostat.host.last_patch_failed["{#ID}"])=1 and last(/Homeostat natif/homeostat.host.maintenance["{#ID}"])=0
+        name: '{#NAME}: último parche fallido'
+        priority: AVERAGE
+        description: El registro completo está en Homeostat, en la ficha del host.
+        tags:
+        - tag: scope
+          value: availability
+      - uuid: e6698b85be23413591df956968e13d68
+        expression: last(/Homeostat natif/homeostat.host.docker_problem["{#ID}"])=1 and last(/Homeostat natif/homeostat.host.maintenance["{#ID}"])=0
+        name: '{#NAME}: Docker no encontrado o detenido'
+        priority: WARNING
+        description: La ficha del host, pestaña Contenedores, indica qué falta y cómo solucionarlo.
+        tags:
+        - tag: scope
+          value: notice
       master_item:
         key: homeostat.status
       lld_macro_paths:

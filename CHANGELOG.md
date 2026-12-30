@@ -5,6 +5,19 @@
 This file and its French version feed the GitHub Release descriptions: one section per version, latest first.
 CI rejects a version that is missing from either file.
 
+## Unreleased
+
+- **Homepage widget**: four counters in number of machines (security, updates, to reboot, problems) and the clickable list of machines needing action. The block to paste is in **Integrations → Homepage**.
+- **Maintenance mode**: button on a machine's page, to turn its alerts off for 1 h, 4 h, until tomorrow or 7 days. Scheduled patches keep running; anything not fixed by the end is reported.
+- **Weekly summary**: one message a week with the patches done, the failures and the machines needing action. Tick it in a notification, in the settings.
+- **CSV export**: **Export** button on the Hosts page, for the machines shown.
+- **README**: what to install beforehand (`curl`, `sudo`…), for the server and the machines.
+
+**Upgrading**: the server is enough, 0.3.13 agents have nothing to receive.
+
+- **Zabbix template**: import it again only if you want it to stay quiet during maintenance too, after updating the server.
+- **Database**: one automatic migration at startup (one column added to the hosts), no data touched. To go back to 0.3.13 afterwards, restore a backup made before the update.
+
 ## 0.3.13
 
 - **Rename a machine**: pencil next to its name, on its page. Zabbix, Portainer, the policy and the history follow; the machine's own hostname does not change.

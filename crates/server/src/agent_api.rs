@@ -686,15 +686,17 @@ pub(crate) async fn job_result(
             ),
         )
         .await;
-        notify::job_finished(
-            &st,
-            &host.name,
-            id,
-            &kind,
-            ok,
-            res.applied.len(),
-            error.as_deref(),
-        );
+        if !crate::maintenance::active(&st.db, &host.id).await? {
+            notify::job_finished(
+                &st,
+                &host.name,
+                id,
+                &kind,
+                ok,
+                res.applied.len(),
+                error.as_deref(),
+            );
+        }
     }
     Ok(StatusCode::NO_CONTENT)
 }

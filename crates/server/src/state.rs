@@ -27,6 +27,7 @@ pub struct AppState {
     pub notices: crate::contacts::Queue,
     /// Dernière lecture de l'état du parc par l'outil de supervision.
     pub monitoring_read: Mutex<Option<chrono::DateTime<chrono::Utc>>>,
+    pub homepage_read: Mutex<Option<chrono::DateTime<chrono::Utc>>>,
     /// Une interrogation de GitHub à la fois, et réveil de la tâche qui s'en charge.
     pub github_lock: tokio::sync::Mutex<()>,
     /// Lire l'état d'un host puis aligner ses alertes : un seul à la fois, pour qu'un état
@@ -82,6 +83,7 @@ impl AppState {
             live: Default::default(),
             http,
             monitoring_read: Default::default(),
+            homepage_read: Default::default(),
             github_lock: Default::default(),
             alerts_lock: Default::default(),
             github_wake: Notify::new(),

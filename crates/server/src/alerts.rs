@@ -159,11 +159,13 @@ pub fn problems(h: &HostRow) -> Vec<Problem> {
 
 /// Aligne les alertes d'un host sur ses problèmes actuels. `presence_known` : `false`
 /// juste après le démarrage du serveur, quand les agents n'ont pas encore rappelé.
+/// `quiet` : mode maintenance, aucune nouvelle alerte.
 pub async fn reconcile(
     db: &Db,
     host_id: &str,
     problems: &[Problem],
     presence_known: bool,
+    quiet: bool,
 ) -> sqlx::Result<()> {
     let now = db::now();
     let mut tx = crate::db::write(db).await?;
@@ -193,7 +195,7 @@ pub async fn reconcile(
                 .execute(&mut *tx)
                 .await?;
             }
-        } else if !known.iter().any(|k| k.1 == p.kind && k.2 == p.key) {
+        } else if !quiet && !known.iter().any(|k| k.1 == p.kind && k.2 == p.key) {
             sqlx::query(
                 "INSERT OR IGNORE INTO alerts (host_id, kind, severity, key, message, job_id, opened_at)
                  VALUES (?,?,?,?,?,?,?)",
@@ -232,7 +234,16 @@ fn presence_known(st: &AppState) -> bool {
 pub async fn check_host(st: &AppState, host_id: &str) {
     let _one = st.alerts_lock.lock().await;
     let r = match api::load_host(st, host_id).await {
-        Ok(h) => reconcile(&st.db, host_id, &problems(&h), presence_known(st)).await,
+        Ok(h) => {
+            reconcile(
+                &st.db,
+                host_id,
+                &problems(&h),
+                presence_known(st),
+                h.maintenance_until.is_some(),
+            )
+            .await
+        }
         Err(e) => {
             tracing::warn!(host_id, "alertes : {}", e.1);
             return;
@@ -248,7 +259,14 @@ pub async fn check_fleet(st: &AppState) -> sqlx::Result<()> {
     let one = st.alerts_lock.lock().await;
     let hosts = api::load_hosts(st).await?;
     for h in &hosts {
-        reconcile(&st.db, &h.id, &problems(h), presence_known(st)).await?;
+        reconcile(
+            &st.db,
+            &h.id,
+            &problems(h),
+            presence_known(st),
+            h.maintenance_until.is_some(),
+        )
+        .await?;
     }
     drop(one);
     if hosts.iter().any(|h| h.last_inventory_at.is_some()) {
@@ -306,19 +324,19 @@ mod tests {
     async fn opens_once_and_resolves_itself() {
         let db = crate::policy::test_db::new("alerts-auto").await;
         let low = [p("disk_low", "/boot")];
-        reconcile(&db, "h1", &low, true).await.unwrap();
-        reconcile(&db, "h1", &low, true).await.unwrap();
+        reconcile(&db, "h1", &low, true, false).await.unwrap();
+        reconcile(&db, "h1", &low, true, false).await.unwrap();
         // Même alerte, dont le texte suit l'état.
-        reconcile(&db, "h1", &[p("disk_low", "/boot,/var")], true)
+        reconcile(&db, "h1", &[p("disk_low", "/boot,/var")], true, false)
             .await
             .unwrap();
         let l = list(&db).await;
         assert_eq!(l.len(), 1);
         assert_eq!((l[0].1.as_str(), l[0].2), ("disk_low /boot,/var", true));
-        reconcile(&db, "h1", &[], true).await.unwrap();
+        reconcile(&db, "h1", &[], true, false).await.unwrap();
         assert!(!list(&db).await[0].2);
         // Le problème revient : nouvelle alerte, l'ancienne reste dans l'historique.
-        reconcile(&db, "h1", &low, true).await.unwrap();
+        reconcile(&db, "h1", &low, true, false).await.unwrap();
         assert_eq!(list(&db).await.len(), 2);
     }
 
@@ -326,23 +344,23 @@ mod tests {
     async fn manual_resolution_holds_for_the_same_occurrence() {
         let db = crate::policy::test_db::new("alerts-manual").await;
         let failed = [p("patch_failed", "12")];
-        reconcile(&db, "h1", &failed, true).await.unwrap();
+        reconcile(&db, "h1", &failed, true, false).await.unwrap();
         let r = resolve(&db, 1, "admin").await.unwrap();
         assert_eq!(r, Some(("h1".into(), "patch_failed 12".into())));
         assert_eq!(resolve(&db, 1, "admin").await.unwrap(), None);
-        reconcile(&db, "h1", &failed, true).await.unwrap();
+        reconcile(&db, "h1", &failed, true, false).await.unwrap();
         assert_eq!(list(&db).await.len(), 1, "pas rouverte pour le même job");
-        reconcile(&db, "h1", &[p("patch_failed", "13")], true)
+        reconcile(&db, "h1", &[p("patch_failed", "13")], true, false)
             .await
             .unwrap();
         assert!(list(&db).await[1].2, "nouvel échec : nouvelle alerte");
 
         // Résolue à la main, puis le problème disparaît et revient à l'identique.
         let low = [p("disk_low", "/")];
-        reconcile(&db, "h1", &low, true).await.unwrap();
+        reconcile(&db, "h1", &low, true, false).await.unwrap();
         resolve(&db, 3, "admin").await.unwrap();
-        reconcile(&db, "h1", &[], true).await.unwrap();
-        reconcile(&db, "h1", &low, true).await.unwrap();
+        reconcile(&db, "h1", &[], true, false).await.unwrap();
+        reconcile(&db, "h1", &low, true, false).await.unwrap();
         let l = list(&db).await;
         assert_eq!(l.len(), 4);
         assert_eq!(l[2].3.as_deref(), Some("admin"));
@@ -353,12 +371,30 @@ mod tests {
     async fn restart_of_the_server_does_not_touch_presence() {
         let db = crate::policy::test_db::new("alerts-presence").await;
         let off = [p("offline", "t")];
-        reconcile(&db, "h1", &off, false).await.unwrap();
+        reconcile(&db, "h1", &off, false, false).await.unwrap();
         assert!(list(&db).await.is_empty());
-        reconcile(&db, "h1", &off, true).await.unwrap();
-        reconcile(&db, "h1", &[], false).await.unwrap();
+        reconcile(&db, "h1", &off, true, false).await.unwrap();
+        reconcile(&db, "h1", &[], false, false).await.unwrap();
         assert!(list(&db).await[0].2);
-        reconcile(&db, "h1", &[], true).await.unwrap();
+        reconcile(&db, "h1", &[], true, false).await.unwrap();
         assert!(!list(&db).await[0].2);
+    }
+
+    #[tokio::test]
+    async fn maintenance_opens_nothing_and_still_closes() {
+        let db = crate::policy::test_db::new("alerts-maintenance").await;
+        let (low, off) = (p("disk_low", "/"), p("offline", "t"));
+        let one = std::slice::from_ref(&low);
+        reconcile(&db, "h1", one, true, false).await.unwrap();
+        let both = [low, off.clone()];
+        reconcile(&db, "h1", &both, true, true).await.unwrap();
+        assert_eq!(list(&db).await.len(), 1, "rien de nouveau");
+        reconcile(&db, "h1", std::slice::from_ref(&off), true, true)
+            .await
+            .unwrap();
+        assert!(!list(&db).await[0].2, "le problème réglé se ferme");
+        // Maintenance finie, machine toujours absente : l'alerte s'ouvre.
+        reconcile(&db, "h1", &[off], true, false).await.unwrap();
+        assert!(list(&db).await[1].2);
     }
 }

@@ -20,6 +20,7 @@ mod i18n;
 mod integrations;
 mod live;
 mod logging;
+mod maintenance;
 mod monitoring;
 mod notify;
 mod pki;
@@ -31,6 +32,7 @@ mod state;
 mod tlsserve;
 mod vault;
 mod web;
+mod weekly;
 
 use anyhow::Context;
 use clap::{Parser, Subcommand};

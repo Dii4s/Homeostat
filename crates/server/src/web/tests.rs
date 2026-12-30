@@ -6,6 +6,7 @@ mod portainer;
 
 use super::{auth, mfa};
 use crate::config::Config;
+use crate::db;
 use crate::state::{AppState, Shared};
 use crate::tlsserve::ClientAddr;
 use axum::body::Body;
@@ -126,6 +127,24 @@ impl App {
             serde_json::from_slice(&bytes).unwrap_or(Value::Null),
         )
     }
+    async fn bearer(&self, path: &str, token: &str) -> (u16, Value) {
+        let mut r = Request::builder()
+            .uri(format!("/api{path}"))
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        r.extensions_mut()
+            .insert(ClientAddr("192.0.2.7:5000".parse().unwrap()));
+        let resp = self.router.clone().oneshot(r).await.unwrap();
+        let status = resp.status().as_u16();
+        let bytes = axum::body::to_bytes(resp.into_body(), 10 << 20)
+            .await
+            .unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
     async fn get(&self, who: &Who, path: &str) -> (u16, Value) {
         self.call(Some(who), "GET", path, Value::Null).await
     }
@@ -184,6 +203,7 @@ const ROUTES: &[(&str, &str)] = &[
     ("POST", "/hosts/bulk"),
     ("POST", "/hosts/group"),
     ("POST", "/hosts/b/units"),
+    ("POST", "/hosts/b/maintenance"),
     ("GET", "/hosts/b"),
     ("PATCH", "/hosts/b"),
     ("DELETE", "/hosts/b"),
@@ -221,10 +241,15 @@ const ROUTES: &[(&str, &str)] = &[
     ("GET", "/contacts"),
     ("POST", "/contacts"),
     ("POST", "/contacts/test"),
+    ("GET", "/contacts/weekly"),
+    ("PUT", "/contacts/weekly"),
+    ("POST", "/contacts/weekly/run"),
     ("PUT", "/contacts/1"),
     ("DELETE", "/contacts/1"),
     ("POST", "/monitoring/token"),
     ("DELETE", "/monitoring/token"),
+    ("POST", "/homepage/token"),
+    ("DELETE", "/homepage/token"),
     ("GET", "/integrations"),
     ("POST", "/integrations/portainer"),
     ("POST", "/integrations/portainer/test"),
@@ -280,6 +305,10 @@ fn body(method: &str, path: &str) -> Value {
         ("POST", "/hosts/group") => json!({"host_ids": ["b"], "group_id": 2}),
         ("POST", "/hosts/b/units") => json!({"unit": "x.service", "ignored": true}),
         ("PATCH", "/hosts/b") => json!({"notes": "x"}),
+        ("POST", "/hosts/b/maintenance") => json!({"until": null}),
+        ("PUT", "/contacts/weekly") => {
+            json!({"day": 1, "time": "08:00", "timezone": "Europe/Paris"})
+        }
         ("POST", "/hosts/b/actions") => json!({"action": "scan"}),
         ("POST", "/hosts/b/bans") => json!({"pattern": "nginx"}),
         ("PUT", "/policies/host/b") => json!({"mode": "instant"}),
@@ -328,8 +357,9 @@ async fn nothing_answers_without_a_session() {
         let (s, v) = app.call(None, m, p, body(m, p)).await;
         assert_eq!(s, 401, "{m} {p} : {v}");
     }
-    let (s, _) = app.call(None, "GET", "/monitoring", json!({})).await;
-    assert_eq!(s, 401);
+    for p in ["/monitoring", "/homepage"] {
+        assert_eq!(app.call(None, "GET", p, json!({})).await.0, 401, "{p}");
+    }
 }
 
 /// Un compte sans aucun droit n'obtient rien, et ne change rien.
@@ -517,6 +547,158 @@ async fn renaming_a_host() {
     );
     let audit = app.get(&app.admin, "/audit").await.1.to_string();
     assert!(audit.contains("renommé en NAS du salon"), "{audit}");
+}
+
+/// Les compteurs et la liste de Homepage, avec son propre jeton.
+#[tokio::test]
+async fn homepage_counts_machines() {
+    let app = App::new("homepage").await;
+    app.fleet().await;
+    app.sql(
+        "DELETE FROM jobs;
+         UPDATE hosts SET last_seen = strftime('%Y-%m-%dT%H:%M:%SZ','now');
+         INSERT INTO hosts (id, name, os, status) VALUES ('d','srv-d','debian','active'), ('e','neuf','debian','pending');
+         UPDATE hosts SET reboot_required = 1 WHERE id IN ('a','e');
+         UPDATE hosts SET docker = 1 WHERE id = 'c';
+         INSERT INTO containers (host_id, name, image, running, state) VALUES ('c','web','nginx',1,'available');
+         INSERT INTO updates (host_id, update_id, name, source, security) VALUES
+           ('a','u1','u1','apt',1), ('a','u2','u2','apt',0), ('b','u1','u1','apt',0);
+         UPDATE hosts SET last_seen = '2026-01-01T00:00:00Z', offline_notified = 1 WHERE id = 'd';",
+    )
+    .await;
+    let token = |p: &'static str| app.call(Some(&app.admin), "POST", p, json!({}));
+    let mine = token("/homepage/token").await.1["token"].clone();
+    let zabbix = token("/monitoring/token").await.1["token"].clone();
+    let read = |t: Value| {
+        let app = &app;
+        async move { app.bearer("/homepage", t.as_str().unwrap()).await }
+    };
+    assert_eq!(read(zabbix).await.0, 401, "un jeton par outil");
+    let (s, v) = read(mine.clone()).await;
+    assert_eq!(s, 200, "{v}");
+    let n =
+        |v: &Value| ["hosts", "security", "updates", "reboot", "problems"].map(|k| v[k].as_i64());
+    assert_eq!(n(&v), [4, 1, 3, 1, 1].map(Some), "{v}");
+    let list = |v: &Value| -> Vec<(String, String)> {
+        let text = |x: &Value| x.as_str().unwrap().to_string();
+        let l = v["todo"].as_array().unwrap();
+        l.iter()
+            .map(|h| (text(&h["name"]), text(&h["what"])))
+            .collect()
+    };
+    let row = |a: &str, b: &str| (a.to_string(), b.to_string());
+    assert_eq!(
+        list(&v),
+        [
+            row("srv-d", "hors ligne"),
+            row("srv-a", "1 MAJ de sécurité, 1 autre MAJ, redémarrage"),
+            row("srv-b", "1 autre MAJ"),
+            row("srv-c", "1 conteneur"),
+        ]
+    );
+    let l = json!({"language": "en"});
+    app.call(Some(&app.admin), "PUT", "/settings/language", l)
+        .await;
+    let v = read(mine.clone()).await.1;
+    assert_eq!(list(&v)[1].1, "1 security update, 1 other update, reboot");
+    let l = json!({"language": "fr"});
+    app.call(Some(&app.admin), "PUT", "/settings/language", l)
+        .await;
+    // En maintenance, une machine éteinte n'est plus un problème.
+    let until = db::fmt(chrono::Utc::now() + chrono::Duration::hours(1));
+    let b = json!({ "until": until });
+    let (s, h) = app
+        .call(Some(&app.admin), "POST", "/hosts/d/maintenance", b)
+        .await;
+    assert_eq!((s, &h["maintenance_until"]), (200, &json!(until)));
+    let (_, v) = read(mine.clone()).await;
+    assert_eq!(n(&v), [4, 1, 3, 1, 0].map(Some), "{v}");
+    app.sql("DELETE FROM updates; DELETE FROM containers; UPDATE hosts SET reboot_required = 0;")
+        .await;
+    assert_eq!(
+        list(&read(mine.clone()).await.1),
+        [row("Homeostat", "rien à faire")]
+    );
+    app.call(Some(&app.admin), "DELETE", "/homepage/token", json!({}))
+        .await;
+    assert_eq!(read(mine).await.0, 401, "jeton révoqué");
+}
+
+#[tokio::test]
+async fn maintenance_silences_then_reports() {
+    // Seuil nul : le serveur juge les absences dès son démarrage.
+    let app = App::with("maintenance", |c| c.agents.offline_after_secs = 0).await;
+    app.fleet().await;
+    app.sql("DELETE FROM jobs; DELETE FROM alerts; UPDATE hosts SET last_seen = '2026-01-01T00:00:00Z' WHERE id = 'a';")
+        .await;
+    let set = |t: Value| {
+        app.call(
+            Some(&app.admin),
+            "POST",
+            "/hosts/a/maintenance",
+            json!({ "until": t }),
+        )
+    };
+    let hours = |n| json!(db::fmt(chrono::Utc::now() + chrono::Duration::hours(n)));
+    for bad in [json!("demain"), hours(-1), hours(24 * 31)] {
+        assert_eq!(set(bad.clone()).await.0, 400, "{bad}");
+    }
+    assert_eq!(set(hours(2)).await.0, 200);
+    let open = || async {
+        let n: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM alerts WHERE host_id = 'a' AND resolved_at IS NULL",
+        )
+        .fetch_one(&app.st.db)
+        .await
+        .unwrap();
+        n
+    };
+    crate::health::check_presence(&app.st).await.unwrap();
+    crate::alerts::check_fleet(&app.st).await.unwrap();
+    assert_eq!((app.st.notices.titles().len(), open().await), (0, 0));
+    // Fin : la machine est toujours absente, c'est signalé.
+    assert_eq!(set(Value::Null).await.0, 200);
+    assert_eq!(open().await, 1);
+    crate::health::check_presence(&app.st).await.unwrap();
+    assert_eq!(app.st.notices.titles(), ["srv-a : hors ligne"]);
+}
+
+#[tokio::test]
+async fn weekly_report_goes_out_once() {
+    let app = App::new("hebdo").await;
+    app.fleet().await;
+    let admin = Some(&app.admin);
+    let (s, _) = app
+        .call(admin, "POST", "/contacts/weekly/run", json!({}))
+        .await;
+    assert_eq!(s, 400, "personne ne le demande");
+    let c = json!({"name": "x", "events": ["weekly"], "target": {"kind": "ntfy", "url": "https://192.0.2.1", "topic": "x"}});
+    assert_eq!(app.call(admin, "POST", "/contacts", c).await.0, 200);
+    for bad in [
+        json!({"day": 8, "time": "08:00", "timezone": "Europe/Paris"}),
+        json!({"day": 1, "time": "25:00", "timezone": "Europe/Paris"}),
+        json!({"day": 1, "time": "08:00", "timezone": "Lune/Mer"}),
+    ] {
+        assert_eq!(app.call(admin, "PUT", "/contacts/weekly", bad).await.0, 400);
+    }
+    let b = json!({"day": 3, "time": "07:30", "timezone": "Europe/Paris"});
+    assert_eq!(app.call(admin, "PUT", "/contacts/weekly", b).await.0, 204);
+    let v = app.get(&app.admin, "/contacts/weekly").await.1;
+    assert_eq!((&v["day"], &v["wanted"]), (&json!(3), &json!(true)));
+    let next = db::parse(v["next_at"].as_str().unwrap()).unwrap();
+    let minute = chrono::Duration::minutes(1);
+    let sent = || app.st.notices.titles().len();
+    crate::weekly::tick(&app.st, next - minute).await.unwrap();
+    assert_eq!(sent(), 0, "pas avant l'heure");
+    crate::weekly::tick(&app.st, next + minute).await.unwrap();
+    crate::weekly::tick(&app.st, next + minute * 2)
+        .await
+        .unwrap();
+    assert_eq!(app.st.notices.titles(), ["Résumé de la semaine"]);
+    crate::weekly::tick(&app.st, next + chrono::Duration::days(7) + minute)
+        .await
+        .unwrap();
+    assert_eq!(sent(), 2, "la semaine suivante");
 }
 
 /// Un gestionnaire de comptes ne peut pas se hisser au-dessus de ses droits.

@@ -152,13 +152,16 @@ def build(version, lang):
 
         host_tags = tags("host", host_homeostat="{#NAME}")
 
-        def proto(field, label, triggers=None, flag=False, **more):
-            return dependent(
+        def proto(field, label, triggers=None, flag=False, missing=None, **more):
+            item = dependent(
                 f'homeostat.host.{field}["{{#ID}}"]', label,
                 f"$.fleet[?(@.id == '{{#ID}}')].{field}.first()",
                 steps=changed, item_tags=host_tags, before=f"{{#NAME}}{colon}",
                 **(yes_no if flag else {}), **more,
             ) | ({"trigger_prototypes": triggers} if triggers else {})
+            if missing is not None:
+                item["preprocessing"][0] |= {"error_handler": "CUSTOM_VALUE", "error_handler_params": missing}
+            return item
 
         def last(field, test):
             return f'last({key(f"homeostat.host.{field}[" + chr(34) + "{#ID}" + chr(34) + "]")}){test}'
@@ -167,6 +170,10 @@ def build(version, lang):
             k = key(f'homeostat.host.{field}["{{#ID}}"]')
             # La valeur d'il y a {delay} doit exister : rien à l'installation du modèle.
             return f"min({k},{delay})>0 and last({k},#1:now-{delay})>0"
+
+        # Silencieux en mode maintenance. Un serveur antérieur à 0.3.14 n'envoie pas ce champ : 0.
+        def unless_maintenance(label, field, test, *more):
+            return trigger(label, f"{last(field, test)} and {last('maintenance', '=0')}", *more)
 
         rule = {
             "uuid": uid(name, "lld", "homeostat.fleet"),
@@ -183,9 +190,8 @@ def build(version, lang):
             },
             "description": tr("Un jeu d'éléments et d'alertes par host enrôlé."),
             "item_prototypes": [
-                proto("online", "en ligne", flag=True, triggers=[
-                    trigger("{#NAME} ne contacte plus Homeostat", last("online", "=0"), "AVERAGE", "Machine éteinte, réseau coupé ou agent arrêté."),
-                ]),
+                proto("online", "en ligne", flag=True),
+                proto("maintenance", "en maintenance", flag=True, missing="0"),
                 proto("updates", "mises à jour en attente"),
                 proto("security_updates", "mises à jour de sécurité en attente", triggers=[
                     trigger("{#NAME} : mises à jour de sécurité en attente depuis {$HOMEOSTAT.SECURITY.DELAY}", since("security_updates", "{$HOMEOSTAT.SECURITY.DELAY}"), "WARNING"),
@@ -194,17 +200,17 @@ def build(version, lang):
                 proto("reboot_required", "redémarrage requis", flag=True, triggers=[
                     trigger("{#NAME} : redémarrage requis depuis {$HOMEOSTAT.REBOOT.DELAY}", since("reboot_required", "{$HOMEOSTAT.REBOOT.DELAY}"), "WARNING"),
                 ]),
-                proto("disk_low", "disque presque plein", flag=True, triggers=[
-                    trigger("{#NAME} : disque presque plein", last("disk_low", "=1"), "WARNING", "Un patch risque d'échouer faute de place."),
-                ]),
-                proto("last_patch_failed", "dernier patch en échec", flag=True, triggers=[
-                    trigger("{#NAME} : dernier patch en échec", last("last_patch_failed", "=1"), "AVERAGE", "Le journal complet est dans Homeostat, sur la fiche du host."),
-                ]),
-                proto("docker_problem", "Docker attendu mais inutilisable", flag=True, triggers=[
-                    trigger("{#NAME} : Docker introuvable ou arrêté", last("docker_problem", "=1"), "WARNING", "La fiche du host, onglet Conteneurs, dit ce qui manque et comment y remédier."),
-                ]),
+                proto("disk_low", "disque presque plein", flag=True),
+                proto("last_patch_failed", "dernier patch en échec", flag=True),
+                proto("docker_problem", "Docker attendu mais inutilisable", flag=True),
                 proto("alerts", "alertes ouvertes"),
                 proto("critical_alerts", "alertes critiques ouvertes"),
+            ],
+            "trigger_prototypes": [
+                unless_maintenance("{#NAME} ne contacte plus Homeostat", "online", "=0", "AVERAGE", "Machine éteinte, réseau coupé ou agent arrêté."),
+                unless_maintenance("{#NAME} : disque presque plein", "disk_low", "=1", "WARNING", "Un patch risque d'échouer faute de place."),
+                unless_maintenance("{#NAME} : dernier patch en échec", "last_patch_failed", "=1", "AVERAGE", "Le journal complet est dans Homeostat, sur la fiche du host."),
+                unless_maintenance("{#NAME} : Docker introuvable ou arrêté", "docker_problem", "=1", "WARNING", "La fiche du host, onglet Conteneurs, dit ce qui manque et comment y remédier."),
             ],
             "master_item": {"key": STATUS},
             "lld_macro_paths": [
@@ -279,7 +285,7 @@ def build(version, lang):
             t["wizard_ready"] = "YES"
             t["readme"] = Text(f"## {tr(title)}\n\n{intro}\n\n### {tr('Mise en place')}\n\n{setup}\n")
         t |= {
-            "vendor": {"name": "Homeostat", "version": f"{version}-2"},
+            "vendor": {"name": "Homeostat", "version": f"{version}-3"},
             "groups": [{"name": "Templates/Applications"}],
             "items": items,
             "discovery_rules": [rule],

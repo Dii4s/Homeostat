@@ -53,7 +53,7 @@ Homeostat centralises the **software inventory** and **update installation** of 
 | Deployment | Docker image **or** native `.deb` package that creates the service automatically |
 | Logs | stdout + files rotated daily (server and agents), audit in the database, full output of every job |
 | Notifications | E-mail (SMTP), Discord, Telegram, ntfy, Gotify and JSON webhook (Slack, Mattermost, Teams Workflows, n8n…), with a choice of events for each |
-| Monitoring | **Zabbix** 7.0 LTS and 8.0 templates, in three languages, for a native or containerised server |
+| Monitoring | **Zabbix** 7.0 LTS and 8.0 templates, in three languages, for a native or containerised server; **Homepage** widget |
 | Integrations | **GitHub**: versions published but not yet in apt, reported without installing anything. **Portainer**: updates the stacks it deployed from Git |
 
 **What Homeostat is not**: a package mirror (agents download from their usual sources: Debian
@@ -142,7 +142,9 @@ homeostat/
 │   │       ├── containers.rs     # containers: inventory, eligibility, job creation
 │   │       ├── notify.rs         # events, webhook from server.toml
 │   │       ├── contacts.rs       # notifications: e-mail, Discord, Telegram, ntfy, Gotify, webhook
-│   │       ├── monitoring.rs     # /api/monitoring and Zabbix templates
+│   │       ├── monitoring.rs     # /api/monitoring, /api/homepage and Zabbix templates
+│   │       ├── maintenance.rs    # maintenance mode of a host
+│   │       ├── weekly.rs         # weekly summary
 │   │       ├── integrations/     # services queried by the server: github.rs, portainer/
 │   │       ├── logging.rs        # tracing to stdout + rotated files
 │   │       └── web/              # UI REST API: auth.rs (local/LDAP/OIDC), mfa.rs, api.rs, console.rs, users.rs
@@ -190,7 +192,7 @@ homeostat/
 | server outbound (optional) | server → IdP / directory / messaging services | HTTPS / LDAP(S) / SMTP | OIDC, LDAP, notifications |
 | server outbound (optional) | server → `api.github.com` | HTTPS | GitHub integration, one request per project per day, and one for Homeostat |
 | server outbound (optional) | server → Portainer | HTTPS (9443 by default) | Portainer integration: reading every 5 min, redeployments |
-| monitoring (optional) | Zabbix → server | HTTPS on 7272 | `GET /api/monitoring` |
+| monitoring (optional) | Zabbix, Homepage → server | HTTPS on 7272 | `GET /api/monitoring`, `GET /api/homepage` |
 
 Minimal firewall rules: allow **7171** from the agents' networks, **7272** from the administration
 workstations. No inbound port on the agents.
@@ -836,7 +838,7 @@ open again as long as it is the same incident, but a new failure opens another o
 | Webhook | URL; receives the JSON described below |
 
 Events to choose from: patch failed, patch successful, host offline and back, disk almost full, reboot,
-Docker not found, server backup failed, new version on GitHub.
+Docker not found, server backup failed, new version on GitHub, weekly summary.
 
 * Events are grouped for 5 s; beyond 3, a single message summarises them (`"event":"digest"` for a webhook).
 * A failed delivery is retried after 15 s then 2 min, unless definitively refused. The last delivery and the
@@ -844,6 +846,22 @@ Docker not found, server backup failed, new version on GitHub.
 * Passwords, tokens and webhook URLs are in the database (to be protected along with its backups) and are never
   returned by the API. Changing a notification's server requires entering its secret again.
 * STARTTLS is required when chosen: nothing is sent in clear text if the server does not offer it.
+
+**Weekly summary**: one message a week to the notifications that have this event (off by default), on Monday at 8 am unless
+set otherwise (*Day and time*, or *Send now*). It gives the patches that succeeded and failed over the last 7 days, then
+the machines that are offline, failed, almost out of disk space, with updates pending or to reboot. It covers the whole
+fleet.
+
+### Maintenance mode
+
+*Maintenance* button on the host page (*Alerts* right), up to 30 days through the API. Until it ends:
+
+* no alert opens and no problem notification is sent for this host; alerts already open close as usual;
+* it no longer counts in "Problems" in the Homepage widget, and this host's Zabbix triggers stay quiet;
+* automatic and scheduled patches **keep running**.
+
+When it ends, anything still wrong appears in *Alerts*. A message is also sent for a machine still offline, a disk almost
+full or a reboot that did not complete, but not for a patch that failed during maintenance. Start and end are in the audit (`host.maintenance`).
 
 ### Webhook
 
@@ -860,7 +878,7 @@ server's disk, when taking over a folder set in 0.3.4).
 
 `host.disk_low` adds `"alerts":["/boot: 120 MiB free of 470 MiB (minimum 200 MiB)"]`.
 
-`release.available` (GitHub integration) carries `project`, `version` and `url`.
+`release.available` (GitHub integration) carries `project`, `version` and `url`. `report.weekly` carries the summary in `text`.
 
 ### Integrations
 
@@ -979,6 +997,25 @@ Changing a template: edit `packaging/zabbix/generate.py` (French texts) and `lan
 `generate.py` (`python3-yaml`); it writes the six files, embedded in the server. A text without a translation stops it,
 and CI checks that the files match.
 
+During maintenance, a host has `maintenance` set to `true` in the response, and its four triggers (offline, disk, last
+patch, Docker) stay quiet. The template also works with an older server: the item is then 0.
+
+### Homepage widget
+
+**Integrations → Homepage → Create the block to paste**: the block goes into Homepage's `services.yaml`. It uses its
+`customapi` widget, with nothing to install. The token is shown only once, is only good for this reading and is separate
+from the Zabbix one. The address must be reachable from the Homepage server.
+
+| Box | Number of machines |
+|---|---|
+| Security | with at least one security update |
+| Updates | with at least one update, security or not, or a container to update |
+| To reboot | with a reboot to do |
+| Problems | offline, last patch failed or disk almost full; not during maintenance |
+
+Homepage shows four boxes at most per widget. Below the boxes, the list of machines needing action (problems first), with a
+link to their page.
+
 ---
 
 ## 10. Web interface and REST API (7272)
@@ -988,7 +1025,7 @@ and CI checks that the files match.
 | Menu | Content |
 |---|---|
 | **Dashboard** | Hosts online, pending updates (including security), reboots required, successful patches over 30 days; hosts by state and by system; 30-day chart of pending updates (one reading per day, from the installation of 0.2.0); latest patches; open alerts. Every figure leads to the filtered list. |
-| **Hosts** | Filterable list (name/IP, state, need: updates, security or reboot, OS, group), multiple selection and group actions, including **Change group**. **Add a host**: available architectures, installation command, then live progress (agent connected, inventory received, ready). Host page: state, problems to deal with, tabs **Updates** (targeted installation, **Ban** / **Allow**, disks, automatic setting), **Containers** (if Docker is managed), **System** (kernel, processor, memory, boot, group, notes), **Network**, **Applications**, **Patches**, **Policy**. Actions: Rename (pencil next to the name; the machine's hostname does not change), Scan, Reboot, Repair, Re-enrol, Delete, Patch. |
+| **Hosts** | Filterable list (name/IP, state, need: updates, security or reboot, OS, group), multiple selection and group actions, including **Change group**. **Export**: the hosts shown, as CSV. **Add a host**: available architectures, installation command, then live progress (agent connected, inventory received, ready). Host page: state, problems to deal with, tabs **Updates** (targeted installation, **Ban** / **Allow**, disks, automatic setting), **Containers** (if Docker is managed), **System** (kernel, processor, memory, boot, group, notes), **Network**, **Applications**, **Patches**, **Policy**. Actions: Rename (pencil next to the name; the machine's hostname does not change), Scan, Reboot, Repair, Re-enrol, Delete, Patch. |
 | **Groups** | CRUD, colour (palette of 40, fine tuning or `#RRGGBB` code, or none; those of other groups are marked), members (*Add hosts*), group policy, *Scan all* / *Update containers* / *Patch all*. Moving hosts to a group that has its own policy shows a warning |
 | **Scheduling** | Global policy + table of specific policies with the next run |
 | **Software** | Fleet-wide inventory: a program/package → versions present → hosts concerned |
@@ -996,7 +1033,7 @@ and CI checks that the files match.
 | **Alerts** | Open and resolved, with severity, duration and who resolved them |
 | **Logs** | Audit (filterable); server technical log (admin) |
 | **Users** | Accounts: role, groups, activation, reset, removal of two-factor authentication; LDAP/OIDC accounts created automatically. User groups and their rights (5.5) |
-| **Integrations** | GitHub (token, followed and suggested projects, check), Portainer (address, key, certificate), Zabbix (templates, token); state of each service |
+| **Integrations** | GitHub (token, followed and suggested projects, check), Portainer (address, key, certificate), Zabbix (templates, token), Homepage (block to paste); state of each service |
 | **Settings** | Backup and restore (admin), notifications, agent channel (addresses, fingerprint), mandatory two-factor authentication, state of the authentication providers, downloadable agents |
 | **My account** (name at the bottom of the menu) | Two-factor authentication, recovery codes, password |
 
@@ -1050,6 +1087,7 @@ Rights: section and level (5.5), "R" read, "C" change, on the host or group conc
 | POST | `/hosts/group` `{host_ids[], group_id \| null}` → `{moved, skipped}`, one audit line per host | hosts C (host and destination group) |
 | GET/PATCH/DELETE | `/hosts/{id}` | hosts R · C |
 | POST | `/hosts/{id}/units` `{unit, ignored}` (service no longer to be reported) | alerts C |
+| POST | `/hosts/{id}/maintenance` `{until}` (end date, or `null` to end it) | alerts C |
 | POST | `/hosts/{id}/token` (new token + commands) | hosts C |
 | GET | `/hosts/{id}/packages?search&source` · `/hosts/{id}/updates` · `/hosts/{id}/containers` | hosts · tasks · containers R |
 | POST | `/hosts/{id}/actions` `{action: scan\|upgrade\|containers\|reboot\|repair\|agent, scope?, reboot?, only?[], apply?, from_job?}` | tasks or containers C |
@@ -1065,7 +1103,10 @@ Rights: section and level (5.5), "R" read, "C" change, on the host or group conc
 | PUT | `/settings/addresses` `{fallbacks: null \| [..]}` | settings C |
 | PUT | `/settings/mfa` `{required: none\|write\|all}` | admin |
 | GET/POST | `/contacts` · PUT/DELETE `/contacts/{id}` · POST `/contacts/test` | settings R · C |
+| GET/PUT | `/contacts/weekly` `{day, time, timezone}` · POST `/contacts/weekly/run` | settings R · C |
 | GET | `/monitoring` (fleet status) | Zabbix token |
+| GET | `/homepage` (counters and machines needing action) | Homepage token |
+| POST/DELETE | `/homepage/token` | admin |
 | POST/DELETE | `/monitoring/token` | admin |
 | GET | `/monitoring/templates/zabbix-{7.0\|8.0}[-en\|-es].yaml` | signed in |
 | GET | `/integrations` (GitHub projects: admin only) | settings R |
@@ -1207,7 +1248,7 @@ at once (`database is locked`). `clippy.toml` forbids `begin()`. Beyond 15 s, th
 | `sessions` | token hash, CSRF, expiry |
 | `oidc_states` | transient state/nonce/verifier (15 min) |
 | `groups` | host groups, with their colour |
-| `hosts` | id (UUID = certificate CN), name, declared OS, group, status, enrolment token (hash), certificate fingerprint, system information, last contact, last scheduled slot, update refresh error (and since when), disk space (`disks`, JSON), processor and memory (`hardware`, JSON), alerts already sent (`disk_low_notified`, `offline_notified`), address through which the agent reaches the server (`via`), ignored services (`ignored_units`) |
+| `hosts` | id (UUID = certificate CN), name, declared OS, group, status, enrolment token (hash), certificate fingerprint, system information, last contact, last scheduled slot, update refresh error (and since when), disk space (`disks`, JSON), processor and memory (`hardware`, JSON), end of maintenance (`maintenance_until`), alerts already sent (`disk_low_notified`, `offline_notified`), address through which the agent reaches the server (`via`), ignored services (`ignored_units`) |
 | `packages` | installed inventory (replaced at each inventory), `user_name` = account for a per-user Windows application, GitHub page (`homepage`) and apt repository (`origin`) |
 | `updates` | available updates (replaced at each inventory), APT/winget origin, WU category, `banned` = reason or NULL, `held` = held by `apt-mark hold` |
 | `containers` | containers read: image, Compose project and service, state, `banned`, `rejected` = rejected version |
@@ -1223,7 +1264,7 @@ at once (`database is locked`). `clippy.toml` forbids `begin()`. Beyond 15 s, th
 | `alerts` | open and resolved alerts: host, type, severity, message, job, dates, who resolved them |
 | `fleet_daily` | one reading per day: hosts, pending updates, including security (dashboard chart) |
 | `audit_log` | audit trail |
-| `settings` | key/value: Zabbix token (hash), mandatory two-factor authentication, fallback addresses, backup settings and state (password: only the derived key, encrypted) |
+| `settings` | key/value: Zabbix and Homepage tokens (hashes), weekly summary, mandatory two-factor authentication, fallback addresses, backup settings and state (password: only the derived key, encrypted) |
 
 ---
 
@@ -1570,7 +1611,7 @@ Current limits:
 * Containers: Docker Compose on Debian only (no Swarm, Podman, or Docker Desktop on Windows).
 * Portainer: Docker Compose stacks deployed from Git only.
 * LDAP/OIDC configured by file (not yet from the UI).
-* No report export (CSV/PDF) and no Prometheus metrics.
+* No PDF report and no Prometheus metrics. The CSV export covers the list of hosts.
 
 Suggested developments (by priority):
 

@@ -17,7 +17,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 /// Catégories d'événements qu'un contact peut recevoir.
-pub const TOPICS: [&str; 8] = [
+pub const TOPICS: [&str; 9] = [
     "patch_failed",
     "patch_success",
     "presence",
@@ -26,6 +26,7 @@ pub const TOPICS: [&str; 8] = [
     "docker",
     "backup",
     "release",
+    crate::weekly::TOPIC,
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -493,11 +494,12 @@ async fn dispatch(st: &Shared, list: Vec<Notice>) -> sqlx::Result<()> {
             .await?;
     for (id, name, target, events) in contacts {
         let events: Vec<String> = serde_json::from_str(&events).unwrap_or_default();
-        let mine: Vec<Notice> = list
+        // Le résumé de la semaine garde son propre message.
+        let (weekly, mine): (Vec<Notice>, Vec<Notice>) = list
             .iter()
             .filter(|n| events.iter().any(|e| e == n.topic))
             .cloned()
-            .collect();
+            .partition(|n| n.topic == crate::weekly::TOPIC);
         let target: Target = match serde_json::from_str(&target) {
             Ok(t) => t,
             Err(e) => {
@@ -505,11 +507,12 @@ async fn dispatch(st: &Shared, list: Vec<Notice>) -> sqlx::Result<()> {
                 continue;
             }
         };
-        let mine = if mine.len() > MAX_SEPARATE {
+        let mut mine = if mine.len() > MAX_SEPARATE {
             vec![digest(mine, &st.cfg.web_url())]
         } else {
             mine
         };
+        mine.extend(weekly);
         let st = st.clone();
         tokio::spawn(async move {
             for n in mine {
