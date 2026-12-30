@@ -241,6 +241,11 @@ pub fn parse_inst(line: &str) -> Option<AvailableUpdate> {
 pub const AGENT_PROGRAM: &str = "/usr/bin/homeostat-agent";
 
 pub fn has_systemd() -> bool {
+    // Lancer une unité demande root : l'agent l'est toujours, les tests non.
+    #[cfg(test)]
+    if std::fs::metadata("/proc/self").is_ok_and(|m| std::os::unix::fs::MetadataExt::uid(&m) != 0) {
+        return false;
+    }
     std::path::Path::new("/run/systemd/system").is_dir()
 }
 
