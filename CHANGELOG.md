@@ -1,295 +1,301 @@
 # Versions
 
-Ce fichier alimente la description des Releases GitHub : une section par version, la plus récente en haut.
-La CI refuse une version sans section.
+🇫🇷 [En français](CHANGELOG.fr.md)
+
+This file and its French version feed the GitHub Release descriptions: one section per version, latest first.
+CI rejects a version that is missing from either file.
+
+## Unreleased
+
+- **Release notes**: in the "Version" window, in French or English depending on the application's language. GitHub Releases and the technical documentation also exist in both languages.
 
 ## 0.3.12
 
-- **Correction, scans refusés** : lancer le scan de tout le parc pouvait en faire échouer un ou deux, avec « erreur interne (base de données) ». Quand plusieurs hosts répondaient ensemble, la base refusait une écriture au lieu d'attendre son tour. Inventaires, alertes et relevés Portainer attendent maintenant.
-- **Correction, alertes** : quand le contrôle périodique tombait en même temps qu'un inventaire, une alerte pouvait revenir un instant à son état d'avant.
-- **Agent** : un inventaire refusé par un serveur occupé ou en redémarrage est renvoyé trois fois en moins d'une minute, au lieu de marquer le scan en échec.
-- **Version d'Homeostat** : la vérification ne demande plus de jeton GitHub. La fenêtre « Version » montre les nouveautés de toutes les versions sorties depuis la vôtre, et la commande de mise à jour à copier (paquet Debian ou Docker).
-- **Contacts** : un message à la sortie d'une nouvelle version d'Homeostat, pour les contacts qui ont l'événement « Nouvelle version sur GitHub ».
-- **Licence** : droits réservés, dans le fichier `LICENSE`.
+- **Fix, refused scans**: scanning the whole fleet could make one or two scans fail with "internal error (database)". When several hosts answered together, the database refused a write instead of waiting its turn. Inventories, alerts and Portainer readings now wait.
+- **Fix, alerts**: when the periodic check ran at the same time as an inventory, an alert could briefly go back to its previous state.
+- **Agent**: an inventory refused by a busy or restarting server is sent again three times in under a minute, instead of marking the scan as failed.
+- **Homeostat version**: the check no longer needs a GitHub token. The "Version" window shows what is new in every version released since yours, and the update command to copy (Debian package or Docker).
+- **Contacts**: a message when a new version of Homeostat is released, for contacts that have the "New version on GitHub" event.
+- **Licence**: all rights reserved, in the `LICENSE` file.
 
-**Mise à niveau** : mettre à jour le serveur suffit pour corriger les scans.
+**Upgrading**: updating the server is enough to fix the scans.
 
-- **Agents** : facultatif. Les agents 0.3.10 et 0.3.11 profitent de la correction du serveur ; ils portent la mention « Agent ancien ».
-- **Modèle Zabbix** : inchangé, rien à réimporter.
-- **Base de données** : une migration automatique au démarrage (deux colonnes ajoutées à la table de la version publiée), aucune donnée touchée. Pour revenir ensuite à la 0.3.11, il faut restaurer une sauvegarde faite avant.
+- **Agents**: optional. 0.3.10 and 0.3.11 agents benefit from the server fix; they are marked "Old agent".
+- **Zabbix template**: unchanged, nothing to import again.
+- **Database**: one automatic migration at startup (two columns added to the table of the published version), no data touched. To go back to 0.3.11 afterwards, restore a backup made before the update.
 
 ## 0.3.11
 
-- **Couleur d'un groupe** : une palette de 40 couleurs, visible dès l'ouverture de la fenêtre. Un clic suffit et l'aperçu suit. En dessous, un carré de nuances et une barre de teinte pour affiner à la souris ou au clavier. Le code `#RRGGBB` devient facultatif. Une couleur déjà prise porte un point, avec le nom du groupe au survol.
-- **Tâches** : bouton « Actualiser » et heure du dernier rafraîchissement, comme sur la page Hosts. Filtres, lots dépliés et position dans la liste sont gardés.
-- **Sécurité, fichiers d'installation** : `/install.sh`, `/install.ps1`, `/downloads/*` et `/api/v1/downloads` ne sont plus servis en permanence, ni sur 7171 ni sur 7272. Ils s'ouvrent quand un host attend son agent (jeton valide) et se referment 30 minutes après son enrôlement, ou à l'expiration du jeton. Le reste du temps : erreur 404. Un agent enrôlé peut toujours télécharger sa mise à jour, et un administrateur connecté les fichiers de la page Paramètres.
+- **Group colour**: a palette of 40 colours, visible as soon as the window opens. One click is enough and the preview follows. Below it, a shade square and a hue bar for fine tuning with the mouse or keyboard. The `#RRGGBB` code becomes optional. A colour already in use has a dot, with the group's name on hover.
+- **Tasks**: "Refresh" button and time of the last refresh, as on the Hosts page. Filters, expanded batches and position in the list are kept.
+- **Security, installation files**: `/install.sh`, `/install.ps1`, `/downloads/*` and `/api/v1/downloads` are no longer served all the time, neither on 7171 nor on 7272. They open when a host is waiting for its agent (valid token) and close 30 minutes after it enrols, or when the token expires. The rest of the time: error 404. An enrolled agent can always download its update, and a signed-in administrator the files on the Settings page.
 
-**Mise à niveau** : mettre à jour le serveur suffit. L'agent 0.3.11 est identique au 0.3.10, à son numéro près : le mettre à jour est facultatif, mais les agents 0.3.10 portent la mention « Agent ancien ». C'est l'occasion d'essayer le bouton « Mettre à jour l'agent », sur un host d'abord. Une ancienne commande d'installation ne peut plus être relancée telle quelle : en prendre une nouvelle avec « Réenrôler », ou installer le paquet de la Release.
+**Upgrading**: updating the server is enough. The 0.3.11 agent is identical to 0.3.10 apart from its number: updating it is optional, but 0.3.10 agents are marked "Old agent". It is a good opportunity to try the "Update agent" button, on one host first. An old installation command can no longer be run again as is: get a new one with "Re-enrol", or install the package from the Release.
 
 ## 0.3.10
 
-- **Scan perdu** : un inventaire que l'agent n'a pas pu remettre (serveur arrêté, redémarrage simultané) repart dès que le contact revient, au lieu d'attendre l'intervalle suivant, parfois le lendemain. Après un démarrage, « Redémarrage requis » et la durée de marche se corrigent donc en quelques minutes. Si les dépôts ne répondaient pas encore, la recherche est refaite plusieurs fois.
-- La fiche d'un host signale un **inventaire en retard** par rapport au rythme prévu.
-- **Zabbix, sécurité** : l'adresse d'exemple du modèle menait vers un vrai domaine, qui aurait pu recevoir le jeton de supervision. Elle est remplacée par une adresse qui ne mène nulle part, et une alerte « Adresse Homeostat non réglée » demande de la remplir.
-- « Ajouter un host » prévient quand aucune adresse IP de secours n'est réglée, et explique les erreurs `curl: (6)`, `(7)` et `(28)`.
-- **Version** : la dernière version publiée est vérifiée à chaque connexion et une fois par jour, même sans l'intégration GitHub. Un clic sur la version, sous le logo, montre le résultat, la raison d'un échec et quoi faire. Le dépôt étant privé, il faut un jeton GitHub : il s'enregistre directement là. La vérification automatique peut s'arrêter au même endroit.
-- **Patchs devient Tâches** dans le menu et partout où il s'agit aussi de scans, de conteneurs ou de redémarrages. Une action sur plusieurs hosts forme une seule ligne, « Scan de 11 hosts : 8 terminés, 2 en cours, 1 en échec », à déplier. Les tâches en cours passent en premier, et le message affiché après une action mène à la tâche.
-- **Hosts** : bouton « Actualiser » et heure du dernier rafraîchissement, sans perdre filtres ni sélection. « Mettre à jour les conteneurs » est grisé si un des hosts choisis n'a pas la gestion Docker, avec leurs noms au survol. Le même bouton existe sur la page d'un groupe.
-- **Couleur des groupes** : jaune, turquoise, rose et marron en plus, et une couleur libre (`#FF0000`), avec un aperçu en thème clair et sombre.
-- **Langue** : français, anglais ou espagnol, dans la section Système du menu. Elle vaut pour toute l'application, page de connexion, alertes, notifications et scripts d'installation compris, sans redémarrer le serveur. Le journal d'une tâche reste tel que l'agent l'a écrit.
-- **Zabbix** : le modèle est proposé dans la langue de l'application, avec le choix des autres.
-- **Mettre à jour l'agent** depuis la fiche d'un host, ou pour plusieurs depuis la liste. Un agent plus ancien que le serveur porte la mention « Agent ancien ». Rien n'est automatique.
-  - Le fichier vient du serveur Homeostat ; son empreinte est vérifiée et il est essayé avant de remplacer quoi que ce soit. Une tâche en cours se termine d'abord.
-  - Si le nouvel agent ne joint pas le serveur en deux minutes, l'ancien revient tout seul.
-  - Sur plusieurs hosts, un seul par système passe d'abord. Les autres attendent qu'il réussisse.
-- Le logo peut s'afficher depuis une autre page (Homepage, Dashy…). Tout le reste demeure réservé à Homeostat.
-- Journal du conteneur sans codes de couleur, et plus d'erreur `closed pool` à l'arrêt.
+- **Lost scan**: an inventory the agent could not deliver (server stopped, both restarting at once) is sent as soon as contact is back, instead of waiting for the next interval, sometimes the next day. After a boot, "Reboot required" and the uptime are therefore corrected within minutes. If the repositories were not answering yet, the search is repeated several times.
+- A host's page reports an **inventory that is late** compared with the expected schedule.
+- **Zabbix, security**: the template's example address led to a real domain, which could have received the monitoring token. It is replaced by an address that leads nowhere, and a "Homeostat address not set" alert asks you to fill it in.
+- "Add a host" warns when no fallback IP address is set, and explains the errors `curl: (6)`, `(7)` and `(28)`.
+- **Version**: the latest published version is checked at every sign-in and once a day, even without the GitHub integration. Clicking the version, under the logo, shows the result, the reason for a failure and what to do. As the repository is private, a GitHub token is needed: it is saved right there. The automatic check can be stopped in the same place.
+- **Patches becomes Tasks** in the menu and wherever scans, containers or reboots are also involved. An action on several hosts forms a single line, "Scan of 11 hosts: 8 completed, 2 running, 1 failed", which can be expanded. Running tasks come first, and the message shown after an action leads to the task.
+- **Hosts**: "Refresh" button and time of the last refresh, without losing filters or selection. "Update containers" is greyed out if one of the chosen hosts does not have Docker management, with their names on hover. The same button exists on a group's page.
+- **Group colours**: yellow, turquoise, pink and brown added, and a custom colour (`#FF0000`), with a preview in light and dark themes.
+- **Language**: French, English or Spanish, in the System section of the menu. It applies to the whole application, including the sign-in page, alerts, notifications and installation scripts, without restarting the server. A task's log stays as the agent wrote it.
+- **Zabbix**: the template is offered in the application's language, with a choice of the others.
+- **Update the agent** from a host's page, or several from the list. An agent older than the server is marked "Old agent". Nothing is automatic.
+  - The file comes from the Homeostat server; its fingerprint is checked and it is tried before anything is replaced. A running task finishes first.
+  - If the new agent does not reach the server within two minutes, the old one comes back by itself.
+  - On several hosts, only one per system goes first. The others wait for it to succeed.
+- The logo can be displayed from another page (Homepage, Dashy…). Everything else remains reserved for Homeostat.
+- Container log without colour codes, and no more `closed pool` error on shutdown.
 
-**Mise à niveau** : mettre à jour le serveur, puis **les agents, une dernière fois à la main** : la correction des scans perdus est dans l'agent, et le bouton « Mettre à jour l'agent » ne marche qu'à partir d'un agent 0.3.10. Les agents 0.3.9 et antérieurs continuent de fonctionner, mais leur bouton renvoie à la commande d'installation (« Réenrôler »). Sous Debian, `apt install ./homeostat-agent_0.3.10_<architecture>.deb` suffit. Réimporter le modèle Zabbix : une macro déjà remplie sur le host garde sa valeur. Si le jeton a été créé avant que l'adresse soit réglée dans Zabbix, le remplacer par précaution.
+**Upgrading**: update the server, then **the agents, by hand one last time**: the fix for lost scans is in the agent, and the "Update agent" button only works from a 0.3.10 agent. Agents 0.3.9 and earlier keep working, but their button leads to the installation command ("Re-enrol"). On Debian, `apt install ./homeostat-agent_0.3.10_<architecture>.deb` is enough. Import the Zabbix template again: a macro already filled in on the host keeps its value. If the token was created before the address was set in Zabbix, replace it as a precaution.
 
 ## 0.3.9
 
-- **Agent arm64** : Raspberry Pi et autres Debian 64 bits. La commande d'installation choisit toute seule entre amd64 et arm64, et « Ajouter un host » montre les architectures disponibles. Si le serveur n'a pas l'agent de la machine, l'installation le dit clairement.
-- Raspberry Pi : les noyaux de Raspberry Pi OS sont reconnus par la catégorie bannie « Noyau Linux » et par « Redémarrage requis ». Ses dépôts ne sont pas proposés dans le suivi GitHub.
-- Les paquets de l'agent publiés ici s'installent aussi sur Debian 12 ; ils demandaient jusque-là Debian 13.
-- **Version à côté du logo**, avec « à jour » ou la nouvelle version disponible. Il faut l'intégration GitHub activée et un jeton qui peut lire ce dépôt privé ; sinon elle indique « non vérifiée ».
-- **Couleur des groupes** : gris, bleu, vert, orange, rouge ou violet, partout où le nom du groupe apparaît. Aucune par défaut.
-- **Changer de groupe** plusieurs hosts d'un coup depuis la liste, et « Ajouter des hosts » depuis la page d'un groupe. Un avertissement s'affiche si le groupe d'arrivée a sa propre politique. Une ligne d'audit par host.
-- Windows : `MapsBroker` ne déclenche plus l'alerte « Services ». Tout autre service peut être ignoré host par host depuis sa fiche.
+- **arm64 agent**: Raspberry Pi and other 64-bit Debian systems. The installation command chooses between amd64 and arm64 by itself, and "Add a host" shows the available architectures. If the server does not have the agent for the machine, the installation says so clearly.
+- Raspberry Pi: Raspberry Pi OS kernels are recognised by the "Linux kernel" banned category and by "Reboot required". Its repositories are not suggested in the GitHub tracking.
+- The agent packages published here also install on Debian 12; until now they required Debian 13.
+- **Version next to the logo**, with "up to date" or the new version available. It needs the GitHub integration to be enabled and a token that can read this private repository; otherwise it says "not verified".
+- **Group colours**: grey, blue, green, orange, red or purple, wherever the group's name appears. None by default.
+- **Change group** for several hosts at once from the list, and "Add hosts" from a group's page. A warning is shown if the destination group has its own policy. One audit line per host.
+- Windows: `MapsBroker` no longer triggers the "Services" alert. Any other service can be ignored host by host from its page.
 
-**Mise à niveau** : mettre à jour le serveur. Rien à faire sur les agents déjà installés. En Docker, le premier build est plus long (agent arm64 en plus). Pour un Raspberry Pi, ouvrir le port 7171 vers le serveur, puis « Ajouter un host ».
+**Upgrading**: update the server. Nothing to do on agents already installed. With Docker, the first build takes longer (arm64 agent added). For a Raspberry Pi, open port 7171 towards the server, then "Add a host".
 
 ## 0.3.8
 
-- Nouvelle page **Intégrations** (menu Système), réservée aux administrateurs pour les réglages. Tout y est désactivé par défaut. Zabbix y est déplacé depuis Paramètres ; son jeton continue de fonctionner.
-- **Portainer** : une fois relié, ses stacks apparaissent dans l'onglet Conteneurs du host, avec les nouvelles versions d'images. « Mettre à jour » demande à Portainer de les redéployer depuis Git. Si la nouvelle version ne démarre pas, l'ancienne image est remise.
-  - Manuel par défaut, même si la politique du host est automatique. L'automatique s'active stack par stack, et l'ordre de passage se choisit.
-  - Jamais démarrée ni redéployée : une stack arrêtée, celle d'Homeostat, Portainer lui-même.
-  - Un conteneur qui passe par le réseau d'un autre (VPN) est redéployé après lui.
-  - La clé API est chiffrée et n'est envoyée qu'à un certificat reconnu ou accepté. Les variables des stacks ne sont ni enregistrées ni affichées.
-- **GitHub** : signale la version publiée par un projet quand apt ne la propose pas encore, sur la fiche du host et dans Logiciels. Rien n'est installé et le host reste « à jour ». Les paquets installés hors des dépôts Debian et Proxmox dont la page est sur GitHub sont proposés ; un projet peut aussi être ajouté à la main.
-- Une version peut être ignorée jusqu'à la suivante. Nouvel événement « Nouvelle version sur GitHub » dans les contacts, envoyé une fois par version.
-- Changer de page pendant le chargement d'une fiche ne ramène plus à la fiche.
+- New **Integrations** page (System menu); only administrators can change its settings. Everything there is off by default. Zabbix moves there from Settings; its token keeps working.
+- **Portainer**: once connected, its stacks appear in the host's Containers tab, with the new image versions. "Update" asks Portainer to redeploy them from Git. If the new version does not start, the previous image is put back.
+  - Manual by default, even if the host's policy is automatic. Automatic mode is enabled stack by stack, and the order can be chosen.
+  - Never started or redeployed: a stopped stack, Homeostat's own stack, Portainer itself.
+  - A container that goes through another one's network (VPN) is redeployed after it.
+  - The API key is encrypted and only sent to a certificate that is trusted or accepted. Stack variables are neither stored nor displayed.
+- **GitHub**: reports the version published by a project when apt does not offer it yet, on the host's page and in Software. Nothing is installed and the host stays "up to date". Packages installed from outside the Debian and Proxmox repositories whose page is on GitHub are suggested; a project can also be added by hand.
+- A version can be ignored until the next one. New "New version on GitHub" event for contacts, sent once per version.
+- Changing page while a host's page is loading no longer brings you back to it.
 
-**Mise à niveau** : le serveur suffit. Les projets GitHub proposés demandent en plus un agent de cette version ; l'ajout à la main marche avec les anciens. Pour Portainer, ouvrir le pare-feu du serveur vers son port (9443 en général). Un redéploiement recrée tous les conteneurs de la stack, même ceux déjà à jour. Créer ou révoquer le jeton Zabbix demande maintenant un compte administrateur.
+**Upgrading**: the server is enough. Suggested GitHub projects also need an agent of this version; adding them by hand works with older ones. For Portainer, open the firewall from the server to its port (usually 9443). A redeployment recreates all the containers of the stack, even those already up to date. Creating or revoking the Zabbix token now requires an administrator account.
 
 ## 0.3.7
 
-Corrections uniquement, issues du passage en production de la 0.3.6.
+Fixes only, from putting 0.3.6 into production.
 
-- Agent Windows 0.3.6 inutilisable : il plantait dès le démarrage (`0xC0000005`). Son code n'avait pas changé, mais il avait été compilé par une version de Rust plus récente. La version de Rust est maintenant fixée, et une version n'est publiée que si son agent démarre sous Windows.
-- Installateur Windows : le nouvel agent est essayé avant de toucher à celui en place. Si l'installation échoue, l'ancien agent est remis et son service relancé.
+- Windows agent 0.3.6 unusable: it crashed on startup (`0xC0000005`). Its code had not changed, but it had been built with a newer version of Rust. The Rust version is now pinned, and a version is only published if its agent starts on Windows.
+- Windows installer: the new agent is tried before touching the one in place. If the installation fails, the old agent is put back and its service restarted.
 
-**Mise à niveau** : mettre à jour le serveur, puis relancer la commande d'installation sur les machines Windows. Les agents Debian peuvent rester en 0.3.6.
+**Upgrading**: update the server, then run the installation command again on Windows machines. Debian agents can stay on 0.3.6.
 
 ## 0.3.6
 
-> **Ne pas installer l'agent Windows de cette version** : il plante au démarrage. Le serveur et l'agent Debian ne sont pas touchés.
+> **Do not install this version's Windows agent**: it crashes on startup. The server and the Debian agent are not affected.
 
-Corrections uniquement, issues des essais de la 0.3.5.
+Fixes only, from testing 0.3.5.
 
-- Passage de la 0.3.4 : si les sauvegardes s'écrivaient déjà sur le disque du serveur faute de partage monté, les contacts sont maintenant prévenus.
-- Fausse alerte « partage non monté » après une mise à jour ou la restauration d'une sauvegarde 0.3.4, alors que le partage était monté.
-- Le message distingue un partage non monté d'un autre partage monté au même endroit.
-- Ouvrir une sauvegarde puis annuler n'écrit plus « restaurée » dans le journal du service.
-- Documentation : installation depuis les Releases, mise à jour, et commandes de sauvegarde sur un partage NFS.
+- Moving from 0.3.4: if backups were already being written to the server's disk because no share was mounted, contacts are now notified.
+- False "share not mounted" alert after an update or after restoring a 0.3.4 backup, although the share was mounted.
+- The message tells a share that is not mounted from another share mounted in the same place.
+- Opening a backup and then cancelling no longer writes "restored" in the service log.
+- Documentation: installation from the Releases, updating, and backup commands on an NFS share.
 
-**Mise à niveau** : seul le serveur change. Les agents 0.3.4 et 0.3.5 peuvent rester en place.
+**Upgrading**: only the server changes. 0.3.4 and 0.3.5 agents can stay in place.
 
 ## 0.3.5
 
-Corrections uniquement, issues des essais de la 0.3.4.
+Fixes only, from testing 0.3.4.
 
-**Sauvegarde**
+**Backup**
 
-- `homeostat-server restore` avec un mauvais mot de passe ou un fichier abîmé empêchait le serveur de démarrer au redémarrage suivant. La commande ne laisse plus rien derrière elle.
-- Partage réseau non monté : la sauvegarde s'écrivait sur le disque du serveur et s'annonçait réussie. Elle échoue maintenant, n'écrit rien et prévient les contacts.
-- Une sauvegarde qui échoue est rappelée aux contacts chaque jour, et plus seulement la première fois.
-- Coupure de courant juste après avoir confirmé une restauration : la confirmation n'est plus oubliée.
-- `homeostat-server backup -o` : un dossier créé par la commande appartient au service.
+- `homeostat-server restore` with a wrong password or a damaged file prevented the server from starting at the next restart. The command no longer leaves anything behind.
+- Network share not mounted: the backup was written to the server's disk and reported as successful. It now fails, writes nothing and notifies contacts.
+- Contacts are reminded of a failing backup every day, no longer just the first time.
+- Power cut just after confirming a restore: the confirmation is no longer forgotten.
+- `homeostat-server backup -o`: a folder created by the command belongs to the service.
 
 **Agents**
 
-- Serveur redémarré avant que le réseau soit prêt : le certificat du port 7171 perdait l'IP de secours. Seuls les agents réglés sur la vérification stricte du nom étaient touchés.
-- `homeostat-server info` ne modifie plus ce certificat.
+- Server restarted before the network was ready: the port 7171 certificate lost the fallback IP. Only agents set to strict name checking were affected.
+- `homeostat-server info` no longer changes this certificate.
 
 **Interface**
 
-- Une fenêtre ouverte se ferme quand on change de page.
-- Trop de mauvais codes de double authentification : le message le dit tout de suite.
+- An open window closes when you change page.
+- Too many wrong two-factor codes: the message says so right away.
 
-**Mise à niveau** : seul le serveur change. Les agents 0.3.4 peuvent rester en place. Si les sauvegardes vont sur un partage, vérifier qu'il est monté.
+**Upgrading**: only the server changes. 0.3.4 agents can stay in place. If backups go to a share, check that it is mounted.
 
 ## 0.3.4
 
-**Comptes et droits**
+**Accounts and rights**
 
-- Double authentification : code à 6 chiffres d'une application (Google Authenticator, Microsoft Authenticator, Aegis, Bitwarden…) et 10 codes de secours. Facultative ; un administrateur peut l'imposer aux comptes qui modifient, ou à tous.
-- Groupes d'utilisateurs : pour chaque rubrique, aucun droit, lecture, ou lecture et modification, sur tout le parc ou certains groupes de hosts. Nouveau rôle « Selon ses groupes », sans aucun droit de base.
-- « Paramètres » n'est plus visible que des administrateurs et des groupes qui y ont droit.
-- Page « Mon compte » : mot de passe et double authentification (clic sur son nom, en bas du menu).
+- Two-factor authentication: 6-digit code from an app (Google Authenticator, Microsoft Authenticator, Aegis, Bitwarden…) and 10 recovery codes. Optional; an administrator can enforce it for accounts that make changes, or for everyone.
+- User groups: for each section, no right, read, or read and change, on the whole fleet or some host groups. New "According to groups" role, with no rights of its own.
+- "Settings" is now only visible to administrators and to groups with the right to it.
+- "My account" page: password and two-factor authentication (click your name, at the bottom of the menu).
 
-**Sauvegarde**
+**Backup**
 
-- Sauvegarde automatique chaque jour, chiffrée par mot de passe, dans le dossier de votre choix. Un échec prévient les contacts.
-- Restauration et import depuis l'interface ou en ligne de commande : le contenu est montré avant de remplacer la configuration actuelle, qui est gardée de côté.
+- Automatic backup every day, encrypted with a password, in the folder of your choice. A failure notifies contacts.
+- Restore and import from the interface or the command line: the content is shown before the current configuration is replaced, and the current one is set aside.
 
 **Agents**
 
-- Un agent joint le serveur par son nom, puis par son IP si le nom ne répond pas, et revient au nom dès que possible. Les adresses se règlent dans Paramètres. Une commande d'installation est proposée pour chacune.
+- An agent reaches the server by its name, then by its IP if the name does not answer, and goes back to the name as soon as possible. Addresses are set in Settings. An installation command is offered for each.
 
-**Corrections**
+**Fixes**
 
-- Bibliothèques LDAP et SQLite mises à jour : les 9 failles connues signalées par `cargo audit` sont corrigées.
-- Retirer un host de son groupe (« Aucun groupe ») n'avait aucun effet.
+- LDAP and SQLite libraries updated: the 9 known vulnerabilities reported by `cargo audit` are fixed.
+- Removing a host from its group ("No groups") had no effect.
 
-**Mise à niveau** : le serveur d'abord, puis les agents (l'adresse de secours demande le nouvel agent). Tout le monde devra se reconnecter une fois. Pas de réenrôlement. Aucun retour à une version précédente possible sans reprendre une copie des données : faites-en une avant.
+**Upgrading**: the server first, then the agents (the fallback address needs the new agent). Everyone will have to sign in again once. No re-enrolment. Going back to an earlier version is impossible without restoring a copy of the data: make one beforehand.
 
 ## 0.3.3
 
-Corrections uniquement, issues des essais de la 0.3.2.
+Fixes only, from testing 0.3.2.
 
-- Machine redémarrée au moment où un job lui est remis : il repart dès que l'agent rappelle. Il bloquait les suivants du même type pendant 10 minutes.
-- Page d'un host : les boutons et les onglets ne bougent plus quand une opération commence ou se termine.
+- Machine restarted just as a job was being delivered to it: the job starts again as soon as the agent calls back. It used to block the next ones of the same type for 10 minutes.
+- Host page: buttons and tabs no longer move when an operation starts or ends.
 
-**Mise à niveau** : seul le serveur change. Les agents 0.3.2 peuvent rester en place ; mettre à jour les plus anciens.
+**Upgrading**: only the server changes. 0.3.2 agents can stay in place; update older ones.
 
 ## 0.3.2
 
-Corrections uniquement, issues des essais de la 0.3.1.
+Fixes only, from testing 0.3.1.
 
-- Coupure de la machine juste après le lancement d'un job : il restait « en cours » jusqu'à 4 h et bloquait les suivants du même type. L'agent garde maintenant sa trace sur le disque, et le reprend ou le met en échec à son retour.
-- Si l'agent a quand même perdu un job, le serveur le met en échec en 2 minutes environ. Cela débloque aussi un job déjà coincé, dès que l'agent est à jour.
-- Un job clos faute de réponse de l'agent (perdu, ou délai dépassé) ouvre maintenant une alerte et prévient les contacts, comme un autre échec.
-- `SHA256SUMS` porte les noms des fichiers de la Release : `sha256sum -c SHA256SUMS` fonctionne dans le dossier de téléchargement.
+- Machine losing power just after a job started: the job stayed "running" for up to 4 h and blocked the next ones of the same type. The agent now keeps track of it on disk, and resumes it or marks it as failed when it is back.
+- If the agent has lost a job all the same, the server marks it as failed within about 2 minutes. This also releases a job that is already stuck, as soon as the agent is updated.
+- A job closed because the agent did not answer (lost, or timed out) now opens an alert and notifies contacts, like any other failure.
+- `SHA256SUMS` contains the names of the Release files: `sha256sum -c SHA256SUMS` works in the download folder.
 
-**Mise à niveau** : serveur et agents, dans n'importe quel ordre. La correction demande les deux. Pas de réenrôlement.
+**Upgrading**: server and agents, in any order. The fix needs both. No re-enrolment.
 
 ## 0.3.1
 
-Corrections uniquement, issues des essais de la 0.3.0.
+Fixes only, from testing 0.3.0.
 
-**Conteneurs**
+**Containers**
 
-- Coupure de la machine pendant la mise à jour d'un service dont d'autres conteneurs utilisent le réseau (VPN) : ces conteneurs restaient arrêtés alors que le job était réussi. Ils sont maintenant recréés à la reprise.
-- Si l'un d'eux ne peut pas être recréé, le job est en échec au lieu d'un simple avertissement.
-- Un conteneur dont le réseau a disparu est marqué « À recréer », avec une alerte critique et la commande à lancer.
-- Avec « Nettoyer après un patch réussi », l'image d'une version refusée est supprimée.
+- Machine losing power while updating a service whose network is used by other containers (VPN): those containers stayed stopped although the job was successful. They are now recreated on resume.
+- If one of them cannot be recreated, the job fails instead of giving a mere warning.
+- A container whose network has disappeared is marked "To recreate", with a critical alert and the command to run.
+- With "Clean up after a successful patch", the image of a rejected version is removed.
 
-**Serveur**
+**Server**
 
-- La mise à jour du paquet ne pose plus de question sur `server.toml` et n'échoue plus sans terminal. Le fichier en place est gardé. Une mise à jour vers 0.3.0 restée bloquée se termine en installant la 0.3.1.
-- Après un redémarrage du serveur, Zabbix et la console n'annoncent plus tout le parc hors ligne.
-- Telegram : « jeton du bot refusé par Telegram » au lieu de « réponse 401 Unauthorized Unauthorized ».
+- Updating the package no longer asks a question about `server.toml` and no longer fails without a terminal. The file in place is kept. An update to 0.3.0 that got stuck is completed by installing 0.3.1.
+- After a server restart, Zabbix and the console no longer report the whole fleet as offline.
+- Telegram: "bot token rejected by Telegram" instead of "response 401 Unauthorized Unauthorized".
 
 **Agents**
 
-- Debian : un autre `apt` en cours n'ouvre plus une fausse alerte « dépôts injoignables », l'agent attend son tour (10 min au plus).
-- Windows : les définitions de Defender comptent comme des mises à jour de sécurité. Avec « Sécurité uniquement », elles sont donc installées automatiquement.
+- Debian: another running `apt` no longer opens a false "repositories unreachable" alert, the agent waits its turn (10 min at most).
+- Windows: Defender definitions count as security updates. With "Security only", they are therefore installed automatically.
 
-**Mise à niveau** : serveur, puis agents (les corrections des conteneurs, d'apt et de Windows sont dans l'agent). Pas de réenrôlement.
+**Upgrading**: server, then agents (the container, apt and Windows fixes are in the agent). No re-enrolment.
 
 ## 0.3.0
 
-**Nouveautés**
+**New**
 
-- **Contacts** (Paramètres → Contacts) : e-mail (SMTP), Discord, Telegram, ntfy, Gotify et webhook. Chaque contact a ses événements et un bouton d'essai.
-- **Conteneurs Docker Compose** : case « Cette machine a Docker » à l'ajout d'un host, ou onglet Conteneurs ensuite.
-  - Si Docker ou Compose manque, l'onglet montre ce qui a été cherché, ce qui manque et la commande pour corriger.
-  - Mise à jour service par service. Si la nouvelle image ne démarre pas, l'ancienne est remise en service et cette version n'est plus proposée automatiquement.
-  - Un conteneur peut être banni, sur le host ou dans une politique (`docker:postgres*`).
-- **Fréquence de vérification** : 5 min, 30 min, 1 h, 1 jour ou personnalisée, avec toutes les mises à jour ou la sécurité uniquement.
-- **Zabbix** (Paramètres → Zabbix) : un fichier pour 7.0 LTS et un pour 8.0, chacun avec un modèle pour un serveur natif et un pour un serveur en conteneur.
+- **Contacts** (Settings → Contacts): e-mail (SMTP), Discord, Telegram, ntfy, Gotify and webhook. Each contact has its own events and a test button.
+- **Docker Compose containers**: "This machine has Docker" box when adding a host, or the Containers tab afterwards.
+  - If Docker or Compose is missing, the tab shows what was looked for, what is missing and the command to fix it.
+  - Update service by service. If the new image does not start, the old one is put back into service and that version is no longer offered automatically.
+  - A container can be banned, on the host or in a policy (`docker:postgres*`).
+- **Check frequency**: 5 min, 30 min, 1 h, 1 day or custom, with all updates or security only.
+- **Zabbix** (Settings → Zabbix): one file for 7.0 LTS and one for 8.0, each with a template for a native server and one for a containerised server.
 
-**Changements**
+**Changes**
 
-- Le mode « Instantané » s'appelle maintenant « Automatique ». Les politiques existantes sont conservées.
-- Après un échec, le mode automatique reprend dès qu'une mise à jour a réussi, sans attendre la fin de l'heure.
+- "Instant" mode is now called "Automatic". Existing policies are kept.
+- After a failure, automatic mode resumes as soon as an update has succeeded, without waiting for the hour to end.
 
-**À savoir**
+**Good to know**
 
-- Le retour à l'ancienne image ne restaure pas les données d'un conteneur : bannir les bases de données, ou les sauvegarder avant.
-- « Sécurité uniquement » ne filtre pas les conteneurs : un registre ne dit pas si une image corrige une faille.
+- Going back to the previous image does not restore a container's data: ban databases, or back them up first.
+- "Security only" does not filter containers: a registry does not say whether an image fixes a vulnerability.
 
-**Mise à niveau** : installer le nouveau serveur, la base est migrée au démarrage. Seule la gestion des conteneurs demande un agent 0.3.0 ; il s'installe sans réenrôler la machine.
+**Upgrading**: install the new server, the database is migrated at startup. Only container management needs a 0.3.0 agent; it installs without re-enrolling the machine.
 
 ## 0.2.0
 
-**Nouveautés**
+**New**
 
-- **Nouvelle interface** : thèmes sombre et clair, menu par sections avec compteurs.
-- **Dashboard** : état du parc, systèmes, mises à jour en attente sur 30 jours, alertes ouvertes.
-- **Journal en direct** des patchs, avec étapes et avancement.
-- **Page Alertes** : gravité, historique, résolution automatique ou manuelle.
-- **Recherche globale** (`Ctrl K`) dans les hosts, les paquets et les patchs.
-- **Suivi de l'ajout d'un host** : agent connecté, inventaire reçu, prêt.
+- **New interface**: dark and light themes, menu in sections with counters.
+- **Dashboard**: fleet status, systems, pending updates over 30 days, open alerts.
+- **Live log** of patches, with steps and progress.
+- **Alerts page**: severity, history, automatic or manual resolution.
+- **Global search** (`Ctrl K`) in hosts, packages and patches.
+- **Progress when adding a host**: agent connected, inventory received, ready.
 
-**Corrections**
+**Fixes**
 
-- La sélection de mises à jour n'est plus perdue quand la fiche du host se rafraîchit.
+- The selection of updates is no longer lost when the host's page refreshes.
 
-**Mise à niveau** : l'ordre serveur / agents n'a pas d'importance. Le journal en direct demande un agent 0.2.0.
+**Upgrading**: the server / agent order does not matter. The live log needs a 0.2.0 agent.
 
 ## 0.1.3
 
-**Nouveautés**
+**New**
 
-- **Contrôle après redémarrage** : quand Homeostat redémarre une machine, il vérifie qu'elle revient et qu'aucun service n'est tombé en échec. Le bilan est dans le job et sur la fiche du host.
-- Webhooks `host.reboot_timeout`, `host.reboot_failed_units` et `host.rebooted`.
+- **Check after a reboot**: when Homeostat reboots a machine, it checks that it comes back and that no service has failed. The outcome is in the job and on the host's page.
+- `host.reboot_timeout`, `host.reboot_failed_units` and `host.rebooted` webhooks.
 
-**Corrections**
+**Fixes**
 
-- Relancer la commande d'installation sur une machine déjà enrôlée ne casse plus rien : le certificat est conservé.
-- Les scripts gardent des fins de ligne Linux, même dans un clone fait sous Windows.
+- Running the installation command again on a machine that is already enrolled no longer breaks anything: the certificate is kept.
+- Scripts keep Linux line endings, even in a clone made on Windows.
 
 ## 0.1.2
 
-**Nouveautés**
+**New**
 
-- **Webhooks hors ligne et de retour** (`host.offline`, `host.online`), une seule fois par absence.
-- **Espace disque** : alerte avant qu'un patch n'échoue faute de place (`/`, `/boot`, `/var` et volumes Windows).
-- Les paquets retenus par `apt-mark hold` sont affichés comme tels.
-- Option **Nettoyer après un patch réussi** (`apt-get autoremove`), désactivée par défaut.
-- Les applications Windows installées pour un seul utilisateur sont listées, avec un avertissement.
+- **Offline and back-online webhooks** (`host.offline`, `host.online`), only once per absence.
+- **Disk space**: alert before a patch fails for lack of space (`/`, `/boot`, `/var` and Windows volumes).
+- Packages held by `apt-mark hold` are shown as such.
+- **Clean up after a successful patch** option (`apt-get autoremove`), off by default.
+- Windows applications installed for a single user are listed, with a warning.
 
-**Corrections**
+**Fixes**
 
-- Une réparation interrompue est reprise, et n'est déclarée réussie que si dpkg et apt sont vraiment sains.
-- Les paquets à moitié installés sont réinstallés.
-- Après une coupure, un patch ne reste plus « envoyé » pendant 10 minutes.
-- Après la reprise d'un patch interrompu, le redémarrage prévu a bien lieu, dans la fenêtre de maintenance.
-- L'aperçu d'une réparation compte aussi les paquets à configurer.
-- Les accents de la commande d'installation Windows s'affichent correctement.
+- An interrupted repair is resumed, and only reported as successful if dpkg and apt are really healthy.
+- Half-installed packages are reinstalled.
+- After a power or network cut, a patch no longer stays "sent" for 10 minutes.
+- After an interrupted patch is resumed, the planned reboot does take place, within the maintenance window.
+- The preview of a repair also counts the packages to configure.
+- Accents in the Windows installation command are displayed correctly.
 
 ## 0.1.1
 
-**Corrections du patch Debian**
+**Debian patch fixes**
 
-- apt et dpkg continuent si l'agent s'arrête pendant un patch ; l'agent reprend ensuite le job et rapporte le vrai résultat.
-- « Redémarrage requis » n'est plus affiché en permanence.
-- Dépôts injoignables : l'erreur est signalée, la dernière liste connue est gardée et aucun patch n'est lancé.
-- Plus de redémarrage après un patch en échec ou si des paquets sont mal configurés.
-- Le bilan est calculé sur l'état réel des paquets, et l'erreur affichée nomme le paquet en cause.
-- Un patch planifié ne part plus jusqu'à 59 secondes en avance.
+- apt and dpkg carry on if the agent stops during a patch; the agent then picks the job up again and reports the real result.
+- "Reboot required" is no longer shown permanently.
+- Unreachable repositories: the error is reported, the last known list is kept and no patch is started.
+- No more reboot after a failed patch or if packages are badly configured.
+- The outcome is computed from the real state of the packages, and the error shown names the package at fault.
+- A scheduled patch no longer starts up to 59 seconds early.
 
-**Nouveautés**
+**New**
 
-- Job **Réparer**, avec un aperçu des suppressions avant de les appliquer.
-- **Fenêtre de maintenance** : un patch planifié qui n'a pas pu démarrer à temps est reporté au créneau suivant.
-- Un job bloqué peut être abandonné.
+- **Repair** job, with a preview of the removals before applying them.
+- **Maintenance window**: a scheduled patch that could not start in time is postponed to the next slot.
+- A stuck job can be abandoned.
 
-**Sécurité**
+**Security**
 
-- Le mot de passe administrateur initial n'est plus écrit dans les journaux, et doit être changé à la première connexion.
+- The initial administrator password is no longer written to the logs, and must be changed at first sign-in.
 
-**Mise à niveau depuis la 0.1.0** : installer l'agent 0.1.1 à la main (`apt install ./homeostat-agent_0.1.1-1_amd64.deb`) **avant** de lancer un patch. Si un patch met à jour l'agent 0.1.0, dpkg est interrompu et la machine est à réparer.
+**Upgrading from 0.1.0**: install the 0.1.1 agent by hand (`apt install ./homeostat-agent_0.1.1-1_amd64.deb`) **before** starting a patch. If a patch updates the 0.1.0 agent, dpkg is interrupted and the machine has to be repaired.
 
 ## 0.1.0
 
-Première version (tag seul, sans Release).
+First version (tag only, no Release).
 
-- Serveur avec interface web (7272) et canal agents mTLS (7171) ; agents Debian 13 et Windows.
-- Mises à jour apt, Windows Update et winget : manuelles, instantanées ou planifiées, par host, groupe ou pour tout le parc.
-- Bannissement de mises à jour par catégorie ou une par une.
-- Comptes locaux, LDAP / Active Directory et OIDC, avec trois rôles et un journal d'audit.
-- Installation par paquet `.deb` ou Docker.
+- Server with a web interface (7272) and an mTLS agent channel (7171); Debian 13 and Windows agents.
+- apt, Windows Update and winget updates: manual, instant or scheduled, per host, per group or for the whole fleet.
+- Updates banned by category or one by one.
+- Local accounts, LDAP / Active Directory and OIDC, with three roles and an audit log.
+- Installation with a `.deb` package or Docker.

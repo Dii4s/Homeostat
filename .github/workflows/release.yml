@@ -6,8 +6,8 @@ name: Release
 # - ou par un tag v* poussé à la main.
 # Ordre : construction, essai des agents (Windows, Debian 12 et 13, amd64 et arm64), puis
 # seulement tag et Release. Un agent qui ne démarre pas ne laisse donc ni tag ni Release.
-# La description vient de CHANGELOG.md. Le job « notes » la remet aussi à jour sur les
-# Releases déjà publiées : corriger CHANGELOG.md suffit.
+# La description vient de CHANGELOG.md (anglais) et CHANGELOG.fr.md. Le job « notes » la remet
+# aussi à jour sur les Releases déjà publiées : corriger ces fichiers suffit.
 on:
   push:
     tags: ["v*"]
@@ -180,7 +180,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.workflow_run.head_sha }}
-      - name: Descriptions des Releases à jour avec CHANGELOG.md
+      - name: Descriptions des Releases à jour avec les notes de version
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

@@ -392,8 +392,13 @@ function markdown(text) {
   flush();
   return out.join('');
 }
-// Nouveautés des versions plus récentes que celle installée, écrites en français.
-const versionNews = (v) => (v.news.length ? `<h3 style="margin:18px 0 8px">${T('Nouveautés')}</h3><div class="news" lang="fr" tabindex="0">${v.news.map((n) => `<section><h4>${esc(n.version)}${n.published_at ? ` <span class="muted small">${fmtDate(n.published_at)}</span>` : ''}</h4>${markdown(n.body)}</section>`).join('')}</div>` : '');
+// Une description de Release contient l'anglais, puis le français sous « ## Français » (packaging/release-notes.sh).
+function notesIn(body) {
+  const [en, fr] = body.split(/^---\s*^## Français\s*$/m);
+  return I18N.code === 'fr' && fr ? fr : en;
+}
+// Nouveautés des versions plus récentes que celle installée, en français ou en anglais.
+const versionNews = (v) => (v.news.length ? `<h3 style="margin:18px 0 8px">${T('Nouveautés')}</h3><div class="news" lang="${I18N.code === 'fr' ? 'fr' : 'en'}" tabindex="0">${v.news.map((n) => `<section><h4>${esc(n.version)}${n.published_at ? ` <span class="muted small">${fmtDate(n.published_at)}</span>` : ''}</h4>${markdown(notesIn(n.body))}</section>`).join('')}</div>` : '');
 function versionUpdate(v) {
   if (!v.update || !isAdmin()) return '';
   const where = v.update.kind === 'docker' ? T('Sur la machine Docker, dans le dossier du projet') : T('Sur le serveur, en root');

@@ -27,7 +27,7 @@ Centralised update management for **Debian** fleets (amd64 and Raspberry Pi arm6
 - **Portainer**: updates the stacks it deployed from Git, and goes back to the previous image on failure
 - **GitHub**: reports releases that are published but not yet in apt, without installing anything
 
-📘 **Full technical documentation (in French): [`docs/TECHNIQUE.md`](docs/TECHNIQUE.md)** · **What's new in each version (in French): [`CHANGELOG.md`](CHANGELOG.md)**
+📘 **Full technical documentation: [`docs/TECHNICAL.md`](docs/TECHNICAL.md)** · **What's new in each version: [`CHANGELOG.md`](CHANGELOG.md)**
 
 ---
 
@@ -99,7 +99,7 @@ The installation creates the system user, the directories and the `homeostat-ser
 4. The interface starts in French: choose **English** in **Langue**, at the bottom of the menu. It applies to the whole application.
 5. **My account** (name at the bottom of the menu): turn on two-factor authentication and keep the recovery codes.
 6. **Settings → Backup**: choose a password and turn on the daily backup. For a network share, mount it **before** setting the folder.
-7. Optional: **Users** to create more accounts; LDAP/AD and OIDC are configured in `server.toml` (see [`docs/TECHNIQUE.md`](docs/TECHNIQUE.md)).
+7. Optional: **Users** to create more accounts; LDAP/AD and OIDC are configured in `server.toml` (see [`docs/TECHNICAL.md`](docs/TECHNICAL.md)).
 
 ### 3. Add machines
 
@@ -154,7 +154,7 @@ The version next to the logo tells you when a new one is out. Click it to see wh
 
 Agents, from 0.3.10 onwards: **Update agent** button on the host page, or for several hosts from the **Hosts** page. If the new one cannot reach the server, the old one comes back by itself. An older agent has to be updated once with the installation command (**Re-enrol**).
 
-Restoring a backup and troubleshooting: [`docs/TECHNIQUE.md`, § 19](docs/TECHNIQUE.md#19-exploitation--sauvegarde-mise-à-jour-dépannage).
+Restoring a backup and troubleshooting: [`docs/TECHNICAL.md`, § 19](docs/TECHNICAL.md#19-operations-backup-updating-troubleshooting).
 
 ### Uninstall
 
@@ -178,7 +178,7 @@ Deleting a host in the interface revokes its certificate immediately.
 
 ## Development
 
-Prerequisites and how a version is released: [`docs/TECHNIQUE.md`, § 18](docs/TECHNIQUE.md#18-build-ci-et-releases).
+Prerequisites and how a version is released: [`docs/TECHNICAL.md`, § 18](docs/TECHNICAL.md#18-build-ci-and-releases).
 
 ```bash
 cargo test --workspace
@@ -230,7 +230,7 @@ Gestion centralisée des mises à jour pour parcs **Debian** (amd64 et Raspberry
 - **Portainer** : met à jour les stacks qu'il a déployées depuis Git, avec retour à l'ancienne image en cas d'échec
 - **GitHub** : signale les versions publiées et pas encore dans apt, sans rien installer
 
-📘 **Toute la documentation technique : [`docs/TECHNIQUE.md`](docs/TECHNIQUE.md)** · **Nouveautés par version : [`CHANGELOG.md`](CHANGELOG.md)**
+📘 **Toute la documentation technique : [`docs/TECHNIQUE.md`](docs/TECHNIQUE.md)** · **Nouveautés par version : [`CHANGELOG.fr.md`](CHANGELOG.fr.md)**
 
 ---
 

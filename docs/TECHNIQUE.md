@@ -1,5 +1,7 @@
 # Homeostat — documentation technique
 
+🇬🇧 [In English](TECHNICAL.md)
+
 > Référence unique du projet : architecture, protocole, sécurité, données, déploiement,
 > exploitation et feuille de route. Tenue à jour à chaque évolution.
 
@@ -171,9 +173,10 @@ homeostat/
 │   └── build-release.sh          # construit dist/ (debs + agents)
 ├── Dockerfile, docker-compose.yml
 ├── rust-toolchain.toml          # version de Rust fixée
-├── README.md, CHANGELOG.md       # installation (anglais puis français) ; notes de version, reprises dans les Releases
+├── README.md                     # installation (anglais puis français)
+├── CHANGELOG.md, CHANGELOG.fr.md # notes de version, reprises dans les Releases
 ├── .github/workflows/            # ci.yml (tests, clippy, cross Windows), docker.yml (image, non publiée), release.yml (debs, GitHub Release)
-└── docs/TECHNIQUE.md             # ce document
+└── docs/                         # TECHNIQUE.md (ce document), TECHNICAL.md (en anglais)
 ```
 
 ---
@@ -1019,6 +1022,9 @@ aucun site tiers. Licences : `crates/server/ui/LICENCES-TIERCES.txt`.
 * **Restent en français** : le journal d'une tâche, écrit par l'agent, les commandes `homeostat-server` et
   `homeostat-agent`, et le journal technique. Liste : `packaging/i18n/untranslated.txt`.
 * **CI** : `packaging/i18n/check.py` échoue si un texte n'a pas sa traduction, ou si une traduction ne sert plus.
+* **Documentation** : l'anglais d'abord (`CHANGELOG.md`, `docs/TECHNICAL.md`), le français à côté (`CHANGELOG.fr.md`,
+  `docs/TECHNIQUE.md`). `packaging/i18n/docs.py` échoue en CI si l'un a une section, une ligne de tableau ou une puce que
+  l'autre n'a pas.
 * **Ajouter une langue** : un fichier dans `crates/server/lang/`, une ligne dans `LANGUAGES` et `CATALOGS` (`src/i18n.rs`).
 
 ### 10.2 API REST
@@ -1420,11 +1426,12 @@ GitHub Actions :
 Publier une version :
 
 Incrémenter `workspace.package.version` dans `Cargo.toml` (et `Cargo.lock`), décrire la version dans
-`CHANGELOG.md` (section `## <version>`, exigée par la CI et reprise dans la Release), pousser sur `main` :
+`CHANGELOG.md` et `CHANGELOG.fr.md` (section `## <version>`, exigée par la CI dans les deux et reprise dans la Release,
+anglais puis français), pousser sur `main` :
 le tag et la Release sont créés automatiquement une fois la CI verte. Seul le dernier commit de `main` est publié. Un tag `v*` poussé à la main
 fonctionne aussi. Les tags créés par le workflow (jeton `GITHUB_TOKEN`) ne relancent pas
 d'autres workflows : la construction se fait dans le même workflow. Corriger une ancienne section de
-`CHANGELOG.md` met aussi à jour la description de la Release correspondante.
+l'un de ces deux fichiers met aussi à jour la description de la Release correspondante.
 
 ---
 
@@ -1509,7 +1516,7 @@ bloquée, et garde le fichier en place.
 * **0.3.1** : les corrections de conteneurs, d'apt et de Windows Update sont dans l'agent, le mettre à jour aussi.
 * **0.3.2** : un job perdu n'est détecté qu'avec un serveur et un agent 0.3.2.
 * **0.3.4** : l'adresse de secours (IP) demande un agent 0.3.4.
-* **0.3.5** à 0.3.9 : rien à faire sur les agents 0.3.4, sauf mention dans `CHANGELOG.md`.
+* **0.3.5** à 0.3.9 : rien à faire sur les agents 0.3.4, sauf mention dans `CHANGELOG.fr.md`.
 * **0.3.10** : mettre les agents à jour, une dernière fois à la main.
 * **0.3.11**, **0.3.12** : rien à faire sur les agents 0.3.10.
 
