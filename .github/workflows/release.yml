@@ -42,6 +42,12 @@ jobs:
             echo "v$V existe déjà : rien à publier"
             exit 0
           fi
+          # Un commit dépassé (autre envoi, historique réécrit) ne se publie pas : la CI du
+          # dernier commit de main s'en charge.
+          if [ "$(git ls-remote origin refs/heads/main | cut -f1)" != "$(git rev-parse HEAD)" ]; then
+            echo "commit dépassé par un plus récent sur main : rien à publier ici"
+            exit 0
+          fi
           echo "tag=v$V" >> "$GITHUB_OUTPUT"
 
   packages:
