@@ -406,6 +406,7 @@ Job types (`JobKind`, serialised with `"type"`):
  "blocked":["prerelease","major"],"autoremove":false}
 {"type":"containers","only":["app-web-1"],"exclusions":["docker:postgres*"],"cleanup":false}
 {"type":"check","checks":[{"type":"service","name":"nginx"},{"type":"port","port":443},{"type":"web","url":"https://localhost/"}]}
+{"type":"disk_tools"}
 ```
 
 * `scope`: `all` | `security`
@@ -433,7 +434,7 @@ announces it (see 7.5).
 In 0.3.13: `Inventory.hardware` (processor, cores, threads, memory).
 In 0.3.14: `Inventory.repos` (apt repositories), `Inventory.smart` (physical disks), `Inventory.hooks` (the agent can run
 scripts and check services; `false`: it refuses scripts), `AvailableUpdate.repo` and `source_package`, the
-`before` and `after` fields of the `upgrade` job, and the `check` job. An older agent receives neither scripts nor `check`.
+`before` and `after` fields of the `upgrade` job, and the `check` and `disk_tools` jobs. An older agent receives neither scripts nor these two jobs.
 
 **Live log** (0.2.0): during a patch, a repair or the resumption of a patch, the agent sends what has
 changed every second. `text` replaces the end of the log from byte `at`; `step` is `refresh`,
@@ -892,7 +893,9 @@ fleet.
 Read every 6 hours at most (agent ≥ 0.3.14), in the **System** tab. Nothing is read in a container or on a virtual
 disk.
 
-* **Debian**: `smartctl`, from the `smartmontools` package, to be installed on physical machines. A sleeping disk is not woken up.
+* **Debian**: `smartctl`, from the `smartmontools` package, available in Debian's repositories. If it is missing on a physical machine, a button
+  installs it: *Disk health* panel, or group action of the **Hosts** page (`disk_tools` job). Homeostat never installs it
+  on its own. A sleeping disk is not woken up.
 * **Windows**: `Get-PhysicalDisk` and its reliability counters, with nothing to install.
 
 | Verdict | When |
@@ -957,6 +960,9 @@ names of the machines nor their packages leave it.
 * **Windows**: MSRC bulletins of the last 4 months, by KB number. Nothing for winget.
 * **Outgoing access from the server**: `osv-vulnerabilities.storage.googleapis.com`, `raw.githubusercontent.com`, `api.msrc.microsoft.com`, over HTTPS.
 * An unchanged list is not downloaded again. After a failure, new attempt 2 hours later; the previous lists stay in use.
+* **Retention**: 7 days at most, adjustable from 1 to 90 (`keep_days`). Each download replaces the previous list. A list
+  that was not renewed within this time is deleted, with the vulnerabilities it showed: server without outgoing access, Debian release
+  no longer in the fleet, old Windows bulletin.
 * *Disable* deletes the lists and stops the downloads.
 
 ### GitHub
@@ -1163,7 +1169,7 @@ Rights: section and level (5.5), "R" read, "C" change, on the host or group conc
 | GET | `/hosts/{id}/repos` (apt repositories and their state) | tasks R |
 | GET/PUT/DELETE | `/hooks/{group\|host}/{id}` `{before, after, checks[]}` | admin |
 | GET | `/hosts/{id}/packages?search&source` · `/hosts/{id}/updates` · `/hosts/{id}/containers` | hosts · tasks · containers R |
-| POST | `/hosts/{id}/actions` `{action: scan\|upgrade\|containers\|reboot\|repair\|agent\|check, scope?, reboot?, only?[], apply?, from_job?}` | tasks or containers C |
+| POST | `/hosts/{id}/actions` `{action: scan\|upgrade\|containers\|reboot\|repair\|agent\|check\|disk_tools, scope?, reboot?, only?[], apply?, from_job?}` | tasks or containers C |
 | GET/POST/DELETE | `/hosts/{id}/bans` / `{pattern, note?}` / `/hosts/{id}/bans/{ban_id}` | scheduling C (reading: tasks, containers or scheduling R) |
 | GET/POST | `/groups` `{name, description, color?}` · PUT/DELETE `/groups/{id}` (`color`: `gray`, `blue`, `green`, `orange`, `red`, `violet` or empty; absent: unchanged) | hosts R · C (creation and deletion: whole fleet) |
 | GET | `/policies` · GET/PUT/DELETE `/policies/{global\|group\|host}/{id}` | scheduling R · C |
@@ -1187,7 +1193,7 @@ Rights: section and level (5.5), "R" read, "C" change, on the host or group conc
 | GET/PUT/POST | `/version` · `/version` `{automatic}` (admin) · `/version/check` | signed in |
 | PUT | `/integrations/github` `{enabled?, token?}` · POST `/integrations/github/test` · POST `/integrations/github/check` | admin |
 | POST | `/integrations/github/projects` `{repo, packages, prereleases}` · PUT/DELETE `…/projects/{id}` · POST `…/projects/{id}/ignore` `{tag}` | admin |
-| PUT | `/integrations/cve` `{enabled}` · POST `/integrations/cve/check` | admin |
+| PUT | `/integrations/cve` `{enabled, keep_days?}` · POST `/integrations/cve/check` | admin |
 | POST | `/integrations/portainer/test` `{url, key, fingerprint?, id?}` → version, environments, or fingerprint to accept | admin |
 | POST | `/integrations/portainer` `{name, url, key, fingerprint?, host_id, env_id}` · PUT/DELETE `…/{id}` · POST `…/{id}/enable` `{enabled}` | admin |
 | GET | `/hosts/{id}/portainer` (stacks and containers) | containers R |
@@ -1336,7 +1342,7 @@ at once (`database is locked`). `clippy.toml` forbids `begin()`. Beyond 15 s, th
 | `cves` | downloaded vulnerability lists: system, package or KB, fixed version, score, exploited |
 | `host_bans` | bans per host: pattern, note, author, date |
 | `policies` | policies (`scope` = global/group/host, `scope_id`), including `blocked` (banned categories) and `autoremove` |
-| `jobs` | queue + history: type (`scan`, `upgrade`, `containers`, `reboot`, `repair`, `agent`, `check`), JSON parameters, trigger, status, timestamps, `not_after` deadline, output, error, updates applied, packages removed, timestamped steps (`steps`); for Portainer, progress of the redeployment |
+| `jobs` | queue + history: type (`scan`, `upgrade`, `containers`, `reboot`, `repair`, `agent`, `check`, `disk_tools`), JSON parameters, trigger, status, timestamps, `not_after` deadline, output, error, updates applied, packages removed, timestamped steps (`steps`); for Portainer, progress of the redeployment |
 | `alerts` | open and resolved alerts: host, type, severity, message, job, dates, who resolved them |
 | `fleet_daily` | one reading per day: hosts, pending updates, including security (dashboard chart) |
 | `audit_log` | audit trail |

@@ -1018,6 +1018,20 @@ async fn build_kind(
         "scan" => JobKind::Scan,
         "agent" => scripts::agent_job(st, host_id).await?,
         "check" => crate::hooks::check_job(&st.db, host_id).await?,
+        "disk_tools" => {
+            let missing: bool = sqlx::query_scalar(
+                "SELECT COALESCE(json_extract(smart, '$.tool_missing'), 0) FROM hosts WHERE id = ?",
+            )
+            .bind(host_id)
+            .fetch_one(&st.db)
+            .await?;
+            if !missing {
+                return Err(ApiError::bad(
+                    "smartmontools : seulement pour une machine Debian physique qui ne l'a pas",
+                ));
+            }
+            JobKind::DiskTools
+        }
         "containers" => containers::manual(st, host_id, group_id, &a.only).await?,
         "reboot" => JobKind::Reboot,
         "upgrade" => {
@@ -1094,11 +1108,9 @@ async fn build_kind(
                 allow_remove: serde_json::from_str(&removed).unwrap_or_default(),
             }
         }
-        _ => {
-            return Err(ApiError::bad(
-                "action inconnue (scan, upgrade, reboot, repair, containers, agent, check)",
-            ))
-        }
+        _ => return Err(ApiError::bad(
+            "action inconnue (scan, upgrade, reboot, repair, containers, agent, check, disk_tools)",
+        )),
     })
 }
 

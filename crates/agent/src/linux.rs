@@ -592,9 +592,12 @@ fn save_state(
     }
 }
 
+/// Étapes qui touchent aux paquets : un patch, une réparation, l'outil des disques.
+const STEPS: [&str; 3] = ["patch", "repair", "disks"];
+
 /// Supprime les fichiers d'un job (état, journaux) une fois son résultat envoyé.
 pub fn clear_job_files(job: i64, dir: &Path) {
-    for step in ["patch", "repair"] {
+    for step in STEPS {
         let c = UnitCtx::new(job, step, dir);
         let _ = std::fs::remove_file(c.state());
         let _ = std::fs::remove_file(c.log());
@@ -618,7 +621,7 @@ pub fn clear_job_files(job: i64, dir: &Path) {
 /// d'après l'état dpkg. `None` si le job n'avait encore rien lancé.
 pub async fn resume(job: i64, dir: &Path, log: &mut String) -> Option<ApplyOutcome> {
     let mut outcome: Option<ApplyOutcome> = None;
-    for step in ["patch", "repair"] {
+    for step in STEPS {
         let main = UnitCtx::new(job, step, dir);
         let state: Option<JobState> = std::fs::read(main.state())
             .ok()
@@ -1473,6 +1476,35 @@ pub async fn upgrade(
         reboot_required: false,
         error,
     })
+}
+
+/// Installe `smartmontools`. Rend l'erreur, s'il y en a une.
+pub async fn disk_tools(ctx: Option<&UnitCtx>, log: &mut String) -> Option<String> {
+    // Un dépôt en panne n'empêche pas d'installer depuis les autres.
+    log.push_str("$ apt-get update\n");
+    if let Err(e) = apt_update(log).await {
+        log.push_str(&format!("AVERTISSEMENT : {e:#}\n"));
+    }
+    if let Ok((before, _)) = pkg_states().await {
+        save_state(ctx, &before, &[], &[]);
+    }
+    let mut args: Vec<&str> = APT_OPTS.to_vec();
+    args.extend(["install", "--no-install-recommends", "smartmontools"]);
+    log.push_str(&format!("\n$ apt-get {}\n", args.join(" ")));
+    live::sync(log);
+    match run_pkg(ctx, "apt-get", &args, Duration::from_secs(1800)).await {
+        Ok(out) => {
+            log.push_str(&out.combined());
+            (!out.ok()).then(|| {
+                format!(
+                    "apt-get a échoué (code {}) : {}",
+                    out.code,
+                    apt_error_message(&out.combined())
+                )
+            })
+        }
+        Err(e) => Some(format!("apt-get : {e:#}")),
+    }
 }
 
 /// Nettoyage après un patch réussi : `apt-get autoremove` (paquets devenus inutiles,

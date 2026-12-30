@@ -12,7 +12,7 @@ en haut. La CI refuse une version absente de l'un des deux.
 - **Scripts avant et après un patch**, par machine ou par groupe, réservés aux administrateurs. Si le script d'avant échoue, le patch est annulé.
 - **Vérification après un patch**, facultative : service démarré, port ouvert ou page web qui répond. Une alerte s'ouvre si quelque chose ne revient pas. Bouton **Vérifier** pour la lancer à la main.
 - **Fin de support** de Debian et de Windows : date sur la page de la machine, alerte 90 jours avant.
-- **Santé des disques** (SMART) : état, température, usure et secteurs défectueux, avec une alerte. Sur les machines Debian physiques, installer `smartmontools`.
+- **Santé des disques** (SMART) : état, température, usure et secteurs défectueux, avec une alerte. Sur une machine Debian physique, un bouton installe `smartmontools`, qui sert à les lire.
 - **Widget Homepage** : quatre compteurs en nombre de machines (sécurité, mises à jour, à redémarrer, problèmes) et la liste des machines à traiter, cliquable. Le bloc à coller est dans **Intégrations → Homepage**.
 - **Mode maintenance** : bouton sur la page d'une machine, pour couper ses alertes pendant 1 h, 4 h, jusqu'au lendemain ou 7 jours. Les patchs planifiés continuent ; ce qui n'est pas réglé à la fin est signalé.
 - **Résumé hebdomadaire** : un message par semaine avec les patchs faits, les échecs et les machines à traiter. À cocher dans une notification, dans les paramètres.
@@ -22,7 +22,7 @@ en haut. La CI refuse une version absente de l'un des deux.
 **Mise à niveau** : le serveur d'abord, puis les agents.
 
 - **Agents** : « Mettre à jour l'agent » pour avoir les dépôts, les failles Debian, les scripts, les vérifications et la santé des disques. Les agents plus anciens continuent de marcher sans ; un patch avec scripts leur est refusé.
-- **Accès sortant du serveur** : les listes de failles sont téléchargées une fois par jour depuis `osv-vulnerabilities.storage.googleapis.com`, `raw.githubusercontent.com` et `api.msrc.microsoft.com`. Rien de votre parc n'est envoyé. Pour l'arrêter : **Intégrations → Failles (CVE)**.
+- **Accès sortant du serveur** : les listes de failles sont téléchargées une fois par jour depuis `osv-vulnerabilities.storage.googleapis.com`, `raw.githubusercontent.com` et `api.msrc.microsoft.com`. Rien de votre parc n'est envoyé. Une liste est gardée 7 jours au plus. Pour changer cette durée ou tout arrêter : **Intégrations → Failles (CVE)**.
 - **Modèle Zabbix** : à réimporter seulement pour qu'il se taise aussi pendant une maintenance, après la mise à jour du serveur.
 - **Base de données** : deux migrations automatiques au démarrage (colonnes ajoutées aux hosts et aux mises à jour, deux tables), aucune donnée touchée. Pour revenir ensuite à la 0.3.13, il faut restaurer une sauvegarde faite avant.
 

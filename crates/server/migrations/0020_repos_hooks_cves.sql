@@ -35,6 +35,7 @@ CREATE TABLE cves (
     fixed     TEXT NOT NULL DEFAULT '',      -- première version corrigée (Debian)
     score     REAL,
     exploited INTEGER NOT NULL DEFAULT 0,
+    list      TEXT NOT NULL,                 -- liste d'origine : « debian:13 », bulletin « 2026-12 »
     PRIMARY KEY (product, package, cve)
 ) WITHOUT ROWID;
 

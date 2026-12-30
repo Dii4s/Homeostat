@@ -7,7 +7,7 @@
 
 use crate::db::{self, Db};
 use crate::integrations::{load, record};
-use crate::state::{ApiResult, AppState, Shared};
+use crate::state::{ApiError, ApiResult, AppState, Shared};
 use crate::support::debian_release;
 use crate::web::auth::CurrentUser;
 use anyhow::{bail, Context, Result};
@@ -25,6 +25,10 @@ use std::io::{Read, Seek};
 const KIND: &str = "cve";
 /// Suite du dernier téléchargement (`State`), en JSON.
 const KEY: &str = "cve_state";
+/// Durée de conservation des listes, en jours.
+const KEEP: &str = "cve_keep_days";
+const KEEP_DEFAULT: i64 = 7;
+const KEEP_MAX: i64 = 90;
 const EVERY_HOURS: i64 = 24;
 const RETRY_HOURS: i64 = 2;
 /// Bulletins Windows relus : un KB cumulatif n'est décrit que dans celui de son mois.
@@ -41,6 +45,8 @@ struct State_ {
     seen: BTreeSet<String>,
     /// Empreinte de chaque liste téléchargée : inchangée, elle n'est pas reprise.
     etags: BTreeMap<String, String>,
+    /// Dernière fois où chaque liste a été reçue, ou confirmée inchangée.
+    got: BTreeMap<String, String>,
 }
 
 /// Faille corrigée par une MAJ, telle qu'enregistrée et montrée.
@@ -408,17 +414,16 @@ fn number(id: &str) -> (u32, u32) {
     (p.next().unwrap_or(0), p.next().unwrap_or(0))
 }
 
-async fn store(db: &Db, product: &str, entries: &[Entry], replace: bool) -> sqlx::Result<()> {
+/// Remplace le contenu d'une liste.
+async fn store(db: &Db, product: &str, list: &str, entries: &[Entry]) -> sqlx::Result<()> {
     let mut tx = db::write(db).await?;
-    if replace {
-        sqlx::query("DELETE FROM cves WHERE product = ?")
-            .bind(product)
-            .execute(&mut *tx)
-            .await?;
-    }
+    sqlx::query("DELETE FROM cves WHERE list = ?")
+        .bind(list)
+        .execute(&mut *tx)
+        .await?;
     for chunk in entries.chunks(500) {
         let mut q = QueryBuilder::new(
-            "INSERT OR REPLACE INTO cves (product, package, cve, fixed, score, exploited) ",
+            "INSERT INTO cves (product, package, cve, fixed, score, exploited, list) ",
         );
         q.push_values(chunk, |mut b, e| {
             b.push_bind(product)
@@ -426,8 +431,14 @@ async fn store(db: &Db, product: &str, entries: &[Entry], replace: bool) -> sqlx
                 .push_bind(&e.cve)
                 .push_bind(&e.fixed)
                 .push_bind(e.score)
-                .push_bind(e.exploited);
+                .push_bind(e.exploited)
+                .push_bind(list);
         });
+        // Un KB cité par deux bulletins reste tant que le plus récent est gardé.
+        q.push(
+            " ON CONFLICT DO UPDATE SET fixed = excluded.fixed, score = excluded.score,
+               exploited = excluded.exploited, list = MAX(list, excluded.list)",
+        );
         q.build().execute(&mut *tx).await?;
     }
     tx.commit().await
@@ -521,15 +532,21 @@ async fn fleet(db: &Db) -> sqlx::Result<BTreeSet<String>> {
         .collect())
 }
 
-/// « 2026-Dec », du plus récent au plus ancien.
-fn months(now: DateTime<Utc>) -> Vec<String> {
+/// Bulletins à lire (« 2026-12 », « 2026-Dec »), du plus récent au plus ancien.
+fn months(now: DateTime<Utc>) -> Vec<(String, String)> {
     const NAMES: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
     let first = now.year() as u32 * 12 + now.month0();
     (0..MONTHS)
         .map(|i| first - i)
-        .map(|m| format!("{}-{}", m / 12, NAMES[(m % 12) as usize]))
+        .map(|m| (m / 12, m % 12))
+        .map(|(y, m)| {
+            (
+                format!("{y}-{:02}", m + 1),
+                format!("{y}-{}", NAMES[m as usize]),
+            )
+        })
         .collect()
 }
 
@@ -555,7 +572,7 @@ async fn update(
         let product = format!("debian:{r}");
         let url = format!("{}/Debian:{r}/all.zip", urls.osv_url.trim_end_matches('/'));
         match download(st, &url, state.etags.get(&product)).await {
-            Ok(None) => {}
+            Ok(None) => state.keep(&product, now),
             Ok(Some((file, etag))) => {
                 let (eco, known) = (format!("Debian:{r}"), kev.clone());
                 let read = tokio::task::spawn_blocking(move || {
@@ -564,7 +581,8 @@ async fn update(
                 .await?;
                 match read {
                     Ok(list) => {
-                        store(&st.db, &product, &list, true).await?;
+                        store(&st.db, &product, &product, &list).await?;
+                        state.keep(&product, now);
                         tracing::info!(product, failles = list.len(), "liste des failles à jour");
                         if let Some(e) = etag {
                             state.etags.insert(product, e);
@@ -577,13 +595,14 @@ async fn update(
         }
     }
     if fleet.contains("windows") {
-        for (i, m) in months(now).iter().enumerate() {
-            let url = format!("{}/{m}", urls.msrc_url.trim_end_matches('/'));
+        for (i, (m, name)) in months(now).iter().enumerate() {
+            let url = format!("{}/{name}", urls.msrc_url.trim_end_matches('/'));
             match download(st, &url, state.etags.get(m)).await {
-                Ok(None) => {}
+                Ok(None) => state.keep(m, now),
                 Ok(Some((file, etag))) => match json_of(file).await {
                     Ok(v) => {
-                        store(&st.db, "windows", &parse_msrc(&v, &kev), false).await?;
+                        store(&st.db, "windows", m, &parse_msrc(&v, &kev)).await?;
+                        state.keep(m, now);
                         if let Some(e) = etag {
                             state.etags.insert(m.clone(), e);
                         }
@@ -621,6 +640,48 @@ async fn state(db: &Db) -> sqlx::Result<State_> {
         .unwrap_or_default())
 }
 
+impl State_ {
+    fn keep(&mut self, list: &str, now: DateTime<Utc>) {
+        self.got.insert(list.to_string(), db::fmt(now));
+    }
+}
+
+async fn keep_days(db: &Db) -> sqlx::Result<i64> {
+    let days = db::setting(db, KEEP).await?.and_then(|s| s.parse().ok());
+    Ok(days.unwrap_or(KEEP_DEFAULT))
+}
+
+/// Efface les listes qui n'ont pas été renouvelées depuis `keep_days` : serveur sans accès,
+/// système qui n'est plus dans le parc, vieux bulletin Windows.
+async fn purge(db: &Db, state: &mut State_, now: DateTime<Utc>) -> sqlx::Result<()> {
+    let limit = now - Duration::days(keep_days(db).await?);
+    state
+        .got
+        .retain(|_, at| db::parse(at).is_some_and(|t| t > limit));
+    let State_ { got, etags, .. } = state;
+    etags.retain(|list, _| got.contains_key(list));
+    let gone = sqlx::query("DELETE FROM cves WHERE list NOT IN (SELECT value FROM json_each(?))")
+        .bind(json!(got.keys().collect::<Vec<_>>()).to_string())
+        .execute(db)
+        .await?
+        .rows_affected();
+    if gone > 0 {
+        tracing::info!(failles = gone, "vieilles listes de failles effacées");
+        refresh(db, None).await?;
+    }
+    Ok(())
+}
+
+/// Efface tout, à la désactivation.
+async fn clear(db: &Db) -> sqlx::Result<()> {
+    sqlx::query("DELETE FROM cves").execute(db).await?;
+    sqlx::query("DELETE FROM settings WHERE key = ?")
+        .bind(KEY)
+        .execute(db)
+        .await?;
+    refresh(db, None).await
+}
+
 /// Lance le téléchargement du jour s'il est dû, sans retenir les autres tâches.
 pub async fn tick(st: &Shared) -> Result<()> {
     if !load(st, KIND).await?.enabled {
@@ -652,7 +713,10 @@ async fn run(st: &AppState) {
         let now = Utc::now();
         let fleet = fleet(&st.db).await?;
         if fleet.is_empty() {
-            return Ok(()); // rien à chercher : nouvel essai dès la première machine
+            // Rien à chercher : nouvel essai dès la première machine.
+            purge(&st.db, &mut s, now).await?;
+            db::set_setting(&st.db, KEY, &json!(s).to_string()).await?;
+            return Ok(());
         }
         let done = update(st, &mut s, &fleet, now).await;
         s.seen = fleet;
@@ -662,6 +726,10 @@ async fn run(st: &AppState) {
             RETRY_HOURS
         };
         s.next_at = Some(db::fmt(now + Duration::hours(hours)));
+        if !load(st, KIND).await?.enabled {
+            return Ok(clear(&st.db).await?); // désactivé pendant le téléchargement
+        }
+        purge(&st.db, &mut s, now).await?;
         db::set_setting(&st.db, KEY, &json!(s).to_string()).await?;
         let text = done.as_ref().err().map(|e| e.to_string());
         record(st, KIND, text.as_deref().map_or(Ok(()), Err)).await?;
@@ -679,16 +747,18 @@ async fn run(st: &AppState) {
 
 pub async fn describe(st: &AppState) -> sqlx::Result<Value> {
     let s = load(st, KIND).await?;
-    let lists: Vec<(String, i64)> =
-        sqlx::query_as("SELECT product, COUNT(DISTINCT cve) FROM cves GROUP BY product")
+    let got = state(&st.db).await?.got;
+    let lists: Vec<(String, i64, String)> =
+        sqlx::query_as("SELECT product, COUNT(DISTINCT cve), MAX(list) FROM cves GROUP BY product")
             .fetch_all(&st.db)
             .await?;
     let lists: Vec<Value> = lists
         .iter()
-        .map(|(p, n)| json!({ "product": p, "count": n }))
+        .map(|(p, n, l)| json!({ "product": p, "count": n, "at": got.get(l) }))
         .collect();
     let mut v = json!(s);
     v["lists"] = json!(lists);
+    v["keep_days"] = json!(keep_days(&st.db).await?);
     v["running"] = json!(st.cve_lock.try_lock().is_err());
     Ok(v)
 }
@@ -696,6 +766,8 @@ pub async fn describe(st: &AppState) -> sqlx::Result<Value> {
 #[derive(Deserialize)]
 pub struct Switch {
     enabled: bool,
+    /// Absent : inchangé.
+    keep_days: Option<i64>,
 }
 
 pub async fn configure(
@@ -704,6 +776,9 @@ pub async fn configure(
     Json(b): Json<Switch>,
 ) -> ApiResult<StatusCode> {
     u.need_admin()?;
+    if b.keep_days.is_some_and(|d| !(1..=KEEP_MAX).contains(&d)) {
+        return Err(ApiError::bad("durée de conservation : de 1 à 90 jours"));
+    }
     sqlx::query(
         "UPDATE integrations SET enabled = ?, last_error = NULL, error_at = NULL WHERE kind = ?",
     )
@@ -711,15 +786,22 @@ pub async fn configure(
     .bind(KIND)
     .execute(&st.db)
     .await?;
-    if !b.enabled {
-        sqlx::query("DELETE FROM cves").execute(&st.db).await?;
-        sqlx::query("DELETE FROM settings WHERE key = ?")
-            .bind(KEY)
-            .execute(&st.db)
-            .await?;
-        refresh(&st.db, None).await?;
+    if let Some(d) = b.keep_days {
+        db::set_setting(&st.db, KEEP, &d.to_string()).await?;
     }
-    let what = if b.enabled { "activées" } else { "arrêtées" };
+    if !b.enabled {
+        clear(&st.db).await?;
+    } else if let Ok(_one) = st.cve_lock.try_lock() {
+        // Pendant un téléchargement, c'est lui qui applique la nouvelle durée, à la fin.
+        let mut s = state(&st.db).await?;
+        purge(&st.db, &mut s, Utc::now()).await?;
+        db::set_setting(&st.db, KEY, &json!(s).to_string()).await?;
+    }
+    let what = if b.enabled {
+        format!("activées, listes gardées {} j", keep_days(&st.db).await?)
+    } else {
+        "arrêtées".into()
+    };
     db::audit(&st.db, &u.username, "cve.configured", "", what).await;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -858,7 +940,14 @@ mod tests {
             (r[0].package.as_str(), r[0].score, r[0].exploited),
             ("KB5072033", Some(7.8), true)
         );
-        let t = |s: &str| months(db::parse(s).unwrap()).join(" ");
+        let t = |s: &str| {
+            let m = months(db::parse(s).unwrap()).into_iter();
+            m.map(|(_, name)| name).collect::<Vec<_>>().join(" ")
+        };
+        assert_eq!(
+            months(db::parse("2027-02-01T00:00:00Z").unwrap())[2].0,
+            "2026-12"
+        );
         assert_eq!(
             t("2026-12-30T00:00:00Z"),
             "2026-Dec 2026-Nov 2026-Oct 2026-Sep"
@@ -895,7 +984,7 @@ mod tests {
             e("CVE-2025-7", "3.5.4-1~deb13u1", Some(4.0), true),
             e("CVE-2026-11", "3.5.5-1", Some(9.0), false), // pas encore dans cette version
         ];
-        store(&db, "debian:13", &list, true).await.unwrap();
+        store(&db, "debian:13", "debian:13", &list).await.unwrap();
         refresh(&db, Some("h1")).await.unwrap();
         let rows: Vec<(String, bool)> =
             sqlx::query_as("SELECT cves, exploited FROM updates ORDER BY update_id DESC")
@@ -910,5 +999,59 @@ mod tests {
         assert_eq!(ids, ["CVE-2025-7", "CVE-2026-9", "CVE-2026-10"]);
         assert!(rows[0].1);
         assert_eq!(rows[1], ("[]".to_string(), false));
+    }
+
+    #[tokio::test]
+    async fn lists_are_not_kept_longer_than_asked() {
+        let db = crate::policy::test_db::new("cve-duree").await;
+        let e = |cve: &str| Entry {
+            package: "KB1".into(),
+            cve: cve.into(),
+            fixed: String::new(),
+            score: None,
+            exploited: false,
+        };
+        let left = |db: Db| async move {
+            sqlx::query_scalar::<_, String>("SELECT cve || ' ' || list FROM cves ORDER BY cve")
+                .fetch_all(&db)
+                .await
+                .unwrap()
+        };
+        let now = Utc::now();
+        // Le même KB dans deux bulletins : la ligne suit le plus récent, quel que soit l'ordre.
+        store(&db, "windows", "2026-12", &[e("CVE-2026-1")])
+            .await
+            .unwrap();
+        store(
+            &db,
+            "windows",
+            "2026-08",
+            &[e("CVE-2026-1"), e("CVE-2026-2")],
+        )
+        .await
+        .unwrap();
+        store(&db, "debian:13", "debian:13", &[e("CVE-2026-3")])
+            .await
+            .unwrap();
+        let mut s = State_::default();
+        for (list, days) in [("2026-12", 0), ("2026-08", 8), ("debian:13", 3)] {
+            s.keep(list, now - Duration::days(days));
+            s.etags.insert(list.into(), "x".into());
+        }
+        purge(&db, &mut s, now).await.unwrap();
+        assert_eq!(
+            left(db.clone()).await,
+            ["CVE-2026-1 2026-12", "CVE-2026-3 debian:13"]
+        );
+        // Sans son empreinte, une liste effacée sera reprise en entier.
+        assert!(!s.etags.contains_key("2026-08"));
+        db::set_setting(&db, KEEP, "2").await.unwrap();
+        purge(&db, &mut s, now).await.unwrap();
+        assert_eq!(left(db.clone()).await, ["CVE-2026-1 2026-12"]);
+        // Une liste refaite remplace la précédente, elle ne s'y ajoute pas.
+        store(&db, "windows", "2026-12", &[e("CVE-2026-9")])
+            .await
+            .unwrap();
+        assert_eq!(left(db.clone()).await, ["CVE-2026-9 2026-12"]);
     }
 }

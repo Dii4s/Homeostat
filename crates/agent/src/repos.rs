@@ -89,7 +89,11 @@ pub const TARGETS: &str =
 /// Complète la liste avec ce qu'apt sait des dépôts déjà joints.
 pub fn add_targets(list: &mut [RepoSource], text: &str) {
     for l in text.lines() {
-        let f: Vec<&str> = l.split('|').collect();
+        // apt laisse « $(COMPONENT) » tel quel quand un dépôt ne le précise pas.
+        let f: Vec<&str> = l
+            .split('|')
+            .map(|v| if v.starts_with("$(") { "" } else { v })
+            .collect();
         let [kind, url, suite, component, origin, label, entry] = f[..] else {
             continue;
         };
@@ -368,9 +372,15 @@ mod tests {
         add_targets(
             &mut l,
             "Packages|http://security.debian.org/debian-security/|trixie-security|main|Debian|Debian-Security|/etc/apt/sources.list.d/debian.sources:2\n\
+             Packages|https://plat.exemple/deb/|$(RELEASE)|$(COMPONENT)|$(ORIGIN)|$(LABEL)|/etc/apt/sources.list.d/plat.list:1\n\
              Translations|http://security.debian.org/debian-security/|trixie-security|autre|Debian|x|/y:1\n",
         );
         assert_eq!(l[1].components, ["main"]);
+        assert!(l[2].components.is_empty() && l[2].origin.is_none());
+        assert_eq!(
+            l[2].file.as_deref(),
+            Some("/etc/apt/sources.list.d/plat.list")
+        );
         assert_eq!(l[1].origin.as_deref(), Some("Debian"));
         assert_eq!(
             l[1].file.as_deref(),

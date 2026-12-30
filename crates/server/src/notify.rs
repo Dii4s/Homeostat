@@ -34,6 +34,8 @@ pub fn job_finished(
 ) {
     let text = if success && kind == "check" {
         format!("✅ Homeostat — {host} : job #{job_id} ({kind}) réussi, tout répond.")
+    } else if success && kind == "disk_tools" {
+        format!("✅ Homeostat — {host} : job #{job_id} ({kind}) réussi.")
     } else if success {
         format!("✅ Homeostat — {host} : job #{job_id} ({kind}) réussi, {applied} mise(s) à jour appliquée(s).")
     } else {
@@ -48,6 +50,7 @@ pub fn job_finished(
         "containers" => "mise à jour des conteneurs",
         "agent" => "mise à jour de l'agent",
         "check" => "vérification des services",
+        "disk_tools" => "installation de smartmontools",
         _ => "patch",
     };
     let body = json!({

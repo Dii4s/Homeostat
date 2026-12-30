@@ -523,6 +523,8 @@ pub enum JobKind {
     },
     /// Vérifie que les services attendus tournent (agents qui annoncent `hooks`).
     Check { checks: Vec<ServiceCheck> },
+    /// Installe `smartmontools`, qui lit la santé des disques (Debian, agents ≥ 0.3.14).
+    DiskTools,
 }
 
 /// Ce qui doit répondre après un patch.
@@ -557,6 +559,7 @@ impl JobKind {
             JobKind::Containers { .. } => "containers",
             JobKind::Agent { .. } => "agent",
             JobKind::Check { .. } => "check",
+            JobKind::DiskTools => "disk_tools",
         }
     }
 }

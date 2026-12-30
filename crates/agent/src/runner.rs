@@ -484,6 +484,17 @@ impl Agent {
                     ..empty_result()
                 }
             }
+            JobKind::DiskTools => {
+                let _g = self.work.lock().await;
+                let error = self.followed(job.id, crate::disk_tools(&self.paths, job.id, &mut log)).await;
+                JobResult {
+                    outcome: if error.is_none() { JobOutcome::Success } else { JobOutcome::Failed },
+                    output: log.clone(),
+                    applied: error.is_none().then(|| "smartmontools".to_string()).into_iter().collect(),
+                    error,
+                    ..empty_result()
+                }
+            }
             JobKind::Reboot => unreachable!(),
         };
         res.output = truncate_log(&res.output, 1_500_000);
@@ -501,8 +512,11 @@ impl Agent {
             JobKind::Upgrade { .. }
                 | JobKind::Repair { apply: true, .. }
                 | JobKind::Containers { .. }
+                | JobKind::DiskTools
         ) {
-            if let Err(e) = self.scan_and_report(false, false).await {
+            // L'outil des disques vient d'arriver : les lire sans attendre le prochain relevé.
+            let disks = matches!(job.kind, JobKind::DiskTools);
+            if let Err(e) = self.scan_and_report(false, disks).await {
                 tracing::warn!("inventaire post-patch: {e:#}");
                 self.scan_due.notify_one();
             }

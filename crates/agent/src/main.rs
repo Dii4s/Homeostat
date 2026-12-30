@@ -191,6 +191,20 @@ pub async fn repair(
 }
 
 #[allow(unused_variables)]
+#[cfg_attr(windows, allow(clippy::ptr_arg))]
+pub async fn disk_tools(paths: &Paths, job: i64, log: &mut String) -> Option<String> {
+    #[cfg(windows)]
+    {
+        Some("rien à installer sous Windows".into())
+    }
+    #[cfg(not(windows))]
+    {
+        let ctx = linux::UnitCtx::new(job, "disks", &paths.tmp());
+        linux::disk_tools(Some(&ctx), log).await
+    }
+}
+
+#[allow(unused_variables)]
 pub async fn reboot_required(paths: &Paths) -> bool {
     #[cfg(windows)]
     {

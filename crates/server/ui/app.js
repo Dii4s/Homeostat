@@ -174,7 +174,7 @@ const jobPill = (s, progress) => {
   const [c, i, l] = JOB_STATUS[s] || ['', '', s];
   return pill(c, i, l);
 };
-const KIND = { scan: T('Scan'), upgrade: T('Patch'), reboot: T('Redémarrage'), repair: T('Réparation'), containers: T('Conteneurs'), agent: T('Mise à jour de l\'agent'), check: T('Vérification') };
+const KIND = { scan: T('Scan'), upgrade: T('Patch'), reboot: T('Redémarrage'), repair: T('Réparation'), containers: T('Conteneurs'), agent: T('Mise à jour de l\'agent'), check: T('Vérification'), disk_tools: T('Installation de smartmontools') };
 const TRIGGER = { manual: T('Manuel'), instant: T('Automatique'), schedule: T('Planifié'), system: T('Système') };
 const MODE = { manual: T('Manuel'), instant: T('Automatique'), scheduled: T('Planifié') };
 const SOURCE = { apt: 'APT', windows_update: T('Windows Update'), winget: 'winget', registry: T('Registre') };
@@ -773,7 +773,7 @@ async function pageHosts() {
     <div id="bulk" class="bulkbar hidden"><b id="bulk-n"></b>
       ${canScan() ? T('<button class="btn small" data-bulk="scan">Scanner</button>') : ''}${can('patches') ? T('<button class="btn small primary" data-bulk="upgrade">Patcher</button>') : ''}
       ${can('containers') ? T('<span id="bulk-ct"><button class="btn small" data-bulk="containers">Mettre à jour les conteneurs</button></span>') : ''}
-      ${can('patches') ? T('<button class="btn small" data-bulk="agent" id="bulk-agent">Mettre à jour l\'agent</button><button class="btn small danger" data-bulk="reboot">Redémarrer</button>') : ''}
+      ${can('patches') ? T('<button class="btn small" data-bulk="agent" id="bulk-agent">Mettre à jour l\'agent</button><button class="btn small" data-bulk="disk_tools" id="bulk-disks">Installer smartmontools</button><button class="btn small danger" data-bulk="reboot">Redémarrer</button>') : ''}
       ${can('hosts') ? T('<button class="btn small" id="bulk-group">Changer de groupe</button>') : ''}</div>
     <div class="panel flush"><div class="table-wrap" id="hosts-table"></div></div>`;
   if (params.get('filter')) $('#f-need').value = params.get('filter');
@@ -818,7 +818,7 @@ async function pageHosts() {
       : `<div class="empty">${filtered ? T('Aucun host ne correspond à ces filtres') : can('hosts') ? T('Aucun host. Ajoutez-en un pour obtenir sa commande d\'installation.') : T('Aucun host visible avec vos droits.')}</div>`;
     $('#hosts-table').scrollTop = top;
     bindRows($('#hosts-table'));
-    const upd = () => { $('#bulk').classList.toggle('hidden', !sel.size); $('#bulk-n').textContent = many(sel.size) ? T`${sel.size} hosts sélectionnés` : T`${sel.size} host sélectionné`; if ($('#bulk-agent')) $('#bulk-agent').classList.toggle('hidden', ![...sel].some((x) => seen.get(x)?.agent_old)); if ($('#bulk-ct')) dockerOnly($('#bulk-ct'), [...sel].map((x) => seen.get(x)).filter(Boolean)); };
+    const upd = () => { $('#bulk').classList.toggle('hidden', !sel.size); $('#bulk-n').textContent = many(sel.size) ? T`${sel.size} hosts sélectionnés` : T`${sel.size} host sélectionné`; if ($('#bulk-agent')) $('#bulk-agent').classList.toggle('hidden', ![...sel].some((x) => seen.get(x)?.agent_old)); if ($('#bulk-disks')) $('#bulk-disks').classList.toggle('hidden', ![...sel].some((x) => seen.get(x)?.disk_health?.tool_missing)); if ($('#bulk-ct')) dockerOnly($('#bulk-ct'), [...sel].map((x) => seen.get(x)).filter(Boolean)); };
     $$('.sel').forEach((c) => c.addEventListener('change', () => { c.checked ? sel.add(c.value) : sel.delete(c.value); upd(); }));
     const all = $('#sel-all');
     if (all) all.addEventListener('change', () => { $$('.sel:not(:disabled)').forEach((c) => { c.checked = all.checked; all.checked ? sel.add(c.value) : sel.delete(c.value); }); upd(); });
@@ -830,7 +830,7 @@ async function pageHosts() {
   $$('[data-bulk]').forEach((b) => b.addEventListener('click', async () => {
     const action = b.dataset.bulk;
     if (action === 'agent') return void agentBulk([...sel].map((x) => seen.get(x)).filter(Boolean), () => { sel.clear(); render(); });
-    if (action !== 'scan' && !(await confirmBox(T('Action groupée'), `${{ upgrade: T('Patcher'), reboot: T('Redémarrer'), containers: T('Mettre à jour les conteneurs de') }[action]} ${plural(sel.size, 'host')} ?`, action === 'reboot'))) return;
+    if (action !== 'scan' && !(await confirmBox(T('Action groupée'), `${{ upgrade: T('Patcher'), reboot: T('Redémarrer'), containers: T('Mettre à jour les conteneurs de'), disk_tools: T('Installer smartmontools sur') }[action]} ${plural(sel.size, 'host')} ?`, action === 'reboot'))) return;
     const r = await run(() => api('POST', '/hosts/bulk', { host_ids: [...sel], action }));
     bulkToast(r);
     sel.clear(); render();
@@ -1069,7 +1069,7 @@ function healthPanel(h) {
   const line = (d) => [DISK_KIND[d.kind], d.size_bytes && fmtBytes(d.size_bytes), d.temperature != null && `${d.temperature} °C`, d.hours != null && T`${plural(Math.floor(d.hours / 24), 'jour')} de marche`, d.wear != null && T`usé à ${d.wear} %`].filter(Boolean).join(', ');
   return T`<section class="panel"><h2>Santé des disques</h2>${r.disks.map((d) => `<div class="disk"><p style="margin:0"><span><b>${esc(d.device)}</b> ${esc(d.model)}</span>${pill(...DISK_STATE[d.state])}</p>
       <div class="small muted">${line(d)}</div>${d.why.length ? `<div class="small">${d.why.map(esc).join(', ')}</div>` : ''}</div>`).join('')}
-    ${r.tool_missing ? T('<p class="small muted" style="margin:0">Pour lire l\'état des disques, installez <code>smartmontools</code> sur la machine.</p>') : r.checked_at ? T`<p class="small muted" style="margin:6px 0 0">Relevé ${ago(r.checked_at)}</p>` : ''}</section>`;
+    ${r.tool_missing ? T`<p class="small muted" style="margin:0">Pour lire l'état des disques, il faut le paquet <code>smartmontools</code> sur la machine.</p>${canOn(h, 'patches') ? T('<div class="actions" style="margin-top:10px"><button class="btn small" data-act="disk_tools">Installer smartmontools</button></div>') : ''}` : r.checked_at ? T`<p class="small muted" style="margin:6px 0 0">Relevé ${ago(r.checked_at)}</p>` : ''}</section>`;
 }
 function checkText(h) {
   if (!h.has_checks) return T('aucun service à vérifier');
@@ -1591,8 +1591,9 @@ async function hostAction(h, act, after) {
     return;
   }
   if (act === 'reboot' && !(await confirmBox(T('Redémarrer'), T`Redémarrer <b>${esc(h.name)}</b> dans 60 secondes ?`))) return;
+  if (act === 'disk_tools' && !(await confirmBox(T('Installer smartmontools'), T`Installer le paquet <code>smartmontools</code> sur <b>${esc(h.name)}</b>, depuis ses dépôts ?`, false))) return;
   const r = await run(() => api('POST', `/hosts/${h.id}/actions`, { action: act }));
-  toast(act === 'scan' ? T('Scan demandé') : act === 'check' ? T('Vérification demandée') : T('Redémarrage demandé'), 'ok', [`#/jobs/${r.job_id}`, T('Voir la tâche')]);
+  toast(act === 'scan' ? T('Scan demandé') : act === 'check' ? T('Vérification demandée') : act === 'disk_tools' ? T('Installation demandée') : T('Redémarrage demandé'), 'ok', [`#/jobs/${r.job_id}`, T('Voir la tâche')]);
   after();
 }
 
@@ -1935,7 +1936,7 @@ async function pageJobs() {
     <div class="page-head"><div><h1>Tâches</h1><div class="sub muted">Patchs, conteneurs, scans, redémarrages et réparations. En cours d'abord, puis du plus récent au plus ancien</div></div>
       <div class="actions">${refreshButton()}</div></div>
     <div class="toolbar">
-      <select id="j-kind" aria-label="Opération"><option value="">Toutes les opérations</option><option value="upgrade">Patchs</option><option value="scan">Scans</option><option value="reboot">Redémarrages</option><option value="repair">Réparations</option><option value="containers">Conteneurs</option><option value="check">Vérifications</option></select>
+      <select id="j-kind" aria-label="Opération"><option value="">Toutes les opérations</option><option value="upgrade">Patchs</option><option value="scan">Scans</option><option value="reboot">Redémarrages</option><option value="repair">Réparations</option><option value="containers">Conteneurs</option><option value="check">Vérifications</option><option value="disk_tools">Installations de smartmontools</option></select>
       <select id="j-status" aria-label="Résultat"><option value="">Tous les résultats</option>${Object.entries(JOB_STATUS).map(([k, [, , l]]) => `<option value="${k}">${l}</option>`).join('')}</select>
     </div><div id="j-list"></div>`;
   if (params.get('kind')) $('#j-kind').value = params.get('kind');
@@ -2082,7 +2083,7 @@ async function pageJob(id) {
     <div class="grid wide"><section class="panel flush"><div class="panel-head"><h2>Journal</h2><div class="actions"><span class="live hidden" id="live">En direct</span><button class="btn small" id="copy-log">${ico('copy', 's')}Copier</button></div></div>
         <pre class="log ${active ? 'running' : ''}" id="log" tabindex="0"></pre></section>
       <div class="stack"><section class="panel"><h2>Détails</h2><dl class="dl" style="grid-template-columns:110px minmax(0,1fr)">${facts.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('')}</dl></section>
-        ${list(j.kind === 'containers' ? T('Conteneurs mis à jour') : j.kind === 'check' ? T('Services qui répondent') : T('Mises à jour appliquées'), j.applied)}${list(j.kind === 'repair' && !p.apply ? T('Paquets à supprimer') : T('Paquets supprimés'), j.removed)}</div></div>`;
+        ${list(j.kind === 'containers' ? T('Conteneurs mis à jour') : j.kind === 'check' ? T('Services qui répondent') : j.kind === 'disk_tools' ? T('Paquets installés') : T('Mises à jour appliquées'), j.applied)}${list(j.kind === 'repair' && !p.apply ? T('Paquets à supprimer') : T('Paquets supprimés'), j.removed)}</div></div>`;
   const log = logView($('#log'));
   let shown = j.output || '';
   const wait = $('#log').lastElementChild;
@@ -2627,9 +2628,13 @@ function cveCard(el, c, again) {
   el.innerHTML = T`${integrationHead(T('Failles (CVE)'), c)}<p class="muted" style="margin:0 0 10px">Montre les failles corrigées par chaque mise à jour en attente. Les listes de Debian, de Microsoft et de la CISA sont téléchargées une fois par jour ; rien de votre parc n'est envoyé.</p>
     <dl class="dl"><dt>Dernier contact</dt><dd>${c.running ? T('<span class="live">Téléchargement en cours</span>') : ago(c.last_ok)}</dd>
       ${c.last_error ? T`<dt>Dernière erreur</dt><dd>${esc(c.last_error)} <span class="muted">${ago(c.error_at)}</span></dd>` : ''}
-      <dt>Listes</dt><dd>${c.lists.map((l) => T`${name(l.product)} : ${l.count.toLocaleString(I18N.locale)} failles`).join('<br>') || T('<span class="muted">aucune pour le moment</span>')}</dd></dl>
+      <dt>Listes</dt><dd>${c.lists.map((l) => T`${name(l.product)} : ${l.count.toLocaleString(I18N.locale)} failles <span class="muted">(${ago(l.at)})</span>`).join('<br>') || T('<span class="muted">aucune pour le moment</span>')}</dd>
+      <dt>Conservation</dt><dd>${plural(c.keep_days, 'jour')} au plus</dd></dl>
+    ${isAdmin() && c.enabled ? T`<form id="cve-keep" style="display:flex;margin-top:12px;align-items:flex-end;gap:8px"><label style="margin:0">Garder les listes (jours)<input type="number" name="days" min="1" max="90" required value="${c.keep_days}" style="width:110px"></label><button class="btn">Enregistrer</button></form>
+      <p class="small muted" style="margin:6px 0 0">Chaque téléchargement remplace la liste précédente. Une liste qui n'a pas pu être renouvelée dans ce délai est effacée, comme celle d'un système qui n'est plus dans le parc.</p>` : ''}
     ${isAdmin() ? T`<div class="actions" style="margin-top:12px">${c.enabled ? T('<button class="btn" id="cve-now">Télécharger maintenant</button><button class="btn danger" id="cve-off">Désactiver</button>') : T('<button class="btn primary" id="cve-on">Activer</button>')}</div>` : ''}`;
   const set = (enabled, msg) => run(() => api('PUT', '/integrations/cve', { enabled }), msg).then(again);
+  if ($('#cve-keep', el)) $('#cve-keep', el).onsubmit = (e) => { e.preventDefault(); run(() => api('PUT', '/integrations/cve', { enabled: true, keep_days: +e.target.days.value }), T('Durée enregistrée')).then(again); };
   if ($('#cve-on', el)) $('#cve-on', el).onclick = () => set(true, T('Recherche des failles activée'));
   if ($('#cve-off', el)) $('#cve-off', el).onclick = async () => { if (await confirmBox(T('Désactiver les failles'), T('Les listes téléchargées sont effacées et les failles ne sont plus affichées.'), false)) set(false, T('Recherche des failles désactivée')); };
   if ($('#cve-now', el)) $('#cve-now', el).onclick = () => run(() => api('POST', '/integrations/cve/check'), T('Téléchargement lancé')).then(again);

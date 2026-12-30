@@ -280,9 +280,9 @@ async fn repositories_and_flaws_of_a_host() {
     let app = App::new("depots").await;
     app.fleet().await;
     app.sql(
-        "INSERT INTO cves (product, package, cve, fixed, score, exploited) VALUES
-           ('debian:13', 'curl', 'CVE-2026-1', '8.14.1-2+deb13u1', 9.8, 1),
-           ('debian:13', 'curl', 'CVE-2020-1', '7.0-1', 5.0, 0);",
+        "INSERT INTO cves (product, package, cve, fixed, score, exploited, list) VALUES
+           ('debian:13', 'curl', 'CVE-2026-1', '8.14.1-2+deb13u1', 9.8, 1, 'debian:13'),
+           ('debian:13', 'curl', 'CVE-2020-1', '7.0-1', 5.0, 0, 'debian:13');",
     )
     .await;
     assert_eq!(app.get(&app.admin, "/hosts/a/repos").await.1, Value::Null);
@@ -317,4 +317,62 @@ async fn repositories_and_flaws_of_a_host() {
     let prod = app.group(json!({"patches": "read"}), &[2]).await;
     let other = app.user("autre", "custom", &[prod]).await;
     assert_eq!(app.get(&other, "/hosts/a/repos").await.0, 404);
+}
+
+#[tokio::test]
+async fn smartmontools_only_where_it_is_missing() {
+    let app = App::new("smartmontools").await;
+    app.fleet().await;
+    app.sql("DELETE FROM jobs;").await;
+    send(&app, json!({})).await;
+    assert_eq!(act(&app, "disk_tools").await.0, 400);
+    send(&app, json!({"smart": {"disks": [], "tool_missing": true}})).await;
+    let reader = app
+        .group(json!({"hosts": "write", "patches": "read"}), &[1])
+        .await;
+    let reader = app.user("lecteur", "custom", &[reader]).await;
+    let b = json!({"action": "disk_tools"});
+    let r = app
+        .call(Some(&reader), "POST", "/hosts/a/actions", b.clone())
+        .await;
+    assert_eq!(r.0, 403);
+    let bulk = json!({"action": "disk_tools", "host_ids": ["a", "b"]});
+    let r = app
+        .call(Some(&app.admin), "POST", "/hosts/bulk", bulk)
+        .await
+        .1;
+    assert_eq!(r["created"].as_array().unwrap().len(), 1, "{r}");
+    let jobs = poll(&app).await;
+    assert!(matches!(jobs[0].kind, JobKind::DiskTools));
+    finish(
+        &app,
+        jobs[0].id,
+        json!({"outcome": "success", "output": "", "applied": ["smartmontools"], "failed": [], "reboot_required": false}),
+    )
+    .await;
+    // L'outil est là : plus rien à installer.
+    send(
+        &app,
+        json!({"smart": {"disks": [{"device": "/dev/sda", "passed": true}]}}),
+    )
+    .await;
+    assert_eq!(act(&app, "disk_tools").await.0, 400);
+}
+
+#[tokio::test]
+async fn flaw_lists_have_a_limit() {
+    let app = App::new("conservation").await;
+    app.fleet().await;
+    let put = |b: Value| app.call(Some(&app.admin), "PUT", "/integrations/cve", b);
+    let days =
+        || async { app.get(&app.admin, "/integrations").await.1["cve"]["keep_days"].clone() };
+    assert_eq!(days().await, 7);
+    assert_eq!(put(json!({"enabled": true, "keep_days": 0})).await.0, 400);
+    assert_eq!(put(json!({"enabled": true, "keep_days": 91})).await.0, 400);
+    assert_eq!(put(json!({"enabled": true, "keep_days": 3})).await.0, 204);
+    assert_eq!(days().await, 3);
+    // Arrêter puis relancer garde la durée choisie.
+    assert_eq!(put(json!({"enabled": false})).await.0, 204);
+    assert_eq!(put(json!({"enabled": true})).await.0, 204);
+    assert_eq!(days().await, 3);
 }

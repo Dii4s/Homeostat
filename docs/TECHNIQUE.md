@@ -407,6 +407,7 @@ Types de jobs (`JobKind`, sérialisé avec `"type"`) :
  "blocked":["prerelease","major"],"autoremove":false}
 {"type":"containers","only":["app-web-1"],"exclusions":["docker:postgres*"],"cleanup":false}
 {"type":"check","checks":[{"type":"service","name":"nginx"},{"type":"port","port":443},{"type":"web","url":"https://localhost/"}]}
+{"type":"disk_tools"}
 ```
 
 * `scope` : `all` | `security`
@@ -434,7 +435,7 @@ En 0.3.10 : `Inventory.self_update` et le job `agent{version, file, sha256}`, en
 En 0.3.13 : `Inventory.hardware` (processeur, cœurs, threads, mémoire).
 En 0.3.14 : `Inventory.repos` (dépôts apt), `Inventory.smart` (disques physiques), `Inventory.hooks` (l'agent sait lancer
 des scripts et vérifier des services ; `false` : il refuse les scripts), `AvailableUpdate.repo` et `source_package`, les
-champs `before` et `after` du job `upgrade`, et le job `check`. Un agent plus ancien ne reçoit ni scripts ni `check`.
+champs `before` et `after` du job `upgrade`, et les jobs `check` et `disk_tools`. Un agent plus ancien ne reçoit ni scripts ni ces deux jobs.
 
 **Journal en direct** (0.2.0) : pendant un patch, une réparation ou la reprise d'un patch, l'agent
 envoie chaque seconde ce qui a changé. `text` remplace la fin du journal à partir de l'octet `at` ;
@@ -897,7 +898,9 @@ redémarrer. Il porte sur tout le parc.
 Relevé au plus toutes les 6 heures (agent ≥ 0.3.14), dans l'onglet **Système**. Rien n'est relevé dans un conteneur ni sur un disque
 virtuel.
 
-* **Debian** : `smartctl`, du paquet `smartmontools`, à installer sur les machines physiques. Un disque en veille n'est pas réveillé.
+* **Debian** : `smartctl`, du paquet `smartmontools`, présent dans les dépôts de Debian. S'il manque sur une machine physique, un bouton
+  l'installe : panneau *Santé des disques*, ou action groupée de la page **Hosts** (job `disk_tools`). Homeostat ne l'installe
+  jamais de lui-même. Un disque en veille n'est pas réveillé.
 * **Windows** : `Get-PhysicalDisk` et ses compteurs de fiabilité, sans rien installer.
 
 | Verdict | Quand |
@@ -961,6 +964,9 @@ noms des machines ni leurs paquets ne sortent.
 * **Windows** : bulletins du MSRC des 4 derniers mois, par numéro de KB. Rien pour winget.
 * **Accès sortant du serveur** : `osv-vulnerabilities.storage.googleapis.com`, `raw.githubusercontent.com`, `api.msrc.microsoft.com`, en HTTPS.
 * Une liste inchangée n'est pas reprise. Après un échec, nouvel essai 2 heures plus tard ; les listes précédentes restent en service.
+* **Conservation** : 7 jours au plus, réglable de 1 à 90 (`keep_days`). Chaque téléchargement remplace la liste précédente. Une liste
+  qui n'a pas été renouvelée dans ce délai est effacée, avec les failles qu'elle montrait : serveur sans accès sortant, version de
+  Debian qui n'est plus dans le parc, vieux bulletin Windows.
 * *Désactiver* efface les listes et arrête les téléchargements.
 
 ### GitHub
@@ -1161,7 +1167,7 @@ Droits : rubrique et niveau (5.5), « L » lecture, « M » modification, sur le
 | GET | `/hosts/{id}/repos` (dépôts apt et leur état) | tâches L |
 | GET/PUT/DELETE | `/hooks/{group\|host}/{id}` `{before, after, checks[]}` | admin |
 | GET | `/hosts/{id}/packages?search&source` · `/hosts/{id}/updates` · `/hosts/{id}/containers` | hosts · tâches · conteneurs L |
-| POST | `/hosts/{id}/actions` `{action: scan\|upgrade\|containers\|reboot\|repair\|agent\|check, scope?, reboot?, only?[], apply?, from_job?}` | tâches ou conteneurs M |
+| POST | `/hosts/{id}/actions` `{action: scan\|upgrade\|containers\|reboot\|repair\|agent\|check\|disk_tools, scope?, reboot?, only?[], apply?, from_job?}` | tâches ou conteneurs M |
 | GET/POST/DELETE | `/hosts/{id}/bans` / `{pattern, note?}` / `/hosts/{id}/bans/{ban_id}` | planification M (lecture : tâches, conteneurs ou planification L) |
 | GET/POST | `/groups` `{name, description, color?}` · PUT/DELETE `/groups/{id}` (`color` : `gray`, `blue`, `green`, `orange`, `red`, `violet` ou vide ; absente : inchangée) | hosts L · M (création et suppression : tout le parc) |
 | GET | `/policies` · GET/PUT/DELETE `/policies/{global\|group\|host}/{id}` | planification L · M |
@@ -1185,7 +1191,7 @@ Droits : rubrique et niveau (5.5), « L » lecture, « M » modification, sur le
 | GET/PUT/POST | `/version` · `/version` `{automatic}` (admin) · `/version/check` | connecté |
 | PUT | `/integrations/github` `{enabled?, token?}` · POST `/integrations/github/test` · POST `/integrations/github/check` | admin |
 | POST | `/integrations/github/projects` `{repo, packages, prereleases}` · PUT/DELETE `…/projects/{id}` · POST `…/projects/{id}/ignore` `{tag}` | admin |
-| PUT | `/integrations/cve` `{enabled}` · POST `/integrations/cve/check` | admin |
+| PUT | `/integrations/cve` `{enabled, keep_days?}` · POST `/integrations/cve/check` | admin |
 | POST | `/integrations/portainer/test` `{url, key, fingerprint?, id?}` → version, environnements, ou empreinte à accepter | admin |
 | POST | `/integrations/portainer` `{name, url, key, fingerprint?, host_id, env_id}` · PUT/DELETE `…/{id}` · POST `…/{id}/enable` `{enabled}` | admin |
 | GET | `/hosts/{id}/portainer` (stacks et conteneurs) | conteneurs L |
@@ -1336,7 +1342,7 @@ aussitôt (`database is locked`). `clippy.toml` interdit `begin()`. Au-delà de 
 | `cves` | listes de failles téléchargées : système, paquet ou KB, version corrigée, note, exploitée |
 | `host_bans` | bannissements par host : motif, note, auteur, date |
 | `policies` | politiques (`scope` = global/group/host, `scope_id`), dont `blocked` (catégories bannies) et `autoremove` |
-| `jobs` | file + historique : type (`scan`, `upgrade`, `containers`, `reboot`, `repair`, `agent`, `check`), paramètres JSON, déclencheur, statut, horodatages, échéance `not_after`, sortie, erreur, MAJ appliquées, paquets supprimés, étapes horodatées (`steps`) ; pour Portainer, avancement du redéploiement |
+| `jobs` | file + historique : type (`scan`, `upgrade`, `containers`, `reboot`, `repair`, `agent`, `check`, `disk_tools`), paramètres JSON, déclencheur, statut, horodatages, échéance `not_after`, sortie, erreur, MAJ appliquées, paquets supprimés, étapes horodatées (`steps`) ; pour Portainer, avancement du redéploiement |
 | `alerts` | alertes ouvertes et résolues : host, type, gravité, message, job, dates, auteur de la résolution |
 | `fleet_daily` | un relevé par jour : hosts, MAJ en attente, dont sécurité (courbe du dashboard) |
 | `audit_log` | piste d'audit |
