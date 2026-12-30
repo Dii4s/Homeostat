@@ -63,6 +63,7 @@ pub async fn list(State(st): State<Shared>, u: CurrentUser) -> ApiResult<Json<Va
     Ok(Json(json!({
         "github": github::describe(&st, u.access.admin).await?,
         "portainer": if u.access.admin { portainer::describe(&st).await? } else { vec![] },
+        "cve": crate::cve::describe(&st).await?,
         "zabbix": {
             "enabled": crate::monitoring::enabled(&st).await?,
             "url": format!("{}/api/monitoring", st.cfg.web_url()),

@@ -20,6 +20,9 @@ pub struct AgentConfig {
     /// Ignore la vérification du nom dans le certificat serveur (la chaîne vers la CA
     /// épinglée reste vérifiée). Utile si le serveur est joint par une IP non prévue.
     pub relaxed_hostname_check: bool,
+    /// Accepter les scripts que le serveur demande de lancer avant et après un patch.
+    /// `false` : un patch qui en comporte est refusé.
+    pub scripts: bool,
 }
 
 impl Default for AgentConfig {
@@ -31,6 +34,7 @@ impl Default for AgentConfig {
             scan_interval_minutes: 60,
             log_level: "info".into(),
             relaxed_hostname_check: true,
+            scripts: true,
         }
     }
 }

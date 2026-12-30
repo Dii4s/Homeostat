@@ -66,6 +66,41 @@ pub fn problems(h: &HostRow) -> Vec<Problem> {
             since: h.last_patch_at.clone(),
         });
     }
+    if h.check_failed() {
+        let id = h.last_check_id.unwrap_or_default();
+        v.push(Problem {
+            kind: "check_failed",
+            critical: true,
+            key: id.to_string(),
+            message: format!(
+                "Vérification #{id} en échec : {}",
+                h.last_check_error.as_deref().unwrap_or("voir le journal")
+            ),
+            job_id: h.last_check_id,
+            since: h.last_check_at.clone(),
+        });
+    }
+    if let Some(b) = h.bad_disks() {
+        v.push(Problem {
+            kind: "disk_failing",
+            critical: b.critical,
+            key: b.key,
+            message: b.message,
+            job_id: None,
+            since: None,
+        });
+    }
+    if let Some((s, message)) = h.support.as_ref().and_then(|s| Some((s, s.warning()?))) {
+        v.push(Problem {
+            kind: "support",
+            critical: false,
+            // La fin passée est une autre occurrence que son approche.
+            key: format!("{} {}", s.state, s.end),
+            message,
+            job_id: None,
+            since: None,
+        });
+    }
     if let Some(e) = &h.update_error {
         v.push(Problem {
             kind: "updates_unavailable",
@@ -269,6 +304,7 @@ pub async fn check_fleet(st: &AppState) -> sqlx::Result<()> {
         .await?;
     }
     drop(one);
+    crate::support::notify(st, &hosts).await?;
     if hosts.iter().any(|h| h.last_inventory_at.is_some()) {
         sqlx::query(
             "INSERT OR REPLACE INTO fleet_daily (day, hosts, pending, security) VALUES (?,?,?,?)",

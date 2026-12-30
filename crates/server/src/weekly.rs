@@ -144,6 +144,20 @@ fn summary(hosts: &[HostRow], done: &Done) -> (Level, Vec<String>) {
     add("Disque presque plein", Level::Warning, &|h| {
         !h.disk_alerts.is_empty()
     });
+    add("Disque en mauvais état", Level::Critical, &|h| {
+        h.bad_disks().is_some()
+    });
+    add("Services qui ne répondent pas", Level::Critical, &|h| {
+        h.check_failed()
+    });
+    add(
+        "Failles activement exploitées à corriger",
+        Level::Critical,
+        &|h| h.exploited_updates > 0,
+    );
+    add("Fin de support proche ou passée", Level::Warning, &|h| {
+        h.support.as_ref().is_some_and(|s| s.warning().is_some())
+    });
     add(
         "Mises à jour de sécurité en attente",
         Level::Warning,

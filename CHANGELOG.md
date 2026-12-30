@@ -7,16 +7,24 @@ CI rejects a version that is missing from either file.
 
 ## Unreleased
 
+- **Update sources**: for each Debian machine, the list of its apt repositories, with the file that declares them and whether they answer. Each update shows the repository it comes from. Homeostat changes nothing on the machine.
+- **Vulnerabilities fixed (CVE)**: each update shows the vulnerabilities it fixes, their severity, and whether attackers already exploit them. For Debian and Windows Update.
+- **Scripts before and after a patch**, per machine or per group, reserved to administrators. If the script before fails, the patch is cancelled.
+- **Check after a patch**, optional: service running, port open or web page answering. An alert opens if something does not come back. **Check** button to run it by hand.
+- **End of support** of Debian and Windows: date on the machine's page, alert 90 days before.
+- **Disk health** (SMART): condition, temperature, wear and bad sectors, with an alert. On physical Debian machines, install `smartmontools`.
 - **Homepage widget**: four counters in number of machines (security, updates, to reboot, problems) and the clickable list of machines needing action. The block to paste is in **Integrations → Homepage**.
 - **Maintenance mode**: button on a machine's page, to turn its alerts off for 1 h, 4 h, until tomorrow or 7 days. Scheduled patches keep running; anything not fixed by the end is reported.
 - **Weekly summary**: one message a week with the patches done, the failures and the machines needing action. Tick it in a notification, in the settings.
 - **CSV export**: **Export** button on the Hosts page, for the machines shown.
 - **README**: what to install beforehand (`curl`, `sudo`…), for the server and the machines.
 
-**Upgrading**: the server is enough, 0.3.13 agents have nothing to receive.
+**Upgrading**: the server first, then the agents.
 
+- **Agents**: "Update the agent" to get the repositories, Debian vulnerabilities, scripts, checks and disk health. Older agents keep working without them; a patch with scripts is refused for them.
+- **Outgoing access from the server**: vulnerability lists are downloaded once a day from `osv-vulnerabilities.storage.googleapis.com`, `raw.githubusercontent.com` and `api.msrc.microsoft.com`. Nothing about your machines is sent. To stop it: **Integrations → Vulnerabilities (CVE)**.
 - **Zabbix template**: import it again only if you want it to stay quiet during maintenance too, after updating the server.
-- **Database**: one automatic migration at startup (one column added to the hosts), no data touched. To go back to 0.3.13 afterwards, restore a backup made before the update.
+- **Database**: two automatic migrations at startup (columns added to the hosts and the updates, two tables), no data touched. To go back to 0.3.13 afterwards, restore a backup made before the update.
 
 ## 0.3.13
 

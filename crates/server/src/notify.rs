@@ -32,7 +32,9 @@ pub fn job_finished(
     applied: usize,
     error: Option<&str>,
 ) {
-    let text = if success {
+    let text = if success && kind == "check" {
+        format!("✅ Homeostat — {host} : job #{job_id} ({kind}) réussi, tout répond.")
+    } else if success {
         format!("✅ Homeostat — {host} : job #{job_id} ({kind}) réussi, {applied} mise(s) à jour appliquée(s).")
     } else {
         format!(
@@ -45,6 +47,7 @@ pub fn job_finished(
         "reboot" => "redémarrage",
         "containers" => "mise à jour des conteneurs",
         "agent" => "mise à jour de l'agent",
+        "check" => "vérification des services",
         _ => "patch",
     };
     let body = json!({
@@ -97,6 +100,8 @@ fn describe(event: &str) -> (&'static str, Level, &'static str) {
         "host.offline" => ("presence", Level::Warning, "hors ligne"),
         "host.online" => ("presence", Level::Good, "de nouveau en ligne"),
         "host.disk_low" => ("disk", Level::Warning, "disque presque plein"),
+        "host.disk_failing" => ("disk", Level::Critical, "disque en mauvais état"),
+        "host.support" => ("support", Level::Warning, "fin de support du système"),
         "host.reboot_timeout" => ("reboot", Level::Critical, "redémarrage non confirmé"),
         "host.reboot_failed_units" => ("reboot", Level::Warning, "services en échec"),
         "host.rebooted" => ("reboot", Level::Good, "revenue après redémarrage"),

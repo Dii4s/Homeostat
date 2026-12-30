@@ -7,16 +7,24 @@ en haut. La CI refuse une version absente de l'un des deux.
 
 ## À venir
 
+- **Sources des mises à jour** : pour chaque machine Debian, la liste de ses dépôts apt, avec le fichier qui les déclare et s'ils répondent. Chaque mise à jour indique le dépôt d'où elle vient. Homeostat ne change rien sur la machine.
+- **Failles corrigées (CVE)** : chaque mise à jour montre les failles qu'elle corrige, leur gravité, et si elles sont déjà exploitées par des attaquants. Pour Debian et Windows Update.
+- **Scripts avant et après un patch**, par machine ou par groupe, réservés aux administrateurs. Si le script d'avant échoue, le patch est annulé.
+- **Vérification après un patch**, facultative : service démarré, port ouvert ou page web qui répond. Une alerte s'ouvre si quelque chose ne revient pas. Bouton **Vérifier** pour la lancer à la main.
+- **Fin de support** de Debian et de Windows : date sur la page de la machine, alerte 90 jours avant.
+- **Santé des disques** (SMART) : état, température, usure et secteurs défectueux, avec une alerte. Sur les machines Debian physiques, installer `smartmontools`.
 - **Widget Homepage** : quatre compteurs en nombre de machines (sécurité, mises à jour, à redémarrer, problèmes) et la liste des machines à traiter, cliquable. Le bloc à coller est dans **Intégrations → Homepage**.
 - **Mode maintenance** : bouton sur la page d'une machine, pour couper ses alertes pendant 1 h, 4 h, jusqu'au lendemain ou 7 jours. Les patchs planifiés continuent ; ce qui n'est pas réglé à la fin est signalé.
 - **Résumé hebdomadaire** : un message par semaine avec les patchs faits, les échecs et les machines à traiter. À cocher dans une notification, dans les paramètres.
 - **Export CSV** : bouton **Exporter** sur la page Hosts, pour les machines affichées.
 - **README** : ce qu'il faut installer avant (`curl`, `sudo`…), pour le serveur et les machines.
 
-**Mise à niveau** : le serveur suffit, les agents 0.3.13 n'ont rien à recevoir.
+**Mise à niveau** : le serveur d'abord, puis les agents.
 
+- **Agents** : « Mettre à jour l'agent » pour avoir les dépôts, les failles Debian, les scripts, les vérifications et la santé des disques. Les agents plus anciens continuent de marcher sans ; un patch avec scripts leur est refusé.
+- **Accès sortant du serveur** : les listes de failles sont téléchargées une fois par jour depuis `osv-vulnerabilities.storage.googleapis.com`, `raw.githubusercontent.com` et `api.msrc.microsoft.com`. Rien de votre parc n'est envoyé. Pour l'arrêter : **Intégrations → Failles (CVE)**.
 - **Modèle Zabbix** : à réimporter seulement pour qu'il se taise aussi pendant une maintenance, après la mise à jour du serveur.
-- **Base de données** : une migration automatique au démarrage (une colonne ajoutée aux hosts), aucune donnée touchée. Pour revenir ensuite à la 0.3.13, il faut restaurer une sauvegarde faite avant.
+- **Base de données** : deux migrations automatiques au démarrage (colonnes ajoutées aux hosts et aux mises à jour, deux tables), aucune donnée touchée. Pour revenir ensuite à la 0.3.13, il faut restaurer une sauvegarde faite avant.
 
 ## 0.3.13
 

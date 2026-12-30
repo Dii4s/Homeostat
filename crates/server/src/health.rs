@@ -336,6 +336,7 @@ pub async fn check_reboot(
     let Some(r) = record_return(&st.db, host_id, inv, Utc::now()).await? else {
         return Ok(());
     };
+    crate::hooks::check_after(st, host_id).await?;
     db::audit(
         &st.db,
         "system",

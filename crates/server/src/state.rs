@@ -39,6 +39,8 @@ pub struct AppState {
     /// Un relevé de Portainer à la fois, et réveil de la tâche qui lance ses jobs.
     pub portainer_lock: tokio::sync::Mutex<()>,
     pub portainer_wake: Notify,
+    /// Un téléchargement des listes de failles à la fois.
+    pub cve_lock: Arc<tokio::sync::Mutex<()>>,
     pub started_at: chrono::DateTime<chrono::Utc>,
     /// Anti-bruteforce (connexion, enrôlement).
     pub guards: crate::security::Guards,
@@ -91,6 +93,7 @@ impl AppState {
             language: Default::default(),
             portainer_lock: Default::default(),
             portainer_wake: Notify::new(),
+            cve_lock: Default::default(),
             started_at: chrono::Utc::now(),
             guards,
             proxies,

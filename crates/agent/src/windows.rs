@@ -2,7 +2,7 @@
 
 use crate::config::Paths;
 use crate::live;
-use crate::sysinfo::{run, run_live};
+use crate::sysinfo::{run, run_live, Output};
 use crate::winget_parse::parse_upgrade_table;
 use crate::Collected;
 use anyhow::{bail, Context, Result};
@@ -16,6 +16,7 @@ use winreg::RegKey;
 
 const WU_SCAN: &str = include_str!("scripts/wu_scan.ps1");
 const WU_INSTALL: &str = include_str!("scripts/wu_install.ps1");
+const PHYSICAL_DISKS: &str = include_str!("scripts/physical_disks.ps1");
 const JSON_MARK: &str = "##PW_JSON##";
 
 fn powershell() -> String {
@@ -23,14 +24,14 @@ fn powershell() -> String {
     format!(r"{root}\System32\WindowsPowerShell\v1.0\powershell.exe")
 }
 
-/// Exécute un script PowerShell embarqué ; `params` est exposé dans `$PW`.
-async fn run_ps(
+/// Écrit un script PowerShell dans le dossier de l'agent et l'exécute.
+pub async fn run_file(
     paths: &Paths,
     name: &str,
-    script: &str,
-    params: &serde_json::Value,
+    body: &str,
+    envs: &[(&str, &str)],
     timeout: Duration,
-) -> Result<(String, serde_json::Value)> {
+) -> Result<Output> {
     let dir = paths.tmp();
     std::fs::create_dir_all(&dir)?;
     // Nom imprévisible + création exclusive : un fichier déposé à l'avance ne peut pas
@@ -40,11 +41,6 @@ async fn run_ps(
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let file = dir.join(format!("{name}-{}-{nonce:x}.ps1", std::process::id()));
-    let body = format!(
-        "$PW = ConvertFrom-Json @'\n{}\n'@\n{}",
-        serde_json::to_string(params)?,
-        script
-    );
     // BOM UTF-8 : indispensable pour que Windows PowerShell 5.1 lise les accents.
     let mut bytes = vec![0xEF, 0xBB, 0xBF];
     bytes.extend_from_slice(body.as_bytes());
@@ -67,12 +63,28 @@ async fn run_ps(
             "-File",
             &f,
         ],
-        &[],
+        envs,
         timeout,
     )
     .await;
     let _ = std::fs::remove_file(&file);
-    let out = out?;
+    out
+}
+
+/// Exécute un script PowerShell embarqué ; `params` est exposé dans `$PW`.
+async fn run_ps(
+    paths: &Paths,
+    name: &str,
+    script: &str,
+    params: &serde_json::Value,
+    timeout: Duration,
+) -> Result<(String, serde_json::Value)> {
+    let body = format!(
+        "$PW = ConvertFrom-Json @'\n{}\n'@\n{}",
+        serde_json::to_string(params)?,
+        script
+    );
+    let out = run_file(paths, name, &body, &[], timeout).await?;
     let mut log = String::new();
     let mut json = None;
     for l in out.stdout.lines() {
@@ -298,6 +310,7 @@ async fn wu_scan(paths: &Paths) -> Result<(Vec<AvailableUpdate>, bool)> {
             origin: None,
             category: Some(u.category).filter(|c| !c.is_empty()),
             held: false,
+            ..Default::default()
         })
         .collect();
     Ok((ups, s.reboot_required))
@@ -361,6 +374,7 @@ async fn winget_scan() -> Result<Vec<AvailableUpdate>> {
             origin: Some(r.source).filter(|s| !s.is_empty()),
             category: None,
             held: false,
+            ..Default::default()
         })
         .collect())
 }
@@ -401,6 +415,7 @@ pub async fn collect(paths: &Paths) -> Result<Collected> {
         hardware: hardware().await,
         boot_time: boot.as_ref().and_then(|b| b.boot_time()),
         failed_units: boot.map(|b| b.failed).unwrap_or_default(),
+        repos: None,
     })
 }
 
@@ -720,4 +735,31 @@ pub async fn schedule_reboot(log: &mut String) -> Result<()> {
         bail!("shutdown.exe a échoué (code {})", out.code);
     }
     Ok(())
+}
+
+pub async fn physical_disks(paths: &Paths) -> Result<Vec<serde_json::Value>> {
+    let (_, j) = run_ps(
+        paths,
+        "physical_disks",
+        PHYSICAL_DISKS,
+        &serde_json::json!({}),
+        Duration::from_secs(120),
+    )
+    .await?;
+    Ok(j["disks"].as_array().cloned().unwrap_or_default())
+}
+
+/// Service démarré ? Sinon, pourquoi.
+pub fn service_running(name: &str) -> Result<(), String> {
+    use windows_service::service::{ServiceAccess, ServiceState};
+    use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
+    let m = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
+        .map_err(|e| e.to_string())?;
+    let s = m
+        .open_service(name, ServiceAccess::QUERY_STATUS)
+        .map_err(|_| "service introuvable".to_string())?;
+    match s.query_status().map_err(|e| e.to_string())?.current_state {
+        ServiceState::Running => Ok(()),
+        s => Err(format!("service non démarré ({s:?})")),
+    }
 }

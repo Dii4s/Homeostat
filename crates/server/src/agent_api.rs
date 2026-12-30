@@ -324,8 +324,8 @@ fn needs_renewal(st: &Shared, host: &AgentHost) -> bool {
     }
 }
 
-#[derive(serde::Deserialize)]
-struct PollQuery {
+#[derive(Default, serde::Deserialize)]
+pub(crate) struct PollQuery {
     wait: Option<u64>,
     /// Jobs que l'agent a reçus et pas terminés (`3,7`). Absent avant l'agent 0.3.2.
     jobs: Option<String>,
@@ -336,7 +336,7 @@ async fn hello(_host: AgentHost) -> StatusCode {
     StatusCode::NO_CONTENT
 }
 
-async fn poll(
+pub(crate) async fn poll(
     State(st): State<Shared>,
     host: AgentHost,
     Query(q): Query<PollQuery>,
@@ -372,7 +372,7 @@ async fn poll(
                 let kind = match serde_json::from_str(&params) {
                     // Fichier et empreinte du moment : le serveur a pu être mis à jour depuis.
                     Ok(JobKind::Agent { .. }) => crate::scripts::agent_job(&st, &host.id).await,
-                    Ok(kind) => Ok(kind),
+                    Ok(kind) => crate::hooks::complete(&st.db, &host.id, kind).await,
                     Err(e) => Err(ApiError::bad(format!("paramètres invalides: {e}"))),
                 };
                 match kind {
@@ -395,14 +395,7 @@ async fn poll(
                             not_after: not_after.as_deref().and_then(db::parse),
                         });
                     }
-                    Err(e) => {
-                        sqlx::query("UPDATE jobs SET status = 'failed', finished_at = ?, error = ? WHERE id = ?")
-                            .bind(db::now())
-                            .bind(e.1)
-                            .bind(id)
-                            .execute(&st.db)
-                            .await?;
-                    }
+                    Err(e) => policy::refuse(&st, &host.id, &host.name, id, &e.1).await?,
                 }
             }
             return Ok(Json(PollResponse {
@@ -446,7 +439,11 @@ pub(crate) async fn inventory(
         crate::containers::notify_issue(&st, &host.id, &host.name, d).await?;
     }
     crate::policy::refresh_banned(&st.db, &host.id, host.group_id).await?;
+    crate::cve::refresh(&st.db, Some(&host.id)).await?;
     crate::health::check_disks(&st, &host.id, &host.name, &inv.disks).await?;
+    if let Some(s) = &inv.smart {
+        crate::smart::check(&st, &host.id, &host.name, s).await?;
+    }
     crate::health::check_reboot(&st, &host.id, &host.name, &inv).await?;
     crate::alerts::check_host(&st, &host.id).await;
     tracing::info!(
@@ -482,7 +479,8 @@ pub async fn save_inventory(
         "UPDATE hosts SET hostname = ?, os_name = ?, os_version = ?, kernel = ?, arch = ?, ip_addresses = ?,
          agent_version = ?, self_update = ?, reboot_required = ?, warnings = ?, last_inventory_at = ?,
          disks = CASE WHEN ? = '[]' THEN disks ELSE ? END,
-         hardware = COALESCE(?, hardware), boot_time = COALESCE(?, boot_time), failed_units = ? WHERE id = ?",
+         hardware = COALESCE(?, hardware), boot_time = COALESCE(?, boot_time), failed_units = ?, hooks = ?, smart = ?,
+         repos = CASE WHEN ? THEN repos ELSE ? END WHERE id = ?",
     )
     .bind(&inv.hostname)
     .bind(&inv.os_info.name)
@@ -500,6 +498,11 @@ pub async fn save_inventory(
     .bind(inv.hardware.as_ref().map(|h| serde_json::to_string(h).unwrap()))
     .bind(inv.boot_time.map(db::fmt))
     .bind(serde_json::to_string(&inv.failed_units).unwrap())
+    .bind(inv.hooks)
+    .bind(inv.smart.as_ref().map(|s| serde_json::to_string(s).unwrap()))
+    // Dépôts non interrogés cette fois : l'état de chacun est celui du dernier rafraîchissement.
+    .bind(!inv.refreshed && inv.repos.is_some())
+    .bind(inv.repos.as_ref().map(|r| serde_json::to_string(r).unwrap()))
     .bind(host_id)
     .execute(&mut *tx)
     .await?;
@@ -548,7 +551,7 @@ pub async fn save_inventory(
         .await?;
     for chunk in inv.updates.chunks(500) {
         let mut qb = QueryBuilder::new(
-            "INSERT INTO updates (host_id, update_id, name, current_version, new_version, source, security, kb, severity, origin, category, held) ",
+            "INSERT INTO updates (host_id, update_id, name, current_version, new_version, source, security, kb, severity, origin, category, held, repo, source_package, source_current, source_new) ",
         );
         qb.push_values(chunk, |mut b, u| {
             b.push_bind(host_id)
@@ -562,7 +565,11 @@ pub async fn save_inventory(
                 .push_bind(&u.severity)
                 .push_bind(&u.origin)
                 .push_bind(&u.category)
-                .push_bind(u.held as i64);
+                .push_bind(u.held as i64)
+                .push_bind(&u.repo)
+                .push_bind(u.source_package.as_ref().map(|s| &s.name))
+                .push_bind(u.source_package.as_ref().map(|s| &s.current))
+                .push_bind(u.source_package.as_ref().map(|s| &s.new));
         });
         qb.build().execute(&mut *tx).await?;
     }
@@ -664,6 +671,9 @@ pub(crate) async fn job_result(
     crate::containers::reject(&st.db, &host.id, &res.rejected).await?;
     if res.rebooting {
         crate::health::watch_reboot(&st.db, &host.id, id, Utc::now()).await?;
+    } else if kind == "upgrade" && !res.applied.is_empty() {
+        // Avec un redémarrage, la vérification attend le retour de la machine.
+        crate::hooks::check_after(&st, &host.id).await?;
     }
     crate::live::flush(&st).await?;
     policy::settle_followers(&st).await?;
@@ -767,6 +777,9 @@ mod tests {
             boot_time: None,
             failed_units: vec![],
             docker: None,
+            repos: None,
+            hooks: Some(true),
+            smart: None,
         }
     }
 
@@ -783,6 +796,7 @@ mod tests {
             origin: None,
             category: None,
             held: false,
+            ..Default::default()
         }
     }
 

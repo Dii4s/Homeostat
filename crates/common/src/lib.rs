@@ -3,6 +3,7 @@
 //! Toute évolution incompatible du protocole doit incrémenter [`PROTOCOL_VERSION`].
 
 pub mod docker;
+pub mod smart;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -117,10 +118,11 @@ pub struct Hardware {
     pub memory_available_bytes: u64,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum PackageSource {
     /// Paquet dpkg/apt (Debian).
+    #[default]
     Apt,
     /// Application lue dans le registre « Uninstall » (Windows).
     Registry,
@@ -163,7 +165,16 @@ pub struct InstalledPackage {
     pub origin: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Paquet source d'une MAJ Debian : c'est lui, et ses versions, que désignent les avis de
+/// sécurité.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SourcePackage {
+    pub name: String,
+    pub current: String,
+    pub new: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AvailableUpdate {
     /// Identifiant stable : nom du paquet apt, UpdateID WU, Id winget.
     pub id: String,
@@ -188,6 +199,27 @@ pub struct AvailableUpdate {
     /// Paquet retenu sur la machine (`apt-mark hold`) : affiché, jamais installé.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub held: bool,
+    /// Dépôt apt d'où vient la MAJ : `http://deb.debian.org/debian trixie` (agents ≥ 0.3.14).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_package: Option<SourcePackage>,
+}
+
+/// Dépôt apt configuré sur la machine. Rien n'y est modifié, il est seulement montré.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RepoSource {
+    /// Sans compte ni mot de passe.
+    pub url: String,
+    pub suite: String,
+    pub components: Vec<String>,
+    /// Nom que se donne le dépôt (`Debian`, `Docker`…).
+    pub origin: Option<String>,
+    /// Fichier où il est déclaré.
+    pub file: Option<String>,
+    /// Pourquoi il n'a pas répondu au dernier rafraîchissement.
+    pub error: Option<String>,
 }
 
 /// Espace d'un système de fichiers surveillé (`/`, `/boot`, `/var` ; disques locaux Windows).
@@ -247,6 +279,16 @@ pub struct Inventory {
     /// désactivée, ou agent antérieur à 0.3.0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub docker: Option<DockerReport>,
+    /// Dépôts apt de la machine. Absent sous Windows, et d'un agent antérieur à 0.3.14.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repos: Option<Vec<RepoSource>>,
+    /// L'agent sait vérifier un service et lancer les scripts d'un patch. `false` : scripts
+    /// refusés par la configuration de la machine. Absent : agent antérieur à 0.3.14.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hooks: Option<bool>,
+    /// Santé des disques physiques. Absent d'une machine virtuelle ou d'un conteneur.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smart: Option<smart::SmartReport>,
 }
 
 // ---------------------------------------------------------------------------
@@ -438,6 +480,12 @@ pub enum JobKind {
         /// (`apt-get autoremove`, dont les anciens noyaux).
         #[serde(default)]
         autoremove: bool,
+        /// Scripts lancés avant et après le patch (agents qui annoncent `hooks`). Le serveur
+        /// les ajoute au moment de remettre le job.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        before: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        after: String,
     },
     /// Redémarre l'hôte.
     Reboot,
@@ -473,6 +521,30 @@ pub enum JobKind {
         #[serde(default)]
         sha256: String,
     },
+    /// Vérifie que les services attendus tournent (agents qui annoncent `hooks`).
+    Check { checks: Vec<ServiceCheck> },
+}
+
+/// Ce qui doit répondre après un patch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ServiceCheck {
+    /// Service systemd ou Windows démarré.
+    Service { name: String },
+    /// Port TCP ouvert sur la machine.
+    Port { port: u16 },
+    /// Page web qui répond sans erreur, demandée depuis la machine.
+    Web { url: String },
+}
+
+impl std::fmt::Display for ServiceCheck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ServiceCheck::Service { name } => write!(f, "service {name}"),
+            ServiceCheck::Port { port } => write!(f, "port {port}"),
+            ServiceCheck::Web { url } => write!(f, "page {url}"),
+        }
+    }
 }
 
 impl JobKind {
@@ -484,6 +556,7 @@ impl JobKind {
             JobKind::Repair { .. } => "repair",
             JobKind::Containers { .. } => "containers",
             JobKind::Agent { .. } => "agent",
+            JobKind::Check { .. } => "check",
         }
     }
 }
@@ -858,6 +931,7 @@ mod tests {
             origin: None,
             category: None,
             held: false,
+            ..Default::default()
         }
     }
 
@@ -997,6 +1071,8 @@ mod tests {
             only: vec![],
             blocked: vec![BlockCategory::Prerelease],
             autoremove: false,
+            before: String::new(),
+            after: String::new(),
         };
         let s = serde_json::to_string(&j).unwrap();
         assert!(s.contains("\"type\":\"upgrade\""));

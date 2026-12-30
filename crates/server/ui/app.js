@@ -174,7 +174,7 @@ const jobPill = (s, progress) => {
   const [c, i, l] = JOB_STATUS[s] || ['', '', s];
   return pill(c, i, l);
 };
-const KIND = { scan: T('Scan'), upgrade: T('Patch'), reboot: T('Redémarrage'), repair: T('Réparation'), containers: T('Conteneurs'), agent: T('Mise à jour de l\'agent') };
+const KIND = { scan: T('Scan'), upgrade: T('Patch'), reboot: T('Redémarrage'), repair: T('Réparation'), containers: T('Conteneurs'), agent: T('Mise à jour de l\'agent'), check: T('Vérification') };
 const TRIGGER = { manual: T('Manuel'), instant: T('Automatique'), schedule: T('Planifié'), system: T('Système') };
 const MODE = { manual: T('Manuel'), instant: T('Automatique'), scheduled: T('Planifié') };
 const SOURCE = { apt: 'APT', windows_update: T('Windows Update'), winget: 'winget', registry: T('Registre') };
@@ -745,7 +745,7 @@ function exportHosts(hosts) {
     [T('Groupe'), (h) => h.group_name], [T('État'), (h) => (STATE[h.state] || [])[2]], [T('Système'), (h) => h.os_name || osFamily(h.os)], [T('Version'), (h) => h.os_version], [T('Architecture'), (h) => h.arch],
     [T('Processeur'), (h) => hw(h).cpu], [T('Cœurs'), (h) => hw(h).cores], [T('Threads'), (h) => hw(h).threads], [T('Mémoire (Gio)'), (h) => gib(hw(h).memory_bytes)],
     [T('Mises à jour'), patches((h) => h.pending_updates)], [T('Dont sécurité'), patches((h) => h.security_updates)], [T('Conteneurs à mettre à jour'), (h) => (canOn(h, 'containers', 'read') ? h.pending_containers : '')],
-    [T('Redémarrage requis'), (h) => yes(h.reboot_required)], [T('Agent'), (h) => h.agent_version], [T('Dernier inventaire'), (h) => at(h.last_inventory_at)], [T('Dernier contact'), (h) => at(h.last_seen)], [T('Notes'), (h) => h.notes]];
+    [T('Redémarrage requis'), (h) => yes(h.reboot_required)], [T('Fin de support'), (h) => (h.support ? day(h.support.end) : '')], [T('Agent'), (h) => h.agent_version], [T('Dernier inventaire'), (h) => at(h.last_inventory_at)], [T('Dernier contact'), (h) => at(h.last_seen)], [T('Notes'), (h) => h.notes]];
   // Excel lit « ; » là où la virgule sert aux décimales. L'apostrophe empêche un texte d'être pris pour une formule.
   const sep = I18N.code === 'en' ? ',' : ';';
   const cell = (v) => `"${String(v ?? '').replace(/^[=+\-@\t\r]/, "'$&").replaceAll('"', '""')}"`;
@@ -1009,7 +1009,7 @@ function addHostModal(onDone) {
   };
 }
 
-const fmtBytes = (b) => (b >= 10 * 2 ** 30 ? T`${Math.round(b / 2 ** 30)} Gio` : b >= 2 ** 30 ? T`${decimal(b / 2 ** 30)} Gio` : T`${Math.round(b / 2 ** 20)} Mio`);
+const fmtBytes = (b) => (b >= 2 ** 40 ? T`${decimal(b / 2 ** 40)} Tio` : b >= 10 * 2 ** 30 ? T`${Math.round(b / 2 ** 30)} Gio` : b >= 2 ** 30 ? T`${decimal(b / 2 ** 30)} Gio` : T`${Math.round(b / 2 ** 20)} Mio`);
 // Processeur et mémoire, relevés à chaque inventaire par un agent 0.3.13.
 function hardwareRows(h) {
   const hw = JSON.parse(h.hardware || 'null');
@@ -1052,6 +1052,31 @@ function diskPanel(h) {
   }).join('') : T('<p class="muted">Pas encore relevé.</p>')}</section>`;
 }
 
+const day = (d) => new Date(`${d}T12:00:00`).toLocaleDateString(I18N.locale);
+function supportText(s) {
+  const paid = s.paid_until ? T` Correctifs payants (ESU) possibles jusqu'au ${day(s.paid_until)}.` : '';
+  if (s.state === 'ended') return T`${esc(s.name)} n'a plus de correctifs de sécurité depuis le ${day(s.end)}.` + paid;
+  if (s.state === 'soon') return T`${esc(s.name)} n'aura plus de correctifs de sécurité après le ${day(s.end)}.` + paid;
+  return s.state === 'lts' ? T`jusqu'au ${day(s.end)}, par l'équipe LTS` : T`jusqu'au ${day(s.end)}`;
+}
+const badDisks = (h) => ((h.disk_health || {}).disks || []).filter((d) => ['worn', 'failing'].includes(d.state));
+const diskName = (d) => (d.model ? `${d.device} (${d.model})` : d.device);
+const DISK_STATE = { ok: ['ok', 'circle-check', T('Bon état')], worn: ['warn', 'triangle-alert', T('À surveiller')], failing: ['err', 'circle-x', T('En panne')], unknown: ['', '', T('État inconnu')] };
+const DISK_KIND = { hdd: T('disque dur'), ssd: 'SSD', nvme: 'NVMe' };
+function healthPanel(h) {
+  const r = h.disk_health;
+  if (!r || (!r.disks.length && !r.tool_missing)) return '';
+  const line = (d) => [DISK_KIND[d.kind], d.size_bytes && fmtBytes(d.size_bytes), d.temperature != null && `${d.temperature} °C`, d.hours != null && T`${plural(Math.floor(d.hours / 24), 'jour')} de marche`, d.wear != null && T`usé à ${d.wear} %`].filter(Boolean).join(', ');
+  return T`<section class="panel"><h2>Santé des disques</h2>${r.disks.map((d) => `<div class="disk"><p style="margin:0"><span><b>${esc(d.device)}</b> ${esc(d.model)}</span>${pill(...DISK_STATE[d.state])}</p>
+      <div class="small muted">${line(d)}</div>${d.why.length ? `<div class="small">${d.why.map(esc).join(', ')}</div>` : ''}</div>`).join('')}
+    ${r.tool_missing ? T('<p class="small muted" style="margin:0">Pour lire l\'état des disques, installez <code>smartmontools</code> sur la machine.</p>') : r.checked_at ? T`<p class="small muted" style="margin:6px 0 0">Relevé ${ago(r.checked_at)}</p>` : ''}</section>`;
+}
+function checkText(h) {
+  if (!h.has_checks) return T('aucun service à vérifier');
+  if (!h.last_check_id) return T('pas encore faite');
+  return `<a href="#/jobs/${h.last_check_id}">${h.last_check_status === 'failed' ? T('en échec') : T('tout répond')}</a>, ${ago(h.last_check_at)}`;
+}
+
 const failedUnits = (h) => JSON.parse(h.failed_units || '[]');
 function ignoredUnits(h) {
   const v = JSON.parse(h.ignored_units || '[]');
@@ -1074,6 +1099,11 @@ function hostProblems(h, late) {
   const v = [];
   if (h.status === 'pending') v.push(todo(false, T('<b class="strong">Agent pas encore enrôlé</b>'), T('Lancez la commande d\'installation sur la machine.')));
   if (h.last_patch_status === 'failed') v.push(todo(true, T`<a class="lk" href="#/jobs/${h.last_patch_id}">Dernier patch en échec</a>`, esc(h.last_patch_error || T('Voir le journal')), ago(h.last_patch_at)));
+  if (h.has_checks && h.last_check_status === 'failed') v.push(todo(true, T`<a class="lk" href="#/jobs/${h.last_check_id}">Vérification des services en échec</a>`, esc(h.last_check_error || T('Voir le journal')), ago(h.last_check_at)));
+  const bad = badDisks(h);
+  if (bad.length) v.push(todo(bad.some((d) => d.state === 'failing'), T('<b class="strong">Disque en mauvais état</b>'), bad.map((d) => T`${esc(diskName(d))} : ${esc(d.why.join(', '))}`).join('<br>')));
+  if (h.exploited_updates) v.push(todo(true, T('<b class="strong">Faille activement exploitée</b>'), T`${plural(h.exploited_updates, 'mise à jour en attente corrige', 'mises à jour en attente corrigent')} une faille déjà utilisée par des attaquants.`));
+  if (h.support && ['soon', 'ended'].includes(h.support.state)) v.push(todo(false, h.support.state === 'ended' ? T('<b class="strong">Système plus maintenu</b>') : T('<b class="strong">Fin de support proche</b>'), supportText(h.support)));
   if (h.reboot_late) v.push(todo(true, T('<b class="strong">Redémarrage non confirmé</b>'), `${h.state === 'offline' ? T('La machine n\'est pas revenue') : T('La machine répond, mais n\'a pas redémarré')}${h.reboot_job_id ? T` (<a href="#/jobs/${esc(h.reboot_job_id)}">patch #${esc(h.reboot_job_id)}</a>)` : ''}`, ago(h.reboot_pending_since)));
   if (h.update_error) v.push(todo(true, T('<b class="strong">Liste des mises à jour non rafraîchie</b>'), T`${esc(h.update_error)}<br>La dernière liste connue reste affichée.`, ago(h.update_error_since)));
   if (late && h.state !== 'offline') v.push(todo(false, T('<b class="strong">Inventaire en retard</b>'), T`Dernier inventaire reçu ${ago(h.last_inventory_at)}, plus que ce que prévoit la politique : mises à jour, redémarrage requis et durée de marche affichés peuvent être dépassés.${canOn(h, 'patches') || canOn(h, 'containers') ? T(' <button class="link" data-scan>Scanner maintenant</button>') : ''}`));
@@ -1102,6 +1132,79 @@ function bindIgnore(root, done) {
   }));
 }
 
+// Failles corrigées par une mise à jour, la plus grave en tête.
+function cvePill(u, i) {
+  const l = u.cves || [];
+  if (!l.length) return '';
+  const top = Math.max(...l.map((c) => c.score ?? 0)), used = l.some((c) => c.exploited);
+  return `<button class="pill small as-btn ${used || top >= 9 ? 'err' : top >= 7 ? 'warn' : ''}" data-cves="${i}">${plural(l.length, 'faille')}${used ? T(', exploitée') : ''}</button>`;
+}
+function cveModal(u, os) {
+  const url = os === 'windows' ? 'https://msrc.microsoft.com/update-guide/vulnerability/' : 'https://security-tracker.debian.org/tracker/';
+  const grade = (n) => (n == null ? '<span class="muted">—</span>' : pill(n >= 9 ? 'err' : n >= 7 ? 'warn' : '', '', decimal(n)));
+  modal(T`Failles corrigées par ${u.name}`, T`<div class="table-wrap"><table><thead><tr><th>Faille</th><th>Gravité</th><th></th></tr></thead><tbody>${u.cves.map((c) => `<tr>
+      <td><a class="mono" href="${url}${esc(c.id)}" target="_blank" rel="noopener noreferrer">${esc(c.id)}</a></td><td>${grade(c.score)}</td>
+      <td>${c.exploited ? pill('err', 'triangle-alert', T('Exploitée')) : ''}</td></tr>`).join('')}</tbody></table></div>
+    <p class="small muted" style="margin:10px 0 0">Gravité : note CVSS sur 10. « Exploitée » : la CISA a constaté des attaques.</p>`, { foot: T('<button class="btn primary" data-close>Fermer</button>') });
+}
+function reposPanel(h, repos) {
+  if (h.os !== 'debian') return '';
+  if (!repos) return h.agent_old ? T('<section class="panel"><h2>Sources des mises à jour</h2><p class="muted" style="margin:0">Affichées après la mise à jour de l\'agent.</p></section>') : '';
+  const ko = repos.filter((r) => r.error).length;
+  return T`<section class="panel flush"><div class="panel-head"><h2>Sources des mises à jour (${repos.length})</h2>${ko ? pill('err', 'circle-x', T`${ko} en erreur`) : repos.length ? pill('ok', 'circle-check', T('Toutes répondent')) : ''}</div>
+    ${repos.length ? T`<div class="table-wrap"><table><thead><tr><th>Dépôt</th><th>État</th><th>Contenu</th></tr></thead><tbody>${repos.map((r) => `<tr>
+      <td><span class="mono">${esc(r.url)}</span><div class="small muted">${[esc(r.origin || ''), r.file ? `<span class="mono">${esc(r.file)}</span>` : ''].filter(Boolean).join(', ')}</div></td>
+      <td>${r.error ? `${pill('err', 'circle-x', T('Ne répond pas'))}<div class="small muted">${esc(r.error)}</div>` : pill('ok', 'circle-check', T('Répond'))}</td>
+      <td class="mono small">${esc([r.suite, ...(r.components || [])].join(' '))}</td></tr>`).join('')}</tbody></table></div>`
+      : T('<div class="empty">Aucun dépôt configuré sur cette machine.</div>')}</section>`;
+}
+
+// ---------------------------------------------------------------------------
+// Scripts d'un patch et services à vérifier (groupe ou host, administrateurs)
+// ---------------------------------------------------------------------------
+const CHECK = { service: [T('Service démarré'), 'name', 'nginx'], port: [T('Port ouvert'), 'port', '443'], web: [T('Page web qui répond'), 'url', 'https://localhost/'] };
+function checkRow(c) {
+  const [, key, ex] = CHECK[c.type];
+  return T`<div class="check-row"><select aria-label="Type de vérification">${Object.entries(CHECK).map(([k, [l]]) => `<option value="${k}" ${k === c.type ? 'selected' : ''}>${l}</option>`).join('')}</select>
+    <input aria-label="Service, port ou adresse" value="${esc(c[key] ?? '')}" placeholder="${ex}" maxlength="1024"><button type="button" class="icon-btn" data-rm title="Retirer" aria-label="Retirer">${ico('x', 's')}</button></div>`;
+}
+async function hooksEditor(el, scope, id, h, after) {
+  const { own, group } = await api('GET', `/hooks/${scope}/${id}`);
+  if (!el.isConnected) return;
+  const from = own ? null : group && group.hooks, v = own || from || { before: '', after: '', checks: [] };
+  const shell = !h ? T('Bash sous Linux, PowerShell sous Windows') : h.os === 'windows' ? 'PowerShell' : 'Bash';
+  const note = scope === 'group' ? T('S\'appliquent à toutes les machines du groupe, sauf à celles qui ont leurs propres réglages.')
+    : own && group ? T('Réglages <b>propres</b> à ce host : ceux du groupe ne s\'appliquent pas.')
+      : own ? '' : from ? T`Hérités du groupe <b>${esc(group.name)}</b>. Enregistrer crée des réglages propres à ce host.` : T('Rien de réglé : le patch se déroule normalement.');
+  const old = h && h.hooks == null ? T('<div class="alert warn">L\'agent de cette machine est trop ancien : mettez-le à jour, sinon un patch avec scripts sera refusé.</div>')
+    : h && h.hooks === false ? T('<div class="alert warn">Cette machine refuse les scripts (<code>scripts = false</code> dans agent.toml). Un patch avec scripts échouera ; les vérifications fonctionnent.</div>') : '';
+  el.innerHTML = T`${old}${note && `<div class="alert">${note}</div>`}<form id="hk">
+      <label>Script avant le patch<textarea name="before" class="mono" spellcheck="false" maxlength="65536" placeholder="docker stop app">${esc(v.before)}</textarea><span class="small muted hint">S'il échoue, le patch est annulé.</span></label>
+      <label>Script après le patch<textarea name="after" class="mono" spellcheck="false" maxlength="65536" placeholder="docker start app">${esc(v.after)}</textarea><span class="small muted hint">Lancé même si le patch échoue, avant un éventuel redémarrage. <code>HOMEOSTAT_RESULT</code> vaut success, failed ou cancelled.</span></label>
+      <p class="small muted" style="margin:-4px 0 16px">${shell}, avec tous les droits sur la machine, 30 minutes au plus.</p>
+      <h3 style="margin:0 0 4px">Vérifier après le patch</h3><p class="small muted" style="margin:0 0 10px">Facultatif. Une alerte s'ouvre si quelque chose ne répond pas dans les 2 minutes ; après un redémarrage, la vérification attend le retour de la machine.</p>
+      <div id="hk-checks">${v.checks.map(checkRow).join('')}</div>
+      <button type="button" class="btn small" id="hk-add">${ico('plus', 's')}Ajouter une vérification</button>
+      <div class="actions" style="margin-top:18px"><button class="btn primary" type="submit">Enregistrer</button>${own ? `<button type="button" class="btn" id="hk-reset">${group ? T('Revenir aux réglages du groupe') : T('Tout retirer')}</button>` : ''}</div></form>`;
+  const f = $('#hk', el), list = $('#hk-checks', el);
+  $('#hk-add', el).onclick = () => { list.insertAdjacentHTML('beforeend', checkRow({ type: 'service' })); $('.check-row:last-child input', list).focus(); };
+  list.onclick = (e) => { if (e.target.closest('[data-rm]')) e.target.closest('.check-row').remove(); };
+  list.onchange = (e) => { if (e.target.tagName === 'SELECT') { const i = $('input', e.target.parentNode); i.value = ''; i.placeholder = CHECK[e.target.value][2]; i.focus(); } };
+  f.onsubmit = async (e) => {
+    e.preventDefault();
+    const checks = $$('.check-row', list).map((row) => {
+      const type = $('select', row).value, x = $('input', row).value.trim();
+      return x && { type, [CHECK[type][1]]: type === 'port' ? (/^\d{1,5}$/.test(x) && +x < 65536 ? +x : 0) : x };
+    }).filter(Boolean);
+    await run(() => api('PUT', `/hooks/${scope}/${id}`, { before: f.before.value, after: f.after.value, checks }), T('Scripts et vérifications enregistrés'));
+    after();
+  };
+  if ($('#hk-reset', el)) $('#hk-reset', el).onclick = async () => {
+    if (!(await confirmBox(T('Retirer ces réglages'), T('Les scripts et vérifications enregistrés ici seront effacés.')))) return;
+    await run(() => api('DELETE', `/hooks/${scope}/${id}`), T('Réglages retirés')); after();
+  };
+}
+
 const REBOOT = { never: T('jamais'), if_required: T('si nécessaire'), always: T('toujours') };
 const POLICY_FROM = { host: T('Politique propre à ce host'), group: T('Politique du groupe'), global: T('Politique globale') };
 function nextPatchPanel(h, p, source, next) {
@@ -1116,7 +1219,7 @@ function nextPatchPanel(h, p, source, next) {
 
 async function pageHost(id) {
   await loadGroups();
-  const TABS = ['updates', 'containers', 'system', 'network', 'packages', 'jobs', 'policy'];
+  const TABS = ['updates', 'containers', 'system', 'network', 'packages', 'jobs', 'policy', 'hooks'];
   let tab = sessionStorage.getItem('hostTab');
   if (!TABS.includes(tab)) tab = 'updates';
   let policyHtml = '', policyNow = null;
@@ -1126,7 +1229,7 @@ async function pageHost(id) {
     if (S.route !== `#/hosts/${id}`) return;
     policyNow = policy;
     const seen = { updates: canOn(h, 'patches', 'read'), containers: h.os === 'debian' && canOn(h, 'containers', 'read'), system: true, network: true, packages: true,
-      jobs: canOn(h, 'patches', 'read') || canOn(h, 'containers', 'read'), policy: canOn(h, 'policies', 'read') };
+      jobs: canOn(h, 'patches', 'read') || canOn(h, 'containers', 'read'), policy: canOn(h, 'policies', 'read'), hooks: isAdmin() };
     if (!seen[tab]) tab = TABS.find((t) => seen[t]);
     policyHtml = nextPatchPanel(h, policy, policy_source, next_run);
     const ips = JSON.parse(h.ip_addresses || '[]');
@@ -1144,14 +1247,14 @@ async function pageHost(id) {
           ${h.reboot_required ? pill('warn', 'rotate-cw', T('Redémarrage requis')) : ''}
           ${h.agent_old ? pill('', 'circle-arrow-up', T('Agent ancien'), agentOldWhy(h)) : ''}
           ${h.last_patch_status === 'failed' ? pill('err', 'circle-x', T('Dernier patch en échec')) : ''}${h.maintenance_until ? pill('accent', 'wrench', T`Maintenance jusqu'au ${fmtDate(h.maintenance_until)}`, T('Alertes coupées')) : ''}</div></div>
-        <div class="actions">${active && (patch || canOn(h, 'containers')) ? btn('scan', 'refresh-cw', T('Scanner')) : ''}${patch && active ? `${btn('reboot', 'rotate-cw', T('Redémarrer'))}${h.os === 'debian' ? btn('repair', 'wrench', T('Réparer'), '', T('Aperçu puis réparation d\'un système de paquets cassé')) : ''}${h.agent_old ? btn('agent', 'circle-arrow-up', T('Mettre à jour l\'agent')) : ''}` : ''}
+        <div class="actions">${active && (patch || canOn(h, 'containers')) ? btn('scan', 'refresh-cw', T('Scanner')) : ''}${patch && active ? `${h.has_checks ? btn('check', 'circle-check', T('Vérifier'), '', T('Vérifie les services réglés dans l\'onglet Scripts')) : ''}${btn('reboot', 'rotate-cw', T('Redémarrer'))}${h.os === 'debian' ? btn('repair', 'wrench', T('Réparer'), '', T('Aperçu puis réparation d\'un système de paquets cassé')) : ''}${h.agent_old ? btn('agent', 'circle-arrow-up', T('Mettre à jour l\'agent')) : ''}` : ''}
           ${active && canOn(h, 'alerts') ? `<button class="btn" id="maint">${ico('bell', 's')}${h.maintenance_until ? T('Finir la maintenance') : T('Maintenance')}</button>` : ''}
           ${manage ? T`<button class="btn" id="regen">${ico('key-round', 's')}${active ? T('Réenrôler') : T('Commande d\'installation')}</button><button class="btn danger" id="del">${ico('trash-2', 's')}Supprimer</button>` : ''}
           ${patch && active ? btn('upgrade', 'play', T('Patcher'), 'primary') : ''}</div></div>
       <dl class="panel strip facts"><div><dt>Système</dt><dd>${h.os_name ? esc(h.os_name) : T`${osFamily(h.os)}, inventaire non reçu`}</dd></div><div><dt>En marche depuis</dt><dd>${h.state === 'offline' ? T('hors ligne') : uptime(h.boot_time)}</dd></div>
         <div><dt>Adresse IP</dt><dd>${esc(ips.find((x) => !x.includes(':')) || ips[0] || '—')}</dd></div><div><dt>Groupe</dt><dd>${h.group_id ? `<a href="#/groups/${h.group_id}">${groupTag(h.group_name, h.group_color)}</a>` : T('aucun')}</dd></div><div><dt>Dernier contact</dt><dd>${ago(h.last_seen)}</dd></div></dl>
       ${hostProblems(h, inventory_late)}${releaseNotes(releases)}
-      <div class="tabs">${tabBtn('updates', 'package', T('Mises à jour'), h.pending_updates)}${tabBtn('containers', 'container', T('Conteneurs'), (h.docker && !h.docker_issue) || h.container_count ? h.container_count : '')}${tabBtn('system', 'cpu', T('Système'))}${tabBtn('network', 'network', T('Réseau'))}${tabBtn('packages', 'hard-drive', T('Applications'), h.package_count)}${tabBtn('jobs', 'history', T('Tâches'))}${tabBtn('policy', 'calendar-clock', T('Politique'))}</div>
+      <div class="tabs">${tabBtn('updates', 'package', T('Mises à jour'), h.pending_updates)}${tabBtn('containers', 'container', T('Conteneurs'), (h.docker && !h.docker_issue) || h.container_count ? h.container_count : '')}${tabBtn('system', 'cpu', T('Système'))}${tabBtn('network', 'network', T('Réseau'))}${tabBtn('packages', 'hard-drive', T('Applications'), h.package_count)}${tabBtn('jobs', 'history', T('Tâches'))}${tabBtn('policy', 'calendar-clock', T('Politique'))}${tabBtn('hooks', 'scroll-text', T('Scripts'))}</div>
       <div id="tab" data-tab="${tab}">${kept}</div>`;
     $('.tabs').scrollLeft = scroll;
     $$('.tabs button').forEach((b) => {
@@ -1194,8 +1297,10 @@ async function pageHost(id) {
           ${hardwareRows(h)}
           <dt>Démarrée le</dt><dd>${fmtDate(h.boot_time)}</dd><dt>Dernier redémarrage</dt><dd>${rebootCheck(h)}</dd>
           <dt>Dernier inventaire</dt><dd>${fmtDate(h.last_inventory_at)}</dd>
+          ${h.support ? T`<dt>Correctifs de sécurité</dt><dd>${supportText(h.support)}</dd>` : ''}
+          ${canOn(h, 'patches', 'read') && (h.has_checks || isAdmin()) ? T`<dt>Vérification</dt><dd>${checkText(h)}</dd>` : ''}
           <dt>Agent</dt><dd>${esc(h.agent_version || '—')}${h.cert_expires_at ? T`, certificat valable jusqu'au ${new Date(h.cert_expires_at).toLocaleDateString(I18N.locale)}` : ''}</dd></dl></section>
-        <div class="stack">${diskPanel(h)}${ignoredUnits(h)}<section class="panel"><h2>Classement</h2>
+        <div class="stack">${diskPanel(h)}${healthPanel(h)}${ignoredUnits(h)}<section class="panel"><h2>Classement</h2>
           <label>Groupe${canOn(h, 'hosts') ? `<select id="grp">${groupChoices(h.group_id)}</select>` : `<span class="muted">${groupTag(h.group_name || T('aucun'), h.group_color)}</span>`}</label>
           <label style="margin:0">Notes<textarea id="notes" ${canOn(h, 'hosts') ? '' : 'disabled'}>${esc(h.notes)}</textarea></label></section></div></div>`;
       if ($('#grp')) $('#grp').onchange = (e) => run(() => api('PATCH', `/hosts/${id}`, { group_id: e.target.value ? +e.target.value : null }), T('Groupe mis à jour')).then(render);
@@ -1208,7 +1313,7 @@ async function pageHost(id) {
         <dt>Adresses IP</dt><dd class="mono">${ips.map(esc).join('<br>') || '—'}</dd><dt>Dernier contact</dt><dd>${ago(h.last_seen)}, le ${fmtDate(h.last_seen)}</dd>
         <dt>Enrôlé le</dt><dd>${fmtDate(h.enrolled_at)}</dd><dt>Joint le serveur par</dt><dd class="mono">${esc(h.via || '—')}</dd></dl></section>`;
     } else if (tab === 'updates') {
-      const [ups, bans] = await Promise.all([api('GET', `/hosts/${id}/updates`), api('GET', `/hosts/${id}/bans`)]);
+      const [ups, bans, repos] = await Promise.all([api('GET', `/hosts/${id}/updates`), api('GET', `/hosts/${id}/bans`), h.os === 'debian' ? api('GET', `/hosts/${id}/repos`) : null]);
       const op = canOn(h, 'patches'), rule = canOn(h, 'policies');
       const banId = (u) => (u.source === 'windows_update' && u.kb ? u.kb.split(',')[0].trim() : u.id);
       const banOf = (u) => bans.find((b) => [u.id, u.name, ...(u.kb || '').split(',').map((k) => k.trim())].some((x) => x && x.toLowerCase() === b.pattern.toLowerCase()));
@@ -1219,15 +1324,15 @@ async function pageHost(id) {
         ${ups.length ? T`<section class="panel flush">${op ? T('<div class="panel-head" style="margin-bottom:10px"><span class="small muted">Cochez pour n\'installer qu\'une partie</span><button class="btn small" id="inst-sel" disabled>Installer la sélection</button></div>') : ''}
         <div class="table-wrap"><table><thead><tr>${op ? T('<th class="check"><input type="checkbox" id="u-all" aria-label="Tout sélectionner"></th>') : ''}
         <th>${apt ? T('Paquet') : T('Mise à jour')}</th><th>Installée</th><th>Disponible</th><th></th>${rule ? '<th></th>' : ''}</tr></thead><tbody>
-        ${ups.map((u) => { const own = banOf(u); return `<tr class="${u.banned ? 'banned' : ''}">${op ? `<td class="check">${u.banned ? '' : T`<input type="checkbox" class="u-sel" value="${esc(u.id)}" aria-label="Sélectionner ${esc(u.name)}">`}</td>` : ''}
-          <td><b>${esc(u.name)}</b> ${cats(u)}<div class="small muted">${u.held ? T('<code>apt-mark unhold</code> sur la machine pour le libérer')
-            : u.banned ? esc(u.banned) : [apt ? '' : SOURCE[u.source] || esc(u.source), esc(u.kb || ''), esc(u.origin || '')].filter(Boolean).join(', ')}</div></td>
+        ${ups.map((u, n) => { const own = banOf(u); return `<tr class="${u.banned ? 'banned' : ''}">${op ? `<td class="check">${u.banned ? '' : T`<input type="checkbox" class="u-sel" value="${esc(u.id)}" aria-label="Sélectionner ${esc(u.name)}">`}</td>` : ''}
+          <td><b>${esc(u.name)}</b> ${cvePill(u, n)} ${cats(u)}<div class="small muted">${u.held ? T('<code>apt-mark unhold</code> sur la machine pour le libérer')
+            : u.banned ? esc(u.banned) : [apt ? '' : SOURCE[u.source] || esc(u.source), esc(u.kb || ''), esc(u.repo || u.origin || '')].filter(Boolean).join(', ')}</div></td>
           <td class="mono ver muted">${esc(u.current_version || '')}</td><td class="mono ver">${esc(u.new_version || '')}</td>
           <td>${u.held ? pill('', 'lock', T('Retenu sur la machine')) : u.banned ? pill('', 'ban', T('Banni')) : u.security ? pill('err', 'shield-alert', T`Sécurité${u.severity && u.source !== 'apt' ? `, ${esc(u.severity)}` : ''}`) : ''}</td>
           ${rule ? `<td class="num">${u.held ? '' : own ? T`<button class="btn small" data-unban="${own.id}">Autoriser</button>`
             : u.banned ? '' : T`<button class="btn small" data-ban="${esc(banId(u))}" data-name="${esc(u.name)}">Bannir</button>`}</td>` : ''}</tr>`; }).join('')}
         </tbody></table></div></section>` : `<div class="panel empty">${h.last_inventory_at ? T('Aucune mise à jour en attente') : T('Inventaire pas encore reçu')}</div>`}
-        <section class="panel"><h2>Bannis sur ce host</h2>
+        ${reposPanel(h, repos)}<section class="panel"><h2>Bannis sur ce host</h2>
           <p class="small muted" style="margin-top:-6px">Nom ou identifiant de paquet, ou numéro de KB ; <code>*</code> à la fin pour un préfixe. S'ajoute à ce que la politique interdit déjà.</p>
           ${bans.length ? T`<table><thead><tr><th>Motif</th><th>Note</th><th>Par</th>${rule ? '<th></th>' : ''}</tr></thead><tbody>
             ${bans.map((b) => `<tr><td class="mono">${esc(b.pattern)}</td><td>${esc(b.note)}</td><td class="muted">${esc(b.created_by)}, ${fmtDate(b.created_at)}</td>
@@ -1237,6 +1342,7 @@ async function pageHost(id) {
             <label>Note<input name="note" maxlength="300" placeholder="Raison, facultatif"></label>
             <button class="btn" type="submit">Bannir</button></form>` : ''}
         </section></div><div class="stack">${diskPanel(h)}${policyHtml}</div></div>`;
+      $$('[data-cves]', el).forEach((b) => (b.onclick = () => cveModal(ups[+b.dataset.cves], h.os)));
       const ban = async (pattern, note) => { await run(() => api('POST', `/hosts/${id}/bans`, { pattern, note }), T`« ${pattern} » banni sur ce host`); render(); };
       $$('[data-ban]', el).forEach((b) => (b.onclick = async () => {
         if (!(await confirmBox(T('Bannir la mise à jour'), T`Ne plus jamais installer <b>${esc(b.dataset.name)}</b> (<span class="mono">${esc(b.dataset.ban)}</span>) sur ce host ? Réversible à tout moment.`, false))) return;
@@ -1274,6 +1380,9 @@ async function pageHost(id) {
       const jobs = await api('GET', `/jobs?host=${id}&limit=100`);
       el.innerHTML = jobsTable(jobs, false);
       bindJobRows(el);
+    } else if (tab === 'hooks') {
+      el.innerHTML = T('<section class="panel"><h2>Scripts et vérifications</h2><div id="hooks"></div></section>');
+      await hooksEditor($('#hooks', el), 'host', id, h, render);
     } else if (tab === 'policy') {
       const own = await api('GET', `/policies/host/${id}`);
       el.innerHTML = `<div class="panel">${own ? T('<div class="alert">Politique <b>spécifique</b> à ce host (prioritaire sur le groupe et la politique globale).</div>')
@@ -1291,7 +1400,7 @@ async function pageHost(id) {
   await render();
   // Ne jamais effacer une sélection ou une saisie en cours.
   const busy = () => $('.u-sel:checked') || /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName || '');
-  autoRefresh(async () => { if (tab !== 'policy' && tab !== 'packages' && !busy()) await render(); }, 20000);
+  autoRefresh(async () => { if (tab !== 'policy' && tab !== 'hooks' && tab !== 'packages' && !busy()) await render(); }, 20000);
 }
 
 // ---------------------------------------------------------------------------
@@ -1483,7 +1592,7 @@ async function hostAction(h, act, after) {
   }
   if (act === 'reboot' && !(await confirmBox(T('Redémarrer'), T`Redémarrer <b>${esc(h.name)}</b> dans 60 secondes ?`))) return;
   const r = await run(() => api('POST', `/hosts/${h.id}/actions`, { action: act }));
-  toast(act === 'scan' ? T('Scan demandé') : T('Redémarrage demandé'), 'ok', [`#/jobs/${r.job_id}`, T('Voir la tâche')]);
+  toast(act === 'scan' ? T('Scan demandé') : act === 'check' ? T('Vérification demandée') : T('Redémarrage demandé'), 'ok', [`#/jobs/${r.job_id}`, T('Voir la tâche')]);
   after();
 }
 
@@ -1683,10 +1792,11 @@ async function pageGroup(id) {
     <div class="grid two">
       ${sees ? T`<div class="panel"><h2>Politique du groupe</h2>${own ? '' : T('<div class="alert">Le groupe hérite actuellement de la politique <b>globale</b>. Enregistrer crée une politique de groupe.</div>')}
         <div id="pol"></div></div>` : ''}
-      <div class="panel flush"><div class="panel-head"><h2>Membres (${hosts.length})</h2>${canOn(g, 'hosts') ? T`<button class="btn small" id="g-add">${ico('plus', 's')}Ajouter des hosts</button>` : ''}</div>${hosts.length ? `<table><tbody>${hosts.map((h) => `
+      <div class="stack"><div class="panel flush"><div class="panel-head"><h2>Membres (${hosts.length})</h2>${canOn(g, 'hosts') ? T`<button class="btn small" id="g-add">${ico('plus', 's')}Ajouter des hosts</button>` : ''}</div>${hosts.length ? `<table><tbody>${hosts.map((h) => `
         <tr class="clickable" data-href="#/hosts/${h.id}"><td>${hostLink(h.id, h.name)}</td><td class="muted">${osName(h)}</td><td>${statePill(h.state)}</td>
         <td class="num nowrap">${h.pending_updates ? T`${h.pending_updates} MAJ` : ''}</td></tr>`).join('')}</tbody></table>`
         : T('<div class="empty">Aucun membre.</div>')}</div>
+      ${isAdmin() ? T('<section class="panel"><h2>Scripts et vérifications</h2><div id="hooks"></div></section>') : ''}</div>
     </div>`;
   bindRows();
   if (sees) policyEditor($('#pol'), own || global, {
@@ -1695,6 +1805,7 @@ async function pageGroup(id) {
     reset: own ? () => api('DELETE', `/policies/group/${id}`) : null,
     after: route,
   });
+  if ($('#hooks')) hooksEditor($('#hooks'), 'group', id, null, route);
   if ($('#g-ct')) dockerOnly($('#g-ct'), hosts);
   if ($('#g-add')) $('#g-add').onclick = () => addMembersModal(g, route);
   if ($('#g-edit')) $('#g-edit').onclick = () => groupModal(g);
@@ -1824,7 +1935,7 @@ async function pageJobs() {
     <div class="page-head"><div><h1>Tâches</h1><div class="sub muted">Patchs, conteneurs, scans, redémarrages et réparations. En cours d'abord, puis du plus récent au plus ancien</div></div>
       <div class="actions">${refreshButton()}</div></div>
     <div class="toolbar">
-      <select id="j-kind" aria-label="Opération"><option value="">Toutes les opérations</option><option value="upgrade">Patchs</option><option value="scan">Scans</option><option value="reboot">Redémarrages</option><option value="repair">Réparations</option><option value="containers">Conteneurs</option></select>
+      <select id="j-kind" aria-label="Opération"><option value="">Toutes les opérations</option><option value="upgrade">Patchs</option><option value="scan">Scans</option><option value="reboot">Redémarrages</option><option value="repair">Réparations</option><option value="containers">Conteneurs</option><option value="check">Vérifications</option></select>
       <select id="j-status" aria-label="Résultat"><option value="">Tous les résultats</option>${Object.entries(JOB_STATUS).map(([k, [, , l]]) => `<option value="${k}">${l}</option>`).join('')}</select>
     </div><div id="j-list"></div>`;
   if (params.get('kind')) $('#j-kind').value = params.get('kind');
@@ -1951,6 +2062,7 @@ async function pageJob(id) {
     if (p.only && p.only.length) facts.push([T('Conteneurs'), `<span class="mono">${esc(p.only.join(', '))}</span>`]);
     facts.push([T('Ancienne image'), p.cleanup ? T('supprimée après réussite') : T('gardée sur la machine')]);
   }
+  if (j.kind === 'check') facts.push([T('Vérifié'), (p.checks || []).map((c) => `${CHECK[c.type][0]} : <span class="mono">${esc(c.name ?? c.port ?? c.url)}</span>`).join('<br>')]);
   if (j.kind === 'agent' && p.version) facts.push([T('Nouvelle version'), esc(p.version)]);
   if (j.after) facts.push([T('Attend'), T`<a href="#/jobs/${j.after.id}">l'essai sur ${esc(j.after.host)}</a>`]);
   if (j.kind === 'repair') facts.push([T('Mode'), p.apply ? T('Application') : T('Aperçu, aucune modification')]);
@@ -1970,7 +2082,7 @@ async function pageJob(id) {
     <div class="grid wide"><section class="panel flush"><div class="panel-head"><h2>Journal</h2><div class="actions"><span class="live hidden" id="live">En direct</span><button class="btn small" id="copy-log">${ico('copy', 's')}Copier</button></div></div>
         <pre class="log ${active ? 'running' : ''}" id="log" tabindex="0"></pre></section>
       <div class="stack"><section class="panel"><h2>Détails</h2><dl class="dl" style="grid-template-columns:110px minmax(0,1fr)">${facts.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('')}</dl></section>
-        ${list(j.kind === 'containers' ? T('Conteneurs mis à jour') : T('Mises à jour appliquées'), j.applied)}${list(j.kind === 'repair' && !p.apply ? T('Paquets à supprimer') : T('Paquets supprimés'), j.removed)}</div></div>`;
+        ${list(j.kind === 'containers' ? T('Conteneurs mis à jour') : j.kind === 'check' ? T('Services qui répondent') : T('Mises à jour appliquées'), j.applied)}${list(j.kind === 'repair' && !p.apply ? T('Paquets à supprimer') : T('Paquets supprimés'), j.removed)}</div></div>`;
   const log = logView($('#log'));
   let shown = j.output || '';
   const wait = $('#log').lastElementChild;
@@ -2296,7 +2408,7 @@ async function pageAccount() {
 // Notifications (table et API : contacts)
 // ---------------------------------------------------------------------------
 const TOPICS = [['patch_failed', T('Patch en échec'), T('système ou conteneurs')], ['patch_success', T('Patch réussi'), T('système ou conteneurs')], ['presence', T('Host hors ligne'), T('et retour en ligne')],
-  ['disk', T('Disque presque plein'), ''], ['reboot', T('Redémarrage'), T('confirmé ou machine pas revenue')], ['docker', T('Docker introuvable'), T('sur un host où il est attendu')], ['backup', T('Sauvegarde en échec'), T('configuration de ce serveur')],
+  ['disk', T('Disque presque plein'), T('ou en mauvais état')], ['support', T('Fin de support'), T('système bientôt ou déjà sans correctifs')], ['reboot', T('Redémarrage'), T('confirmé ou machine pas revenue')], ['docker', T('Docker introuvable'), T('sur un host où il est attendu')], ['backup', T('Sauvegarde en échec'), T('configuration de ce serveur')],
   ['release', T('Nouvelle version sur GitHub'), T('Homeostat et projets suivis dans Intégrations')], ['weekly', T('Résumé hebdomadaire'), T('patchs faits, échecs, machines à traiter')]];
 // Champ : [clé, libellé, type, exemple, aide]
 const SECRET = 'password';
@@ -2398,13 +2510,14 @@ async function contactsPanel(el) {
 // ---------------------------------------------------------------------------
 async function pageIntegrations() {
   main().innerHTML = T`<div class="page-head"><div><h1>Intégrations</h1><div class="sub muted">Services reliés à ce serveur.</div></div></div>
-    <div class="grid half"><div class="panel" id="github"></div><div class="panel" id="zabbix"></div></div><div class="panel" id="homepage"></div><div class="panel flush" id="portainer"></div><div id="gh-projects"></div>`;
+    <div class="grid half"><div class="panel" id="github"></div><div class="panel" id="zabbix"></div></div><div class="grid half"><div class="panel" id="cve"></div><div class="panel" id="homepage"></div></div><div class="panel flush" id="portainer"></div><div id="gh-projects"></div>`;
   const load = async () => {
     const d = await api('GET', '/integrations');
     if (!$('#github')) return;
     githubCard($('#github'), d.github, load);
     githubProjects($('#gh-projects'), d.github, load);
     zabbixCard($('#zabbix'), d.zabbix, load);
+    cveCard($('#cve'), d.cve, load);
     homepageCard($('#homepage'), d.homepage, load);
     portainerCard($('#portainer'), d.portainer, load);
   };
@@ -2507,6 +2620,19 @@ function githubProject(p, done) {
     m.close(); done(r);
   };
   if (p) $('#gp-del', m.root).onclick = async () => { await run(() => api('DELETE', `/integrations/github/projects/${p.id}`), T`${p.name} n'est plus suivi`); m.close(); done(null); };
+}
+
+function cveCard(el, c, again) {
+  const name = (p) => (p === 'windows' ? 'Windows' : `Debian ${p.split(':')[1]}`);
+  el.innerHTML = T`${integrationHead(T('Failles (CVE)'), c)}<p class="muted" style="margin:0 0 10px">Montre les failles corrigées par chaque mise à jour en attente. Les listes de Debian, de Microsoft et de la CISA sont téléchargées une fois par jour ; rien de votre parc n'est envoyé.</p>
+    <dl class="dl"><dt>Dernier contact</dt><dd>${c.running ? T('<span class="live">Téléchargement en cours</span>') : ago(c.last_ok)}</dd>
+      ${c.last_error ? T`<dt>Dernière erreur</dt><dd>${esc(c.last_error)} <span class="muted">${ago(c.error_at)}</span></dd>` : ''}
+      <dt>Listes</dt><dd>${c.lists.map((l) => T`${name(l.product)} : ${l.count.toLocaleString(I18N.locale)} failles`).join('<br>') || T('<span class="muted">aucune pour le moment</span>')}</dd></dl>
+    ${isAdmin() ? T`<div class="actions" style="margin-top:12px">${c.enabled ? T('<button class="btn" id="cve-now">Télécharger maintenant</button><button class="btn danger" id="cve-off">Désactiver</button>') : T('<button class="btn primary" id="cve-on">Activer</button>')}</div>` : ''}`;
+  const set = (enabled, msg) => run(() => api('PUT', '/integrations/cve', { enabled }), msg).then(again);
+  if ($('#cve-on', el)) $('#cve-on', el).onclick = () => set(true, T('Recherche des failles activée'));
+  if ($('#cve-off', el)) $('#cve-off', el).onclick = async () => { if (await confirmBox(T('Désactiver les failles'), T('Les listes téléchargées sont effacées et les failles ne sont plus affichées.'), false)) set(false, T('Recherche des failles désactivée')); };
+  if ($('#cve-now', el)) $('#cve-now', el).onclick = () => run(() => api('POST', '/integrations/cve/check'), T('Téléchargement lancé')).then(again);
 }
 
 function zabbixCard(el, z, again) {

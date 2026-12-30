@@ -26,12 +26,19 @@ pub struct Config {
 pub struct IntegrationsSection {
     /// À changer seulement pour passer par un relais ou pour des essais.
     pub github_api: String,
+    /// Listes publiques des failles : Debian (OSV), failles exploitées (CISA), Windows (MSRC).
+    pub osv_url: String,
+    pub kev_url: String,
+    pub msrc_url: String,
 }
 
 impl Default for IntegrationsSection {
     fn default() -> Self {
         Self {
             github_api: "https://api.github.com".into(),
+            osv_url: "https://osv-vulnerabilities.storage.googleapis.com".into(),
+            kev_url: "https://raw.githubusercontent.com/cisagov/kev-data/develop/known_exploited_vulnerabilities.json".into(),
+            msrc_url: "https://api.msrc.microsoft.com/cvrf/v3.0/cvrf".into(),
         }
     }
 }

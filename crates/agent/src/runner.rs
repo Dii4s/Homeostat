@@ -4,7 +4,7 @@ use crate::client::{http_status, Api, AGENT_VERSION};
 use crate::config::{write_private, AgentConfig, Paths};
 use crate::live::{self, Sent};
 use crate::servers::Servers;
-use crate::{collect, current_os, sysinfo, update, DockerCache};
+use crate::{collect, hooks, update, DockerCache};
 use anyhow::Result;
 use chrono::Utc;
 use homeostat_common::*;
@@ -32,6 +32,7 @@ pub struct Agent {
     /// Le serveur demande de suivre les conteneurs de cette machine.
     docker: AtomicBool,
     docker_cache: DockerCache,
+    smart: crate::smart::Cache,
     /// Dernière tentative de renouvellement (au plus une par heure).
     last_renewal: std::sync::Mutex<Option<std::time::Instant>>,
     /// Jobs reçus dont le résultat n'est pas encore envoyé.
@@ -107,6 +108,7 @@ impl Agent {
             scan_due: Default::default(),
             docker: AtomicBool::new(known.is_some_and(|s| s.docker)),
             docker_cache: Default::default(),
+            smart: Default::default(),
             last_renewal: std::sync::Mutex::new(None),
             jobs: Default::default(),
         }))
@@ -298,7 +300,10 @@ impl Agent {
     /// `force` : interroger les registres de conteneurs même si c'est récent.
     async fn scan_and_report(&self, refresh: bool, force: bool) -> Result<Inventory> {
         let _g = self.work.lock().await;
-        let mut inv = self.inventory(refresh).await?;
+        let mut inv = collect(&self.paths, refresh)
+            .await?
+            .into_inventory(refresh, self.cfg.scripts);
+        inv.smart = crate::smart::report(&self.paths, &self.smart, force).await;
         if self.docker.load(Ordering::Relaxed) {
             inv.docker = crate::docker_report(&self.docker_cache, force).await;
         }
@@ -310,31 +315,6 @@ impl Agent {
             "inventaire envoyé"
         );
         Ok(inv)
-    }
-
-    async fn inventory(&self, refresh: bool) -> Result<Inventory> {
-        let c = collect(&self.paths, refresh).await?;
-        Ok(Inventory {
-            hostname: sysinfo::hostname(),
-            os: current_os(),
-            os_info: c.os_info,
-            ip_addresses: sysinfo::ip_addresses(),
-            packages: c.packages,
-            updates: c.updates,
-            reboot_required: c.reboot_required,
-            agent_version: AGENT_VERSION.into(),
-            self_update: update::supported(),
-            collected_at: Utc::now(),
-            warnings: c.warnings,
-            update_error: c.update_error,
-            // Windows interroge toujours Windows Update : liste fraîche.
-            refreshed: refresh || cfg!(windows),
-            disks: c.disks,
-            hardware: c.hardware,
-            boot_time: c.boot_time,
-            failed_units: c.failed_units,
-            docker: None,
-        })
     }
 
     async fn send_result(&self, id: i64, res: &JobResult) {
@@ -420,6 +400,7 @@ impl Agent {
                 _ => None,
             },
             not_after: job.not_after.map(|t| t.to_rfc3339()),
+            after: None,
         };
         if let Err(e) = marker.save(&self.paths) {
             tracing::warn!("marqueur de job: {e:#}");
@@ -459,11 +440,11 @@ impl Agent {
                     ..empty_result()
                 }
             }
-            JobKind::Upgrade { scope, reboot, exclusions, sources, only, blocked, autoremove } => {
+            JobKind::Upgrade { scope, reboot, exclusions, sources, only, blocked, autoremove, before, after } => {
                 let _g = self.work.lock().await;
                 self.followed(
                     job.id,
-                    self.upgrade(job.id, *scope, *reboot, exclusions, sources, only, blocked, *autoremove, &mut log),
+                    self.upgrade(job.id, *scope, *reboot, exclusions, sources, only, blocked, *autoremove, (before, after), &mut log),
                 )
                 .await
             }
@@ -488,6 +469,20 @@ impl Agent {
                     }
                 })
                 .await
+            }
+            JobKind::Check { checks } => {
+                let _g = self.work.lock().await;
+                log.push_str("Vérification des services :\n");
+                let (good, bad) = self.followed(job.id, hooks::check_all(checks, &mut log)).await;
+                let error = (!bad.is_empty()).then(|| format!("ne répond pas : {}", bad.join(" ; ")));
+                JobResult {
+                    outcome: if error.is_none() { JobOutcome::Success } else { JobOutcome::Failed },
+                    output: log.clone(),
+                    applied: good,
+                    failed: bad,
+                    error,
+                    ..empty_result()
+                }
             }
             JobKind::Reboot => unreachable!(),
         };
@@ -561,13 +556,23 @@ impl Agent {
             .await;
         let broken = crate::packages_broken().await;
         let reboot_required = crate::reboot_required(&self.paths).await;
+        let patched = resumed
+            .as_ref()
+            .is_some_and(|o| o.error.is_none() && o.failed.is_empty() && broken.is_empty());
+        let scripts = self
+            .followed(
+                m.id,
+                self.finish_scripts(&m, resumed.is_some(), patched, &mut log),
+            )
+            .await;
         let res = match resumed {
             Some(o) => {
                 let error = o
                     .error
                     .clone()
                     .or_else(|| (!o.failed.is_empty()).then(|| format!("non appliquée(s) : {}", o.failed.join(", "))))
-                    .or_else(|| (!broken.is_empty()).then(|| "paquets dans un état incohérent (dpkg --audit) : utilisez « Réparer »".to_string()));
+                    .or_else(|| (!broken.is_empty()).then(|| "paquets dans un état incohérent (dpkg --audit) : utilisez « Réparer »".to_string()))
+                    .or(scripts);
                 log.push_str(&format!(
                     "\nRésultat (repris après le redémarrage de l'agent) : {} appliquée(s), {} en échec, redémarrage requis : {}\n",
                     o.applied.len(),
@@ -654,6 +659,31 @@ impl Agent {
         }
     }
 
+    /// Scripts d'un patch interrompu : attend la fin de celui qui tournait, puis lance celui
+    /// d'après s'il ne l'a pas été. Rend l'échec du script d'après.
+    async fn finish_scripts(
+        &self,
+        m: &JobMarker,
+        started: bool,
+        ok: bool,
+        log: &mut String,
+    ) -> Option<String> {
+        let after = m.after.as_deref()?;
+        let _ = hooks::finish(&self.paths, m.id, hooks::BEFORE, log).await;
+        let r = match hooks::finish(&self.paths, m.id, hooks::AFTER, log).await {
+            Some(r) => r,
+            None => {
+                let result = match (started, ok) {
+                    (false, _) => "cancelled",
+                    (true, true) => "success",
+                    (true, false) => "failed",
+                };
+                hooks::run(&self.paths, m.id, hooks::AFTER, result, after, log).await
+            }
+        };
+        r.err()
+    }
+
     /// Envoie le bilan d'un job repris, puis un inventaire à jour.
     async fn close_recovered(&self, m: &JobMarker, res: &JobResult) {
         self.send_result(m.id, res).await;
@@ -725,6 +755,7 @@ impl Agent {
         only: &[String],
         blocked: &[BlockCategory],
         autoremove: bool,
+        (before, after): (&str, &str),
         log: &mut String,
     ) -> JobResult {
         log.push_str(&format!(
@@ -794,8 +825,33 @@ impl Agent {
                 if u.security { " (sécurité)" } else { "" }
             ));
         }
-        // 3. Application.
         live::sync(log);
+        // 3. Script d'avant, seulement s'il y a quelque chose à installer. À partir de là, le
+        //    script d'après est lancé quoi qu'il arrive : il remet en route ce que le premier
+        //    a arrêté.
+        let scripts = !(before.is_empty() && after.is_empty()) && !eligible.is_empty();
+        if scripts {
+            if !self.cfg.scripts {
+                return fail(format!("{log}scripts refusés par la configuration de cette machine (agent.toml) : patch annulé"));
+            }
+            JobMarker::update(&self.paths, job, |m| m.after = Some(after.to_string()));
+            if let Err(e) = hooks::run(&self.paths, job, hooks::BEFORE, "", before, log).await {
+                let mut error = format!("{e} : patch annulé");
+                if let Err(e) =
+                    hooks::run(&self.paths, job, hooks::AFTER, "cancelled", after, log).await
+                {
+                    error.push_str(&format!(" ; {e}"));
+                }
+                log.push_str(&format!("ERREUR : {error}\n"));
+                return JobResult {
+                    outcome: JobOutcome::Failed,
+                    output: log.clone(),
+                    error: Some(error),
+                    ..empty_result()
+                };
+            }
+        }
+        // 4. Application.
         let full =
             only.is_empty() && scope == UpdateScope::All && exclusions.is_empty() && skipped == 0;
         let o = crate::apply(&self.paths, &eligible, full, job, log).await;
@@ -834,11 +890,20 @@ impl Agent {
         }
         removed.sort();
         removed.dedup();
+        if scripts {
+            let result = if error.is_none() { "success" } else { "failed" };
+            if let Err(e) = hooks::run(&self.paths, job, hooks::AFTER, result, after, log).await {
+                error = Some(match error {
+                    Some(first) => format!("{first} ; {e}"),
+                    None => e,
+                });
+            }
+        }
         let ok = error.is_none();
         if let Some(e) = &error {
             log.push_str(&format!("ERREUR : {e}\n"));
         }
-        // 4. Redémarrage : jamais après un échec ni sur des paquets incohérents.
+        // 5. Redémarrage : jamais après un échec ni sur des paquets incohérents.
         let (rebooting, note) = reboot_decision(
             reboot,
             ok,
@@ -975,6 +1040,9 @@ pub struct JobMarker {
     /// Fin de la fenêtre de maintenance (patch planifié).
     #[serde(default)]
     pub not_after: Option<String>,
+    /// Le script d'avant a commencé : celui-ci (vide s'il n'y en a pas) reste à lancer.
+    #[serde(default)]
+    pub after: Option<String>,
 }
 
 impl JobMarker {
@@ -1006,6 +1074,16 @@ impl JobMarker {
     }
     pub fn load(paths: &Paths) -> Option<JobMarker> {
         serde_json::from_slice(&std::fs::read(Self::path(paths)).ok()?).ok()
+    }
+    /// Change le marqueur du job en cours.
+    fn update(paths: &Paths, id: i64, f: impl FnOnce(&mut JobMarker)) {
+        let Some(mut m) = Self::load(paths).filter(|m| m.id == id) else {
+            return;
+        };
+        f(&mut m);
+        if let Err(e) = m.save(paths) {
+            tracing::warn!("marqueur de job: {e:#}");
+        }
     }
     /// Job laissé par l'arrêt précédent. Un marqueur illisible (écrit par un agent antérieur à
     /// 0.3.2, machine coupée) est retiré : le serveur clôt le job, que l'agent n'annonce plus.
@@ -1136,6 +1214,7 @@ mod select_tests {
             origin: None,
             category: None,
             held: false,
+            ..Default::default()
         }
     }
 
@@ -1231,6 +1310,7 @@ mod reboot_tests {
             started_at: "2026-12-16T10:00:00Z".into(),
             reboot: Some(RebootPolicy::IfRequired),
             not_after: Some("2026-12-16T12:00:00Z".into()),
+            after: None,
         };
         m.save(&paths).unwrap();
         assert_eq!(JobMarker::load(&paths), Some(m));
@@ -1265,6 +1345,7 @@ mod reboot_tests {
             started_at: "2026-12-20T03:00:00Z".into(),
             reboot: Some(RebootPolicy::IfRequired),
             not_after: Some("2026-12-20T05:00:00Z".into()),
+            after: None,
         };
         assert!(m.reboot_allowed_at(t("2026-12-20T04:59:00Z")));
         assert!(!m.reboot_allowed_at(t("2026-12-20T05:01:00Z")));

@@ -146,6 +146,10 @@ homeostat/
 │   │       ├── monitoring.rs     # /api/monitoring, /api/homepage et modèles Zabbix
 │   │       ├── maintenance.rs    # mode maintenance d'un host
 │   │       ├── weekly.rs         # résumé hebdomadaire
+│   │       ├── hooks.rs          # scripts d'un patch, services à vérifier
+│   │       ├── smart.rs          # santé des disques : verdict, notification
+│   │       ├── support.rs        # fin de support des systèmes
+│   │       ├── cve.rs            # failles corrigées par chaque MAJ
 │   │       ├── integrations/     # services interrogés par le serveur : github.rs, portainer/
 │   │       ├── logging.rs        # tracing stdout + fichiers à rotation
 │   │       └── web/              # API REST UI : auth.rs (local/LDAP/OIDC), mfa.rs, api.rs, console.rs, users.rs
@@ -159,11 +163,14 @@ homeostat/
 │           ├── tls.rs            # vérificateur à CA épinglée
 │           ├── linux.rs          # dpkg/apt
 │           ├── docker.rs         # conteneurs Docker Compose
+│           ├── repos.rs          # dépôts apt et leur état
+│           ├── hooks.rs          # scripts avant et après patch, vérification des services
+│           ├── smart.rs          # état des disques physiques
 │           ├── windows.rs        # WUA + winget + registre
 │           ├── winget_parse.rs   # parseur de la sortie winget (en-têtes localisés)
 │           ├── service.rs        # service Windows
 │           ├── update.rs         # mise à jour de l'agent par lui-même, retour à l'ancien
-│           └── scripts/          # wu_scan.ps1, wu_install.ps1 (embarqués)
+│           └── scripts/          # wu_scan.ps1, wu_install.ps1, physical_disks.ps1 (embarqués)
 ├── packaging/
 │   ├── server.toml.example       # configuration commentée (installée en /etc/homeostat/server.toml)
 │   ├── debian/                   # unités systemd + scripts mainteneur (postinst…)
@@ -399,6 +406,7 @@ Types de jobs (`JobKind`, sérialisé avec `"type"`) :
  "exclusions":["linux-image*","KB5034441"],"sources":["apt"],"only":[],
  "blocked":["prerelease","major"],"autoremove":false}
 {"type":"containers","only":["app-web-1"],"exclusions":["docker:postgres*"],"cleanup":false}
+{"type":"check","checks":[{"type":"service","name":"nginx"},{"type":"port","port":443},{"type":"web","url":"https://localhost/"}]}
 ```
 
 * `scope` : `all` | `security`
@@ -424,6 +432,9 @@ En 0.3.4 : `settings.servers` (adresses du serveur, voir 5.3 bis).
 En 0.3.10 : `Inventory.self_update` et le job `agent{version, file, sha256}`, envoyé seulement à un agent qui l'annonce
 (voir 7.5).
 En 0.3.13 : `Inventory.hardware` (processeur, cœurs, threads, mémoire).
+En 0.3.14 : `Inventory.repos` (dépôts apt), `Inventory.smart` (disques physiques), `Inventory.hooks` (l'agent sait lancer
+des scripts et vérifier des services ; `false` : il refuse les scripts), `AvailableUpdate.repo` et `source_package`, les
+champs `before` et `after` du job `upgrade`, et le job `check`. Un agent plus ancien ne reçoit ni scripts ni `check`.
 
 **Journal en direct** (0.2.0) : pendant un patch, une réparation ou la reprise d'un patch, l'agent
 envoie chaque seconde ce qui a changé. `text` remplace la fin du journal à partir de l'octet `at` ;
@@ -476,6 +487,10 @@ résultat est réessayé 30 fois (backoff jusqu'à 5 min). Un job « envoyé » 
   lignes `Inst paquet [ancienne] (nouvelle origine [arch])`. **Sécurité** = origine contenant
   `security` (ex. `Debian-Security:13/stable-security`). Les nouvelles dépendances (sans
   version installée) ne sont pas listées : elles sont tirées automatiquement.
+* **Dépôts** (agent ≥ 0.3.14) : ceux que déclarent `sources.list` et `sources.list.d`, tels qu'apt les lit
+  (`apt-get update --print-uris`, `apt-get indextargets`), avec leur fichier. Un dépôt porte l'erreur d'apt s'il n'a pas répondu au
+  dernier rafraîchissement. Le dépôt de chaque MAJ vient de `apt-cache policy`. Un mot de passe présent dans une adresse
+  n'est jamais envoyé. Homeostat ne modifie aucun dépôt.
 * **Paquets retenus** (`apt-mark hold`) : apt les écarte de sa simulation, ils disparaissaient donc
   de la liste. L'agent lit `apt-mark showhold` et, s'il y en a, refait une simulation avec
   `-o APT::Ignore-Hold=1` pour connaître leur nouvelle version. Ils remontent avec `held = true` :
@@ -747,6 +762,25 @@ comptent ni dans « MAJ en attente » ni dans le déclenchement automatique/plan
 hosts, groupe → ses membres, host → lui seul), changement de groupe, suppression de groupe et
 ajout/retrait d'un bannissement.
 
+### 8.5 Scripts et vérification des services
+
+Onglet **Scripts** d'un host, ou page d'un groupe (agent ≥ 0.3.14). Réservé aux **administrateurs**, en lecture comme en
+modification : un script tourne en root, ou en SYSTEM sous Windows. Les réglages d'un host remplacent en entier ceux de son
+groupe. L'audit note chaque changement (`hooks.updated`, `hooks.deleted`) sans le texte des scripts.
+
+* **Script avant** : lancé seulement s'il y a une MAJ à installer. S'il échoue, le patch est annulé.
+* **Script après** : lancé même si le patch ou le script d'avant échoue, et avant un redémarrage. `HOMEOSTAT_RESULT` vaut
+  `success`, `failed` ou `cancelled`. S'il échoue, le patch est en échec et la machine ne redémarre pas. Il est aussi lancé à la
+  reprise d'un patch interrompu.
+* Bash sous Debian, PowerShell sous Windows, 30 minutes au plus, sortie dans le journal du patch. `HOMEOSTAT_STAGE` (`before` ou
+  `after`) et `HOMEOSTAT_JOB` (numéro) sont aussi définis.
+* **Refuser les scripts sur une machine** : `scripts = false` dans son `agent.toml`. Un patch avec scripts y échoue, sans rien
+  installer. C'est aussi le cas d'un agent trop ancien pour les lancer.
+* **Vérifications** (facultatives, 20 au plus) : service démarré, port ouvert sur la machine, page web qui répond (code
+  inférieur à 400, certificat non vérifié). Un job `check` part après un patch qui a installé quelque chose, ou au retour du redémarrage qui
+  l'a suivi, et par le bouton *Vérifier*. Il réessaie pendant 2 minutes. Un échec ouvre une alerte critique et part dans
+  « Patch en échec ».
+
 ---
 
 ## 9. Jobs : cycle de vie
@@ -822,8 +856,8 @@ de l'état des hosts, au plus une ouverte par host et par type :
 
 | Type | Gravité |
 |---|---|
-| Dernier patch en échec, machine pas revenue d'un redémarrage, conteneur à recréer | critique |
-| Hors ligne, liste des MAJ non rafraîchie, disque presque plein, services en échec, Docker introuvable ou arrêté, conteneurs non mis à jour | attention |
+| Dernier patch en échec, vérification des services en échec, machine pas revenue d'un redémarrage, conteneur à recréer, disque qui annonce sa panne | critique |
+| Hors ligne, liste des MAJ non rafraîchie, disque presque plein ou à surveiller, fin de support du système, services en échec, Docker introuvable ou arrêté, conteneurs non mis à jour | attention |
 
 Une alerte se ferme d'elle-même quand le problème disparaît. Un opérateur peut la **marquer résolue** :
 elle ne se rouvre pas tant que c'est le même incident, mais un nouvel échec en ouvre une autre.
@@ -842,8 +876,8 @@ d'essai.
 | Gotify | serveur, jeton d'application |
 | Webhook | URL ; reçoit le JSON décrit ci-dessous |
 
-Événements au choix : patch en échec, patch réussi, host hors ligne et retour, disque presque plein,
-redémarrage, Docker introuvable, sauvegarde du serveur en échec, nouvelle version sur GitHub, résumé hebdomadaire.
+Événements au choix : patch en échec, patch réussi, host hors ligne et retour, disque presque plein ou en mauvais état,
+fin de support du système, redémarrage, Docker introuvable, sauvegarde du serveur en échec, nouvelle version sur GitHub, résumé hebdomadaire.
 
 * Les événements sont réunis pendant 5 s ; au-delà de 3, un seul message les résume (`"event":"digest"`
   pour un webhook).
@@ -855,8 +889,30 @@ redémarrage, Docker introuvable, sauvegarde du serveur en échec, nouvelle vers
 
 **Résumé hebdomadaire** : un message par semaine aux notifications qui ont cet événement (désactivé par défaut), lundi à
 8 h sauf réglage contraire (*Jour et heure*, ou *Envoyer maintenant*). Il donne les patchs réussis et en échec des
-7 derniers jours, puis les machines hors ligne, en échec, au disque presque plein, avec des MAJ en attente ou à
+7 derniers jours, puis les machines hors ligne, en échec, au disque presque plein ou en mauvais état, aux services qui ne répondent pas, en fin de support, avec une faille exploitée à corriger, avec des MAJ en attente ou à
 redémarrer. Il porte sur tout le parc.
+
+### Santé des disques
+
+Relevé au plus toutes les 6 heures (agent ≥ 0.3.14), dans l'onglet **Système**. Rien n'est relevé dans un conteneur ni sur un disque
+virtuel.
+
+* **Debian** : `smartctl`, du paquet `smartmontools`, à installer sur les machines physiques. Un disque en veille n'est pas réveillé.
+* **Windows** : `Get-PhysicalDisk` et ses compteurs de fiabilité, sans rien installer.
+
+| Verdict | Quand |
+|---|---|
+| En panne | le disque annonce sa propre panne, ou une alerte critique (NVMe) |
+| À surveiller | secteurs réalloués, en attente ou illisibles, erreurs de support, usure de 90 % ou plus, avertissement de Windows |
+
+Une notification part quand un disque passe à l'un de ces états (`host.disk_failing`, événement « Disque »).
+
+### Fin de support
+
+Homeostat connaît la fin des correctifs de sécurité gratuits de Debian 10 à 13, Windows 10 et 11, et Windows Server 2008 R2 à 2025. Elle s'affiche dans
+l'onglet **Système**. Une alerte s'ouvre 90 jours avant, et une notification part à ce moment, puis à la date
+(`host.support`). Debian : la date est celle de l'équipe LTS. Windows : les correctifs payants (ESU) sont indiqués à part. Les dates sont dans
+`crates/server/src/support.rs` et suivent les versions d'Homeostat.
 
 ### Mode maintenance
 
@@ -888,10 +944,24 @@ du serveur, à la reprise d'un dossier réglé en 0.3.4).
 ### Intégrations
 
 Page **Intégrations** : services extérieurs reliés au serveur. Les appels partent du **serveur**, jamais des
-agents. Tout est désactivé par défaut, et un service désactivé n'est pas contacté. Chaque carte donne le dernier
+agents. Tout est désactivé par défaut sauf les failles (CVE), et un service désactivé n'est pas contacté. Chaque carte donne le dernier
 contact réussi et la dernière erreur. Seul un administrateur règle une intégration ; chaque changement est audité.
 Les jetons sont chiffrés avec `pki/secrets.key` et ne ressortent ni dans l'API, ni dans les journaux, ni dans
 l'audit. Une intégration en panne n'arrête ni les agents, ni les patchs, ni l'interface.
+
+### Failles (CVE)
+
+Chaque MAJ en attente porte les failles qu'elle corrige, avec leur note CVSS et la mention « Exploitée » si la CISA a constaté
+des attaques. Le serveur télécharge une fois par jour des **listes publiques entières** et fait le rapprochement lui-même : ni les
+noms des machines ni leurs paquets ne sortent.
+
+* **Debian** : liste OSV de chaque version présente dans le parc (45 Mo environ pour Debian 13), reprise du suivi de sécurité de Debian. Une faille
+  est montrée si la version corrigée est entre celle installée et celle proposée. Celles que Debian juge sans importance sont
+  écartées. Seuls les agents ≥ 0.3.14 envoient le paquet source nécessaire.
+* **Windows** : bulletins du MSRC des 4 derniers mois, par numéro de KB. Rien pour winget.
+* **Accès sortant du serveur** : `osv-vulnerabilities.storage.googleapis.com`, `raw.githubusercontent.com`, `api.msrc.microsoft.com`, en HTTPS.
+* Une liste inchangée n'est pas reprise. Après un échec, nouvel essai 2 heures plus tard ; les listes précédentes restent en service.
+* *Désactiver* efface les listes et arrête les téléchargements.
 
 ### GitHub
 
@@ -1025,7 +1095,7 @@ avec un lien vers leur fiche.
 | Menu | Contenu |
 |---|---|
 | **Dashboard** | Hosts en ligne, MAJ en attente (dont sécurité), redémarrages requis, patchs réussis sur 30 jours ; répartition des hosts par état et par système ; courbe des MAJ en attente sur 30 jours (un relevé par jour, à partir de l'installation de la 0.2.0) ; derniers patchs ; alertes ouvertes. Chaque chiffre mène à la liste filtrée. |
-| **Hosts** | Liste filtrable (nom/IP, état, besoin : MAJ, sécurité ou redémarrage, OS, groupe), sélection multiple et actions groupées, dont **Changer de groupe**. **Exporter** : les hosts affichés, en CSV. **Ajouter un host** : architectures disponibles, commande d'installation, puis suivi en direct (agent connecté, inventaire reçu, prêt). Fiche host : état, problèmes à traiter, onglets **Mises à jour** (installation ciblée, **Bannir** / **Autoriser**, disques, réglage automatique), **Conteneurs** (si Docker est géré), **Système** (noyau, processeur, mémoire, démarrage, groupe, notes), **Réseau**, **Applications**, **Patchs**, **Politique**. Actions : Renommer (crayon à côté du nom ; le nom d'hôte de la machine ne change pas), Scanner, Redémarrer, Réparer, Réenrôler, Supprimer, Patcher. |
+| **Hosts** | Liste filtrable (nom/IP, état, besoin : MAJ, sécurité ou redémarrage, OS, groupe), sélection multiple et actions groupées, dont **Changer de groupe**. **Exporter** : les hosts affichés, en CSV. **Ajouter un host** : architectures disponibles, commande d'installation, puis suivi en direct (agent connecté, inventaire reçu, prêt). Fiche host : état, problèmes à traiter, onglets **Mises à jour** (installation ciblée, failles corrigées, dépôts et leur état, **Bannir** / **Autoriser**, disques, réglage automatique), **Conteneurs** (si Docker est géré), **Système** (noyau, processeur, mémoire, démarrage, fin de support, santé des disques, groupe, notes), **Réseau**, **Applications**, **Patchs**, **Politique**, **Scripts** (administrateurs). Actions : Renommer (crayon à côté du nom ; le nom d'hôte de la machine ne change pas), Scanner, Vérifier, Redémarrer, Réparer, Réenrôler, Supprimer, Patcher. |
 | **Groupes** | CRUD, couleur (palette de 40, réglage fin ou code `#RRGGBB`, ou aucune ; celles des autres groupes sont marquées), membres (*Ajouter des hosts*), politique de groupe, *Scanner tout* / *Mettre à jour les conteneurs* / *Patcher tout*. Déplacer des hosts vers un groupe qui a sa propre politique affiche un avertissement |
 | **Planification** | Politique globale + tableau des politiques spécifiques avec prochaine exécution |
 | **Logiciels** | Inventaire transverse : un logiciel/paquet → versions présentes → hosts concernés |
@@ -1033,7 +1103,7 @@ avec un lien vers leur fiche.
 | **Alertes** | Ouvertes et résolues, avec gravité, durée et auteur de la résolution |
 | **Journaux** | Audit (filtrable) ; journal technique du serveur (admin) |
 | **Utilisateurs** | Comptes : rôle, groupes, activation, réinitialisation, retrait de la double authentification ; comptes LDAP/OIDC provisionnés automatiquement. Groupes d'utilisateurs et leurs droits (5.5) |
-| **Intégrations** | GitHub (jeton, projets suivis et proposés, vérification), Portainer (adresse, clé, certificat), Zabbix (modèles, jeton), Homepage (bloc à coller) ; état de chaque service |
+| **Intégrations** | GitHub (jeton, projets suivis et proposés, vérification), Portainer (adresse, clé, certificat), Zabbix (modèles, jeton), Homepage (bloc à coller), failles (CVE) ; état de chaque service |
 | **Paramètres** | Sauvegarde et restauration (admin), notifications, canal agents (adresses, empreinte), double authentification imposée, état des fournisseurs d'authentification, agents téléchargeables |
 | **Mon compte** (nom en bas du menu) | Double authentification, codes de secours, mot de passe |
 
@@ -1088,8 +1158,10 @@ Droits : rubrique et niveau (5.5), « L » lecture, « M » modification, sur le
 | POST | `/hosts/{id}/units` `{unit, ignored}` (service à ne plus signaler) | alertes M |
 | POST | `/hosts/{id}/maintenance` `{until}` (date de fin, ou `null` pour finir) | alertes M |
 | POST | `/hosts/{id}/token` (nouveau jeton + commandes) | hosts M |
+| GET | `/hosts/{id}/repos` (dépôts apt et leur état) | tâches L |
+| GET/PUT/DELETE | `/hooks/{group\|host}/{id}` `{before, after, checks[]}` | admin |
 | GET | `/hosts/{id}/packages?search&source` · `/hosts/{id}/updates` · `/hosts/{id}/containers` | hosts · tâches · conteneurs L |
-| POST | `/hosts/{id}/actions` `{action: scan\|upgrade\|containers\|reboot\|repair\|agent, scope?, reboot?, only?[], apply?, from_job?}` | tâches ou conteneurs M |
+| POST | `/hosts/{id}/actions` `{action: scan\|upgrade\|containers\|reboot\|repair\|agent\|check, scope?, reboot?, only?[], apply?, from_job?}` | tâches ou conteneurs M |
 | GET/POST/DELETE | `/hosts/{id}/bans` / `{pattern, note?}` / `/hosts/{id}/bans/{ban_id}` | planification M (lecture : tâches, conteneurs ou planification L) |
 | GET/POST | `/groups` `{name, description, color?}` · PUT/DELETE `/groups/{id}` (`color` : `gray`, `blue`, `green`, `orange`, `red`, `violet` ou vide ; absente : inchangée) | hosts L · M (création et suppression : tout le parc) |
 | GET | `/policies` · GET/PUT/DELETE `/policies/{global\|group\|host}/{id}` | planification L · M |
@@ -1113,6 +1185,7 @@ Droits : rubrique et niveau (5.5), « L » lecture, « M » modification, sur le
 | GET/PUT/POST | `/version` · `/version` `{automatic}` (admin) · `/version/check` | connecté |
 | PUT | `/integrations/github` `{enabled?, token?}` · POST `/integrations/github/test` · POST `/integrations/github/check` | admin |
 | POST | `/integrations/github/projects` `{repo, packages, prereleases}` · PUT/DELETE `…/projects/{id}` · POST `…/projects/{id}/ignore` `{tag}` | admin |
+| PUT | `/integrations/cve` `{enabled}` · POST `/integrations/cve/check` | admin |
 | POST | `/integrations/portainer/test` `{url, key, fingerprint?, id?}` → version, environnements, ou empreinte à accepter | admin |
 | POST | `/integrations/portainer` `{name, url, key, fingerprint?, host_id, env_id}` · PUT/DELETE `…/{id}` · POST `…/{id}/enable` `{enabled}` | admin |
 | GET | `/hosts/{id}/portainer` (stacks et conteneurs) | conteneurs L |
@@ -1249,9 +1322,9 @@ aussitôt (`database is locked`). `clippy.toml` interdit `begin()`. Au-delà de 
 | `sessions` | hash du jeton, CSRF, expiration |
 | `oidc_states` | state/nonce/verifier transitoires (15 min) |
 | `groups` | groupes de hosts, avec leur couleur |
-| `hosts` | id (UUID = CN du certificat), nom, OS déclaré, groupe, statut, jeton d'enrôlement (hash), empreinte du certificat, infos système, dernier contact, dernier créneau planifié, erreur de rafraîchissement des MAJ (et depuis quand), espace disque (`disks`, JSON), processeur et mémoire (`hardware`, JSON), fin de maintenance (`maintenance_until`), alertes déjà envoyées (`disk_low_notified`, `offline_notified`), adresse par laquelle l'agent joint le serveur (`via`), services ignorés (`ignored_units`) |
+| `hosts` | id (UUID = CN du certificat), nom, OS déclaré, groupe, statut, jeton d'enrôlement (hash), empreinte du certificat, infos système, dernier contact, dernier créneau planifié, erreur de rafraîchissement des MAJ (et depuis quand), espace disque (`disks`, JSON), processeur et mémoire (`hardware`, JSON), fin de maintenance (`maintenance_until`), alertes déjà envoyées (`disk_low_notified`, `offline_notified`), adresse par laquelle l'agent joint le serveur (`via`), services ignorés (`ignored_units`), dépôts (`repos`, JSON), disques physiques (`smart`, JSON), scripts acceptés (`hooks`) |
 | `packages` | inventaire installé (remplacé à chaque inventaire), `user_name` = compte pour une application Windows par utilisateur, page GitHub (`homepage`) et dépôt apt (`origin`) |
-| `updates` | MAJ disponibles (remplacées à chaque inventaire), origine APT/winget, catégorie WU, `banned` = raison ou NULL, `held` = retenue par `apt-mark hold` |
+| `updates` | MAJ disponibles (remplacées à chaque inventaire), origine APT/winget, catégorie WU, `banned` = raison ou NULL, `held` = retenue par `apt-mark hold`, dépôt (`repo`), paquet source, failles corrigées (`cves`, JSON) |
 | `containers` | conteneurs relevés : image, projet et service Compose, état, `banned`, `rejected` = version refusée |
 | `contacts` | notifications (Paramètres) : moyen et réglages (secrets compris), événements, dernier envoi, dernière erreur |
 | `integrations` | par service : activé, jeton chiffré, dernier contact, dernière erreur, attente demandée |
@@ -1259,9 +1332,11 @@ aussitôt (`database is locked`). `clippy.toml` interdit `begin()`. Au-delà de 
 | `homeostat_release` | dernière version d'Homeostat publiée, dernier essai et raison d'un échec (une ligne) |
 | `portainers` | adresse, clé chiffrée, empreinte acceptée, host et environnement, dernier contact, dernière erreur |
 | `portainer_stacks`, `portainer_images` | stacks : état, raison de ne pas y toucher, automatique, ordre ; dernière empreinte de chaque image dans son registre |
+| `hooks` | scripts et vérifications (`scope` = group/host, `scope_id`) |
+| `cves` | listes de failles téléchargées : système, paquet ou KB, version corrigée, note, exploitée |
 | `host_bans` | bannissements par host : motif, note, auteur, date |
 | `policies` | politiques (`scope` = global/group/host, `scope_id`), dont `blocked` (catégories bannies) et `autoremove` |
-| `jobs` | file + historique : type (`scan`, `upgrade`, `containers`, `reboot`, `repair`), paramètres JSON, déclencheur, statut, horodatages, échéance `not_after`, sortie, erreur, MAJ appliquées, paquets supprimés, étapes horodatées (`steps`) ; pour Portainer, avancement du redéploiement |
+| `jobs` | file + historique : type (`scan`, `upgrade`, `containers`, `reboot`, `repair`, `agent`, `check`), paramètres JSON, déclencheur, statut, horodatages, échéance `not_after`, sortie, erreur, MAJ appliquées, paquets supprimés, étapes horodatées (`steps`) ; pour Portainer, avancement du redéploiement |
 | `alerts` | alertes ouvertes et résolues : host, type, gravité, message, job, dates, auteur de la résolution |
 | `fleet_daily` | un relevé par jour : hosts, MAJ en attente, dont sécurité (courbe du dashboard) |
 | `audit_log` | piste d'audit |
@@ -1306,10 +1381,11 @@ Clés importantes :
 | `agents.windows_min_free_mb` | 10240 | Windows : seuil par volume |
 | `agents.reboot_timeout_minutes` | 15 | délai de retour après un redémarrage avant alerte |
 | `log.*` | voir §12 | |
-| `notify.webhook_url` | vide | événements : `job.success`, `job.failed`, `host.offline`, `host.online`, `host.disk_low`, `host.reboot_timeout`, `host.reboot_failed_units`, `host.rebooted`, `host.docker_missing` |
+| `notify.webhook_url` | vide | événements : `job.success`, `job.failed`, `host.offline`, `host.online`, `host.disk_low`, `host.reboot_timeout`, `host.reboot_failed_units`, `host.rebooted`, `host.docker_missing`, `host.disk_failing`, `host.support` |
 | `notify.on_failure` / `notify.on_success` | oui / non | patchs, système et conteneurs |
 | `notify.on_host_events` | oui | hors ligne, de retour, disque presque plein, redémarrage, Docker introuvable |
 | `integrations.github_api` | `https://api.github.com` | à changer seulement pour passer par un relais |
+| `integrations.osv_url`, `integrations.kev_url`, `integrations.msrc_url` | adresses publiques | listes des failles ; à changer seulement pour passer par un relais |
 | `notify.telegram_api` | `https://api.telegram.org` | à changer seulement pour un serveur Bot API hébergé chez soi |
 
 Commandes CLI du serveur :
@@ -1614,7 +1690,7 @@ Limites actuelles :
   suppression du host (pas de CRL/OCSP, inutile avec la liste blanche d'empreintes).
 * Agents Linux **amd64** et **arm64** seulement (pas de Raspberry Pi en 32 bits), agent Windows et serveur en amd64.
 * Mise à jour des agents à la demande seulement, jamais automatique.
-* Pas de pré/post-scripts (ex. vider un nœud de cluster avant patch).
+* Failles : les MAJ de winget et des dépôts autres que Debian n'en portent pas.
 * Pas de fenêtre de maintenance avec heure de fin ni de déploiement par vagues (canary).
 * Conteneurs : Docker Compose sous Debian seulement (ni Swarm, ni Podman, ni Docker Desktop sous Windows).
 * Portainer : stacks Docker Compose déployées depuis Git seulement.
@@ -1624,10 +1700,10 @@ Limites actuelles :
 Suggestions d'évolution (par priorité) :
 
 1. **Mise à jour automatique des agents**, une fois celle à la demande éprouvée.
-2. **Pré/post-scripts** par politique (arrêt de service, snapshot Proxmox/VMware avant patch).
+2. **Instantané** Proxmox/VMware avant patch.
 3. **Vagues / canary** : patcher d'abord un sous-groupe, attendre N heures sans échec, puis le reste.
 4. **Fenêtres de maintenance** (début/fin) et report automatique.
-5. **Corrélation CVE** (Debian Security Tracker / MSRC) et score de risque par host.
+5. **Score de risque** par host.
 6. Rapport **PDF** de conformité, endpoint **/metrics** Prometheus.
 7. Support **Ubuntu** et **RHEL/dnf**, paquet **MSI** signé pour GPO/Intune.
 8. Haute disponibilité : PostgreSQL en option.

@@ -180,6 +180,9 @@ impl Policy {
             only: vec![],
             blocked: self.blocked_list(),
             autoremove: self.autoremove,
+            // Ajoutés au moment de remettre le job (`hooks::complete`).
+            before: String::new(),
+            after: String::new(),
         }
     }
 
@@ -425,6 +428,7 @@ pub async fn refresh_banned(db: &Db, host_id: &str, group_id: Option<i64>) -> sq
             origin,
             category,
             held: held != 0,
+            ..Default::default()
         };
         sqlx::query("UPDATE updates SET banned = ? WHERE rowid = ?")
             .bind(ban_reason(&u, &blocked, &exclusions, &bans))
@@ -629,6 +633,48 @@ pub async fn requeue_unknown(
 }
 
 /// Met en échec des jobs dont aucun résultat ne viendra, comme si l'agent l'avait annoncé.
+/// Job en file que l'agent ne peut pas faire : clos avec la raison, et signalé.
+pub async fn refuse(
+    st: &AppState,
+    host_id: &str,
+    host: &str,
+    id: i64,
+    error: &str,
+) -> sqlx::Result<()> {
+    let kind: Option<String> = sqlx::query_scalar(
+        "UPDATE jobs SET status = 'failed', finished_at = ?, error = ? WHERE id = ? AND status = 'queued' RETURNING kind",
+    )
+    .bind(db::now())
+    .bind(error)
+    .bind(id)
+    .fetch_optional(&st.db)
+    .await?;
+    if let Some(kind) = kind {
+        closed(st, host_id, host, id, &kind, error).await?;
+    }
+    Ok(())
+}
+
+/// Suites d'un échec sans résultat de l'agent : alerte, audit, notification.
+async fn closed(
+    st: &AppState,
+    host_id: &str,
+    host: &str,
+    id: i64,
+    kind: &str,
+    error: &str,
+) -> sqlx::Result<()> {
+    crate::alerts::check_host(st, host_id).await;
+    if kind != "scan" {
+        let text = format!("job #{id} {kind} : {error}");
+        db::audit(&st.db, "system", "job.failed", host, text).await;
+        if !crate::maintenance::active(&st.db, host_id).await? {
+            crate::notify::job_finished(st, host, id, kind, false, 0, Some(error));
+        }
+    }
+    Ok(())
+}
+
 pub async fn close_lost(st: &AppState, jobs: Vec<LostJob>, error: &str) -> sqlx::Result<()> {
     for j in jobs {
         let done = sqlx::query(
@@ -648,14 +694,7 @@ pub async fn close_lost(st: &AppState, jobs: Vec<LostJob>, error: &str) -> sqlx:
             .await?;
         tracing::warn!(host = %host, job = j.id, "job clos sans résultat : {error}");
         crate::live::flush(st).await?;
-        crate::alerts::check_host(st, &j.host_id).await;
-        if j.kind != "scan" {
-            let text = format!("job #{} {} : {error}", j.id, j.kind);
-            db::audit(&st.db, "system", "job.failed", &host, text).await;
-            if !crate::maintenance::active(&st.db, &j.host_id).await? {
-                crate::notify::job_finished(st, &host, j.id, &j.kind, false, 0, Some(error));
-            }
-        }
+        closed(st, &j.host_id, &host, j.id, &j.kind, error).await?;
     }
     Ok(())
 }
@@ -948,6 +987,7 @@ mod tests {
             origin: None,
             category: None,
             held: false,
+            ..Default::default()
         };
         let (b, ex) = (p.blocked_list(), p.exclusion_list());
         assert_eq!(ban_reason(&u, &b, &ex, &[]), None);

@@ -17,11 +17,12 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 /// Catégories d'événements qu'un contact peut recevoir.
-pub const TOPICS: [&str; 9] = [
+pub const TOPICS: [&str; 10] = [
     "patch_failed",
     "patch_success",
     "presence",
     "disk",
+    "support",
     "reboot",
     "docker",
     "backup",

@@ -211,13 +211,14 @@ impl Language {
 }
 
 /// Champs qui portent un message écrit par Homeostat.
-const FIELDS: [&str; 20] = [
+const FIELDS: [&str; 21] = [
     "error",
     "last_error",
     "dir_error",
     "update_error",
     "last_patch_error",
     "last_containers_error",
+    "last_check_error",
     "message",
     "text",
     "content",

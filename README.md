@@ -23,6 +23,9 @@ Centralised update management for **Debian** fleets (amd64 and Raspberry Pi arm6
 - **Docker** or **native `.deb` package** deployment (the service is created for you)
 - Rotating log files, full audit trail, output of every patch
 - **Notifications**: e-mail, Discord, Telegram, ntfy, Gotify, webhook, with an optional **weekly summary**
+- **Vulnerabilities (CVE)** fixed by each update, with those already exploited; **apt repositories** of each machine and their state
+- **Scripts** before and after a patch, then an optional **check** of services, ports and web pages
+- **End of support** of Debian and Windows, and **disk health** (SMART)
 - **Maintenance mode**: no alerts for a machine while you work on it
 - **CSV export** of the hosts
 - **[Homepage](https://gethomepage.dev) widget**: machines with security updates, updates, a pending reboot or a problem, and the list of those needing action
@@ -156,6 +159,8 @@ Related settings: security only or everything, reboot (never / if required / alw
 
 **Banning updates**: in the same policy (so inherited global > group > host), tick the categories that must never be installed: beta / pre-releases, Windows previews, drivers (ticked by default), major versions, Linux kernel, backports / testing. For a single update on a single host: **Updates** tab → **Ban** (undo with **Allow**). Banned updates stay listed with the reason, are never installed (even when selected) and do not count as pending.
 
+**Scripts and checks** (administrators): **Scripts** tab of a host, or page of a group. A script before and a script after the patch, and what must answer afterwards: service, port or web page.
+
 **Containers**: tick **This machine has Docker** when adding the host (or later, in the **Containers** tab). If Docker or Compose is missing, the tab says what was looked for and how to fix it. To update them without intervention, tick **Also update containers** in the policy.
 
 ### 5. Get notified and monitor
@@ -253,6 +258,9 @@ Gestion centralisée des mises à jour pour parcs **Debian** (amd64 et Raspberry
 - Déploiement **Docker** ou **paquet `.deb` natif** (le service se crée tout seul)
 - Journaux fichiers à rotation, audit complet, sortie de chaque patch
 - **Notifications** : e-mail, Discord, Telegram, ntfy, Gotify, webhook, avec un **résumé hebdomadaire** facultatif
+- **Failles (CVE)** corrigées par chaque mise à jour, avec celles déjà exploitées ; **dépôts apt** de chaque machine et leur état
+- **Scripts** avant et après un patch, puis **vérification** facultative des services, ports et pages web
+- **Fin de support** de Debian et de Windows, et **santé des disques** (SMART)
 - **Mode maintenance** : aucune alerte pour une machine pendant qu'on y travaille
 - **Export CSV** des hosts
 - **Widget [Homepage](https://gethomepage.dev)** : machines avec des MAJ de sécurité, des MAJ, un redémarrage à faire ou un problème, et la liste de celles à traiter
@@ -385,6 +393,8 @@ Réglages associés : sécurité seulement ou tout, redémarrage (jamais / si re
 **Groupes** : une couleur au choix dans la palette, ou réglée à la souris, *Ajouter des hosts* depuis le groupe, ou *Changer de groupe* sur une sélection de hosts. Un host suit la politique de son groupe : l'interface prévient si elle change.
 
 **Bannir des mises à jour** : dans la même politique (donc héritée global > groupe > host), cochez les catégories à ne jamais installer : bêta / pré-versions, préversions Windows, pilotes (coché par défaut), versions majeures, noyau Linux, backports / testing. Pour une MAJ précise sur un seul host : onglet **Mises à jour** → **Bannir** (réversible avec **Autoriser**). Les MAJ bannies restent affichées avec la raison, ne sont jamais installées (même sélectionnées) et ne comptent pas dans « MAJ en attente ».
+
+**Scripts et vérifications** (administrateurs) : onglet **Scripts** d'un host, ou page d'un groupe. Un script avant et un script après le patch, et ce qui doit répondre ensuite : service, port ou page web.
 
 **Conteneurs** : cocher **Cette machine a Docker** en ajoutant le host (ou plus tard, onglet **Conteneurs**). Si Docker ou Compose manque, l'onglet dit ce qui a été cherché et comment corriger. Pour les mettre à jour sans intervention, cocher **Mettre aussi à jour les conteneurs** dans la politique.
 

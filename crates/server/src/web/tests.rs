@@ -2,6 +2,7 @@
 
 mod busy;
 mod fleet;
+mod hooks;
 mod portainer;
 
 use super::{auth, mfa};

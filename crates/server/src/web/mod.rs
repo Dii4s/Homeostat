@@ -10,7 +10,7 @@ pub mod users;
 
 use crate::integrations::{self, github, portainer, release};
 use crate::state::Shared;
-use crate::{addresses, backup, contacts, maintenance, monitoring, scripts, weekly};
+use crate::{addresses, backup, contacts, cve, hooks, maintenance, monitoring, scripts, weekly};
 use axum::http::{header, HeaderValue, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
@@ -50,6 +50,7 @@ pub fn router(st: Shared) -> Router {
         .route("/hosts/{id}/maintenance", post(maintenance::set))
         .route("/hosts/{id}/packages", get(api::host_packages))
         .route("/hosts/{id}/updates", get(api::host_updates))
+        .route("/hosts/{id}/repos", get(api::host_repos))
         .route("/hosts/{id}/containers", get(api::host_containers))
         .route("/hosts/{id}/actions", post(api::host_action))
         .route("/hosts/{id}/bans", get(api::list_bans).post(api::add_ban))
@@ -69,6 +70,12 @@ pub fn router(st: Shared) -> Router {
                 .put(api::put_policy)
                 .delete(api::delete_policy),
         )
+        .route(
+            "/hooks/{scope}/{id}",
+            get(hooks::show).put(hooks::save).delete(hooks::delete),
+        )
+        .route("/integrations/cve", put(cve::configure))
+        .route("/integrations/cve/check", post(cve::check_now))
         .route("/jobs", get(api::list_jobs))
         .route("/jobs/{id}", get(api::get_job))
         .route("/jobs/{id}/cancel", post(api::cancel_job))

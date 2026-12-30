@@ -2,9 +2,11 @@
 
 mod client;
 mod config;
+mod hooks;
 mod live;
 mod runner;
 mod servers;
+mod smart;
 mod sysinfo;
 mod tls;
 mod update;
@@ -14,6 +16,8 @@ mod winget_parse;
 mod docker;
 #[cfg(not(windows))]
 mod linux;
+#[cfg(not(windows))]
+mod repos;
 #[cfg(windows)]
 mod service;
 #[cfg(windows)]
@@ -41,6 +45,39 @@ pub struct Collected {
     pub hardware: Option<Hardware>,
     pub boot_time: Option<chrono::DateTime<chrono::Utc>>,
     pub failed_units: Vec<String>,
+    /// Dépôts apt (Debian).
+    pub repos: Option<Vec<RepoSource>>,
+}
+
+impl Collected {
+    /// Inventaire à envoyer, sans les conteneurs ni les disques. `refreshed` : les dépôts
+    /// viennent d'être interrogés. `scripts` : la machine accepte ceux d'un patch.
+    pub fn into_inventory(self, refreshed: bool, scripts: bool) -> Inventory {
+        Inventory {
+            hostname: sysinfo::hostname(),
+            os: current_os(),
+            os_info: self.os_info,
+            ip_addresses: sysinfo::ip_addresses(),
+            packages: self.packages,
+            updates: self.updates,
+            reboot_required: self.reboot_required,
+            agent_version: client::AGENT_VERSION.into(),
+            self_update: update::supported(),
+            collected_at: chrono::Utc::now(),
+            warnings: self.warnings,
+            update_error: self.update_error,
+            // Windows interroge toujours Windows Update : liste fraîche.
+            refreshed: refreshed || cfg!(windows),
+            disks: self.disks,
+            hardware: self.hardware,
+            boot_time: self.boot_time,
+            failed_units: self.failed_units,
+            docker: None,
+            repos: self.repos,
+            hooks: Some(scripts),
+            smart: None,
+        }
+    }
 }
 
 /// Bilan d'un patch, connu même quand il échoue en cours de route.
@@ -489,30 +526,13 @@ fn main() -> Result<()> {
                 Ok(())
             }
             Cmd::Inventory { refresh } => {
+                let scripts = AgentConfig::load(&paths.config).unwrap_or_default().scripts;
                 let c = collect(&paths, refresh).await?;
-                let inv = Inventory {
-                    hostname: sysinfo::hostname(),
-                    os: current_os(),
-                    os_info: c.os_info,
-                    ip_addresses: sysinfo::ip_addresses(),
-                    packages: c.packages,
-                    updates: c.updates,
-                    reboot_required: c.reboot_required,
-                    agent_version: client::AGENT_VERSION.into(),
-                    self_update: update::supported(),
-                    collected_at: chrono::Utc::now(),
-                    warnings: c.warnings,
-                    update_error: c.update_error,
-                    refreshed: refresh || cfg!(windows),
-                    disks: c.disks,
-                    hardware: c.hardware,
-                    boot_time: c.boot_time,
-                    failed_units: c.failed_units,
-                    docker: match runner::load_settings(&paths) {
-                        Some(s) if s.docker => docker_report(&Default::default(), refresh).await,
-                        _ => None,
-                    },
-                };
+                let mut inv = c.into_inventory(refresh, scripts);
+                if runner::load_settings(&paths).is_some_and(|s| s.docker) {
+                    inv.docker = docker_report(&Default::default(), refresh).await;
+                }
+                inv.smart = smart::report(&paths, &Default::default(), true).await;
                 println!("{}", serde_json::to_string_pretty(&inv)?);
                 Ok(())
             }

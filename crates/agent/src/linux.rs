@@ -226,6 +226,7 @@ pub fn parse_inst(line: &str) -> Option<AvailableUpdate> {
         origin: Some(origin.to_string()).filter(|o| !o.is_empty()),
         category: None,
         held: false,
+        ..Default::default()
     })
 }
 
@@ -437,6 +438,20 @@ async fn wait_unit(c: &UnitCtx, timeout: Duration) -> Result<UnitEnd> {
     }
 }
 
+/// Arrête une unité qui n'en finit pas, et retire son journal.
+pub async fn stop_unit(c: &UnitCtx) {
+    if has_systemd() {
+        collect_unit(
+            c,
+            &UnitEnd {
+                code: None,
+                result: String::new(),
+            },
+        )
+        .await;
+    }
+}
+
 /// Lit la sortie d'une unité terminée, puis la retire (unité et journal).
 async fn collect_unit(c: &UnitCtx, end: &UnitEnd) -> Output {
     let text = std::fs::read(c.log())
@@ -585,6 +600,11 @@ pub fn clear_job_files(job: i64, dir: &Path) {
         let _ = std::fs::remove_file(c.log());
         let _ = std::fs::remove_file(c.sub("configure").log());
         let _ = std::fs::remove_file(c.sub("autoremove").log());
+    }
+    for stage in [crate::hooks::BEFORE, crate::hooks::AFTER] {
+        let c = UnitCtx::new(job, stage, dir);
+        let _ = std::fs::remove_file(c.log());
+        let _ = std::fs::remove_file(crate::hooks::script_file(&c));
     }
     let c = UnitCtx::new(job, "containers", dir);
     let _ = std::fs::remove_file(c.state());
@@ -1113,7 +1133,9 @@ pub async fn collect(refresh: bool) -> Result<Collected> {
         }
     }
     let packages = installed().await?;
-    let updates = match pending(&mut log).await {
+    // Avant la simulation, qui ajoute sa propre sortie au journal.
+    let repos = crate::repos::list(&log).await;
+    let mut updates = match pending(&mut log).await {
         Ok(u) => u,
         Err(e) => {
             tracing::warn!("{e}");
@@ -1124,6 +1146,7 @@ pub async fn collect(refresh: bool) -> Result<Collected> {
             vec![]
         }
     };
+    crate::repos::describe(&mut updates).await;
     let audit = dpkg_audit().await;
     if !audit.is_empty() {
         warnings.push(format!(
@@ -1148,6 +1171,7 @@ pub async fn collect(refresh: bool) -> Result<Collected> {
         hardware: hardware().await,
         boot_time: boot_time(),
         failed_units: failed_units().await,
+        repos: Some(repos),
     })
 }
 
@@ -2156,6 +2180,7 @@ a-la-main:
             origin: None,
             category: None,
             held: false,
+            ..Default::default()
         };
         // Processus « agent » : lance le patch puis se fait tuer par le test.
         if let Ok(spec) = std::env::var("HOMEOSTAT_SD_HELPER") {
@@ -2351,6 +2376,7 @@ a-la-main:
             origin: None,
             category: None,
             held: false,
+            ..Default::default()
         };
         let m = |v: &[(&str, &str)]| {
             v.iter()

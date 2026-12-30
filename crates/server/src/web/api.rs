@@ -95,6 +95,27 @@ pub struct HostRow {
     pub last_containers_status: Option<String>,
     pub last_containers_at: Option<String>,
     pub last_containers_error: Option<String>,
+    /// MAJ qui corrigent une faille exploitée dans la nature.
+    pub exploited_updates: i64,
+    /// Services à vérifier après un patch, et dernière vérification.
+    pub has_checks: bool,
+    pub last_check_id: Option<i64>,
+    pub last_check_status: Option<String>,
+    pub last_check_at: Option<String>,
+    pub last_check_error: Option<String>,
+    /// Scripts et vérifications : absent si l'agent est trop ancien, `false` si la machine
+    /// refuse les scripts.
+    pub hooks: Option<bool>,
+    #[serde(skip)]
+    pub smart: Option<String>,
+    #[serde(skip)]
+    pub support_notified: String,
+    /// Santé des disques physiques, avec le verdict de chacun.
+    #[sqlx(skip)]
+    pub disk_health: Option<Value>,
+    /// Fin de support du système, s'il est connu.
+    #[sqlx(skip)]
+    pub support: Option<crate::support::Support>,
     #[sqlx(skip)]
     pub state: String,
     /// Agent plus ancien que le serveur.
@@ -117,6 +138,19 @@ pub struct HostRow {
 }
 
 impl HostRow {
+    fn smart_report(&self) -> Option<homeostat_common::smart::SmartReport> {
+        serde_json::from_str(self.smart.as_deref()?).ok()
+    }
+
+    pub fn bad_disks(&self) -> Option<crate::smart::Bad> {
+        crate::smart::bad(&self.smart_report()?)
+    }
+
+    /// La dernière vérification a échoué, et il y a toujours quelque chose à vérifier.
+    pub fn check_failed(&self) -> bool {
+        self.has_checks && self.last_check_status.as_deref() == Some("failed")
+    }
+
     /// Ne garde que ce que le compte peut lire. `None` : host invisible pour lui.
     fn seen_by(mut self, u: &CurrentUser) -> Option<Self> {
         let a = &u.access;
@@ -129,6 +163,11 @@ impl HostRow {
             self.security_updates = 0;
             self.banned_updates = 0;
             self.held_updates = 0;
+            self.exploited_updates = 0;
+            self.last_check_id = None;
+            self.last_check_status = None;
+            self.last_check_at = None;
+            self.last_check_error = None;
             self.last_patch_id = None;
             self.last_patch_status = None;
             self.last_patch_at = None;
@@ -175,8 +214,19 @@ SELECT h.id, h.name, h.os, h.group_id, g.name AS group_name, g.color AS group_co
        (SELECT j.id FROM jobs j WHERE j.host_id = h.id AND j.kind = 'containers' AND j.status IN ('success','failed') ORDER BY j.id DESC LIMIT 1) AS last_containers_id,
        (SELECT j.status FROM jobs j WHERE j.host_id = h.id AND j.kind = 'containers' AND j.status IN ('success','failed') ORDER BY j.id DESC LIMIT 1) AS last_containers_status,
        (SELECT j.finished_at FROM jobs j WHERE j.host_id = h.id AND j.kind = 'containers' AND j.status IN ('success','failed') ORDER BY j.id DESC LIMIT 1) AS last_containers_at,
-       (SELECT j.error FROM jobs j WHERE j.host_id = h.id AND j.kind = 'containers' AND j.status IN ('success','failed') ORDER BY j.id DESC LIMIT 1) AS last_containers_error
+       (SELECT j.error FROM jobs j WHERE j.host_id = h.id AND j.kind = 'containers' AND j.status IN ('success','failed') ORDER BY j.id DESC LIMIT 1) AS last_containers_error,
+       (SELECT COUNT(*) FROM updates u WHERE u.host_id = h.id AND u.banned IS NULL AND u.exploited = 1) AS exploited_updates,
+       {HAS_CHECKS} AS has_checks,
+       (SELECT j.id FROM jobs j WHERE j.host_id = h.id AND j.kind = 'check' AND j.status IN ('success','failed') ORDER BY j.id DESC LIMIT 1) AS last_check_id,
+       (SELECT j.status FROM jobs j WHERE j.host_id = h.id AND j.kind = 'check' AND j.status IN ('success','failed') ORDER BY j.id DESC LIMIT 1) AS last_check_status,
+       (SELECT j.finished_at FROM jobs j WHERE j.host_id = h.id AND j.kind = 'check' AND j.status IN ('success','failed') ORDER BY j.id DESC LIMIT 1) AS last_check_at,
+       (SELECT j.error FROM jobs j WHERE j.host_id = h.id AND j.kind = 'check' AND j.status IN ('success','failed') ORDER BY j.id DESC LIMIT 1) AS last_check_error,
+       h.hooks, h.smart, h.support_notified
 FROM hosts h LEFT JOIN groups g ON g.id = h.group_id";
+
+fn host_select() -> String {
+    HOST_SELECT.replace("{HAS_CHECKS}", crate::hooks::HAS_CHECKS)
+}
 
 /// Host en ligne ? Tant que le serveur vient de démarrer, les agents n'ont pas encore rappelé :
 /// l'état d'avant l'arrêt est gardé. Sinon la console et Zabbix annonceraient tout le parc
@@ -201,6 +251,13 @@ fn compute_state(st: &AppState, h: &mut HostRow) {
         &list(&h.ignored_units)
     ))
     .to_string();
+    h.disk_health = h.smart_report().map(|r| crate::smart::describe(&r));
+    h.support = crate::support::of(
+        &h.os,
+        h.os_name.as_deref().unwrap_or_default(),
+        h.os_version.as_deref().unwrap_or_default(),
+        crate::support::today(),
+    );
     h.reboot_late =
         h.reboot_pending_since.is_some() && h.reboot_late_notified == crate::health::LATE_ALERTED;
     h.docker_issue = h
@@ -225,6 +282,7 @@ fn compute_state(st: &AppState, h: &mut HostRow) {
     } else if h.last_patch_status.as_deref() == Some("failed")
         || h.update_error.is_some()
         || h.reboot_late
+        || h.check_failed()
     {
         "error".into()
     } else {
@@ -234,7 +292,8 @@ fn compute_state(st: &AppState, h: &mut HostRow) {
 
 pub async fn load_hosts(st: &AppState) -> sqlx::Result<Vec<HostRow>> {
     let mut rows: Vec<HostRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "{HOST_SELECT} ORDER BY h.name"
+        "{} ORDER BY h.name",
+        host_select()
     )))
     .fetch_all(&st.db)
     .await?;
@@ -243,12 +302,14 @@ pub async fn load_hosts(st: &AppState) -> sqlx::Result<Vec<HostRow>> {
 }
 
 pub async fn load_host(st: &AppState, id: &str) -> ApiResult<HostRow> {
-    let mut h: HostRow =
-        sqlx::query_as(sqlx::AssertSqlSafe(format!("{HOST_SELECT} WHERE h.id = ?")))
-            .bind(id)
-            .fetch_optional(&st.db)
-            .await?
-            .ok_or_else(ApiError::not_found)?;
+    let mut h: HostRow = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "{} WHERE h.id = ?",
+        host_select()
+    )))
+    .bind(id)
+    .fetch_optional(&st.db)
+    .await?
+    .ok_or_else(ApiError::not_found)?;
     compute_state(st, &mut h);
     Ok(h)
 }
@@ -652,6 +713,7 @@ pub async fn delete_host(
         .bind(&id)
         .execute(&st.db)
         .await?;
+    crate::hooks::remove(&st.db, "host", &id).await?;
     sqlx::query("DELETE FROM hosts WHERE id = ?")
         .bind(&id)
         .execute(&st.db)
@@ -717,20 +779,23 @@ pub async fn host_packages(
         .collect::<Vec<_>>())))
 }
 
-type HostUpdateRow = (
-    String,
-    String,
-    Option<String>,
-    Option<String>,
-    String,
-    i64,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    i64,
-);
+#[derive(sqlx::FromRow)]
+struct HostUpdateRow {
+    update_id: String,
+    name: String,
+    current_version: Option<String>,
+    new_version: Option<String>,
+    source: String,
+    security: bool,
+    kb: Option<String>,
+    severity: Option<String>,
+    origin: Option<String>,
+    category: Option<String>,
+    banned: Option<String>,
+    held: bool,
+    repo: Option<String>,
+    cves: String,
+}
 
 pub async fn host_updates(
     State(st): State<Shared>,
@@ -739,42 +804,55 @@ pub async fn host_updates(
 ) -> ApiResult<Json<Value>> {
     host_for(&st, &u, &id, Area::Patches, Right::Read).await?;
     let rows: Vec<HostUpdateRow> = sqlx::query_as(
-        "SELECT update_id, name, current_version, new_version, source, security, kb, severity, origin, category, banned, held FROM updates
-         WHERE host_id = ? ORDER BY held, banned IS NOT NULL, security DESC, name",
+        "SELECT update_id, name, current_version, new_version, source, security, kb, severity, origin, category, banned, held, repo, cves
+         FROM updates WHERE host_id = ? ORDER BY held, banned IS NOT NULL, exploited DESC, security DESC, name",
     )
     .bind(&id)
     .fetch_all(&st.db)
     .await?;
-    Ok(Json(json!(rows
-        .into_iter()
-        .map(
-            |(uid, name, cur, new, source, sec, kb, sev, origin, category, banned, held)| {
-                let u = homeostat_common::AvailableUpdate {
-                    id: uid.clone(),
-                    name: name.clone(),
-                    current_version: cur.clone(),
-                    new_version: new.clone(),
-                    source: serde_json::from_value(json!(source))
-                        .unwrap_or(homeostat_common::PackageSource::Apt),
-                    security: sec != 0,
-                    kb: kb.clone(),
-                    severity: None,
-                    origin: origin.clone(),
-                    category: category.clone(),
-                    held: false,
-                };
-                let cats: Vec<Value> = homeostat_common::update_categories(&u)
-                    .into_iter()
-                    .map(|c| json!({"id": c.as_str(), "label": c.label()}))
-                    .collect();
-                json!({
-                    "id": uid, "name": name, "current_version": cur, "new_version": new,
-                    "source": source, "security": sec != 0, "kb": kb, "severity": sev,
-                    "origin": origin, "categories": cats, "banned": banned, "held": held != 0
-                })
-            }
-        )
-        .collect::<Vec<_>>())))
+    let list = rows.into_iter().map(|r| {
+        let u = homeostat_common::AvailableUpdate {
+            id: r.update_id,
+            name: r.name,
+            current_version: r.current_version,
+            new_version: r.new_version,
+            source: serde_json::from_value(json!(r.source)).unwrap_or_default(),
+            kb: r.kb,
+            origin: r.origin,
+            category: r.category,
+            ..Default::default()
+        };
+        let cats: Vec<Value> = homeostat_common::update_categories(&u)
+            .into_iter()
+            .map(|c| json!({"id": c.as_str(), "label": c.label()}))
+            .collect();
+        let cves: Value = serde_json::from_str(&r.cves).unwrap_or(json!([]));
+        json!({
+            "id": u.id, "name": u.name, "current_version": u.current_version, "new_version": u.new_version,
+            "source": r.source, "security": r.security, "kb": u.kb, "severity": r.severity,
+            "origin": u.origin, "repo": r.repo, "cves": cves, "categories": cats, "banned": r.banned,
+            "held": r.held
+        })
+    });
+    Ok(Json(list.collect()))
+}
+
+/// Dépôts apt de la machine. `null` : agent trop ancien, ou Windows.
+pub async fn host_repos(
+    State(st): State<Shared>,
+    u: CurrentUser,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    host_for(&st, &u, &id, Area::Patches, Right::Read).await?;
+    let repos: Option<String> = sqlx::query_scalar("SELECT repos FROM hosts WHERE id = ?")
+        .bind(&id)
+        .fetch_one(&st.db)
+        .await?;
+    Ok(Json(
+        repos
+            .and_then(|r| serde_json::from_str(&r).ok())
+            .unwrap_or(Value::Null),
+    ))
 }
 
 pub async fn host_containers(
@@ -939,6 +1017,7 @@ async fn build_kind(
     Ok(match a.action.as_str() {
         "scan" => JobKind::Scan,
         "agent" => scripts::agent_job(st, host_id).await?,
+        "check" => crate::hooks::check_job(&st.db, host_id).await?,
         "containers" => containers::manual(st, host_id, group_id, &a.only).await?,
         "reboot" => JobKind::Reboot,
         "upgrade" => {
@@ -951,6 +1030,8 @@ async fn build_kind(
                 sources,
                 blocked,
                 autoremove,
+                before,
+                after,
                 ..
             } = p.job_kind(&bans)
             else {
@@ -975,6 +1056,8 @@ async fn build_kind(
                 only: a.only.clone(),
                 blocked,
                 autoremove,
+                before,
+                after,
             }
         }
         "repair" if !a.apply => JobKind::Repair {
@@ -1013,7 +1096,7 @@ async fn build_kind(
         }
         _ => {
             return Err(ApiError::bad(
-                "action inconnue (scan, upgrade, reboot, repair, containers, agent)",
+                "action inconnue (scan, upgrade, reboot, repair, containers, agent, check)",
             ))
         }
     })
@@ -1412,6 +1495,7 @@ pub async fn delete_group(
         .bind(id.to_string())
         .execute(&st.db)
         .await?;
+    crate::hooks::remove(&st.db, "group", &id.to_string()).await?;
     sqlx::query("DELETE FROM groups WHERE id = ?")
         .bind(id)
         .execute(&st.db)
