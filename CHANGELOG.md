@@ -5,7 +5,7 @@
 This file and its French version feed the GitHub Release descriptions: one section per version, latest first.
 CI rejects a version that is missing from either file.
 
-## Unreleased
+## 0.3.15
 
 - **Vulnerabilities (CVE) now optional**: off by default, on installation and on upgrade. To turn them on: **Integrations → Vulnerabilities (CVE)**, where the download volume and the memory used are announced first.
 - **Debian vulnerabilities**: the list used by 0.3.14 stopped in October 2024. Homeostat now reads the one that is maintained, and refuses a list that is too old instead of calling it up to date.
@@ -22,6 +22,7 @@ CI rejects a version that is missing from either file.
 - **Vulnerabilities (CVE)**: turn them back on if you used them. The old lists are deleted.
 - **Agents**: "Update the agent" for LXC containers, `smartmontools` and virtual disks.
 - **Raspberry Pi in alert because of `smartmontools`**: `sudo apt remove smartmontools`.
+- **Database**: one automatic migration at startup, which only deletes the vulnerability lists. To go back to 0.3.14 afterwards, restore a backup made before.
 
 ## 0.3.14
 

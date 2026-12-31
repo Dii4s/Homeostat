@@ -1652,6 +1652,8 @@ bloquée, et garde le fichier en place.
 * **0.3.13** : processeur et mémoire demandent un agent 0.3.13.
 * **0.3.14** : dépôts, failles Debian, scripts, vérifications et santé des disques demandent un agent 0.3.14. Le serveur
   télécharge les listes de failles par défaut (plus depuis la 0.3.15).
+* **0.3.15** : redémarrage des conteneurs LXC, `smartmontools` et disques virtuels demandent un agent 0.3.15. Failles (CVE)
+  à réactiver si vous les utilisiez.
 
 ### Dépannage
 

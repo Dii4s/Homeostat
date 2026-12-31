@@ -5,7 +5,7 @@
 Ce fichier et sa version anglaise alimentent la description des Releases GitHub : une section par version, la plus récente
 en haut. La CI refuse une version absente de l'un des deux.
 
-## À venir
+## 0.3.15
 
 - **Failles (CVE) facultatives** : désactivées par défaut, à l'installation comme à la mise à niveau. Pour les activer : **Intégrations → Failles (CVE)**, où le volume téléchargé et la mémoire utilisée sont annoncés avant.
 - **Failles Debian** : la liste utilisée par la 0.3.14 s'arrêtait à octobre 2024. Homeostat lit maintenant celle qui est tenue à jour, et refuse une liste trop ancienne au lieu de la croire à jour.
@@ -22,6 +22,7 @@ en haut. La CI refuse une version absente de l'un des deux.
 - **Failles (CVE)** : à réactiver si vous les utilisiez. Les anciennes listes sont effacées.
 - **Agents** : « Mettre à jour l'agent » pour les conteneurs LXC, `smartmontools` et les disques virtuels.
 - **Raspberry Pi en alerte à cause de `smartmontools`** : `sudo apt remove smartmontools`.
+- **Base de données** : une migration automatique au démarrage, qui n'efface que les listes de failles. Pour revenir ensuite à la 0.3.14, il faut restaurer une sauvegarde faite avant.
 
 ## 0.3.14
 

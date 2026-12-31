@@ -1643,6 +1643,8 @@ Before that, or if the agent no longer answers:
 * **0.3.13**: processor and memory need a 0.3.13 agent.
 * **0.3.14**: repositories, Debian vulnerabilities, scripts, checks and disk health need a 0.3.14 agent. The server downloads
   the vulnerability lists by default (no longer since 0.3.15).
+* **0.3.15**: LXC container reboots, `smartmontools` and virtual disks need a 0.3.15 agent. Turn vulnerabilities (CVE)
+  back on if you used them.
 
 ### Troubleshooting
 
