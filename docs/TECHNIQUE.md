@@ -228,7 +228,7 @@ d'installation : `homeostat-server info` l'affiche aussi en CLI.
    Le serveur génère un **jeton aléatoire 192 bits**, n'en stocke que le **SHA-256**, valable
    `enroll_token_hours` (24 h par défaut), **à usage unique**.
 2. L'UI affiche une commande prête à copier :
-   * **Debian** : `curl -k --pinnedpubkey 'sha256//<clé publique 7171>' https://srv:7171/install.sh | sudo bash -s -- …`
+   * **Debian** : `curl -k --pinnedpubkey 'sha256//<clé publique 7171>' https://srv:7171/install.sh | $([ $(id -u) = 0 ] || echo sudo) bash -s -- …` (`sudo` seulement si l'on n'est pas root)
      → `curl` refuse la connexion si la clé publique du serveur ne correspond pas (anti-MITM
      sans CA publique).
    * **Windows** : PowerShell (admin) qui installe un `ServerCertificateValidationCallback`
@@ -898,9 +898,10 @@ redémarrer. Il porte sur tout le parc.
 Relevé au plus toutes les 6 heures (agent ≥ 0.3.14), dans l'onglet **Système**. Rien n'est relevé dans un conteneur ni sur un disque
 virtuel.
 
-* **Debian** : `smartctl`, du paquet `smartmontools`, présent dans les dépôts de Debian. S'il manque sur une machine physique, un bouton
+* **Debian** : `smartctl`, du paquet `smartmontools`, présent dans les dépôts de Debian. S'il manque sur une machine qui a un disque lisible (ni carte SD, ni clé USB), un bouton
   l'installe : panneau *Santé des disques*, ou action groupée de la page **Hosts** (job `disk_tools`). Homeostat ne l'installe
-  jamais de lui-même. Un disque en veille n'est pas réveillé.
+  jamais de lui-même. Un disque en veille n'est pas réveillé. Le paquet lance aussi `smartd` : s'il s'arrête en erreur faute de disque à
+  surveiller, son service est désactivé, et la tâche le dit. L'usure n'est pas montrée si `smartctl` ne connaît pas le modèle du disque.
 * **Windows** : `Get-PhysicalDisk` et ses compteurs de fiabilité, sans rien installer.
 
 | Verdict | Quand |
@@ -947,7 +948,7 @@ du serveur, à la reprise d'un dossier réglé en 0.3.4).
 ### Intégrations
 
 Page **Intégrations** : services extérieurs reliés au serveur. Les appels partent du **serveur**, jamais des
-agents. Tout est désactivé par défaut sauf les failles (CVE), et un service désactivé n'est pas contacté. Chaque carte donne le dernier
+agents. Tout est désactivé par défaut, et un service désactivé n'est pas contacté. Chaque carte donne le dernier
 contact réussi et la dernière erreur. Seul un administrateur règle une intégration ; chaque changement est audité.
 Les jetons sont chiffrés avec `pki/secrets.key` et ne ressortent ni dans l'API, ni dans les journaux, ni dans
 l'audit. Une intégration en panne n'arrête ni les agents, ni les patchs, ni l'interface.
@@ -958,12 +959,16 @@ Chaque MAJ en attente porte les failles qu'elle corrige, avec leur note CVSS et 
 des attaques. Le serveur télécharge une fois par jour des **listes publiques entières** et fait le rapprochement lui-même : ni les
 noms des machines ni leurs paquets ne sortent.
 
-* **Debian** : liste OSV de chaque version présente dans le parc (45 Mo environ pour Debian 13), reprise du suivi de sécurité de Debian. Une faille
+* **Facultatif** : rien n'est téléchargé tant qu'un administrateur ne l'a pas activé dans **Intégrations**. Volume : 100 Mo par jour
+  avec des machines Debian ; avec des machines Windows, 200 Mo la première fois, puis 50 Mo par jour. Mémoire : environ 100 Mo de
+  plus pendant le téléchargement, 20 Mo ensuite. Disque : 100 Mo le temps de lire les listes.
+* **Debian** : liste OSV de toutes les versions de Debian, reprise du suivi de sécurité de Debian ; seules celles du parc sont gardées. Une faille
   est montrée si la version corrigée est entre celle installée et celle proposée. Celles que Debian juge sans importance sont
   écartées. Seuls les agents ≥ 0.3.14 envoient le paquet source nécessaire.
-* **Windows** : bulletins du MSRC des 4 derniers mois, par numéro de KB. Rien pour winget.
+* **Windows** : bulletins du MSRC des 4 derniers mois, par numéro de KB. Celui du mois est repris chaque jour, les autres chaque semaine. Rien pour winget.
 * **Accès sortant du serveur** : `osv-vulnerabilities.storage.googleapis.com`, `raw.githubusercontent.com`, `api.msrc.microsoft.com`, en HTTPS.
-* Une liste inchangée n'est pas reprise. Après un échec, nouvel essai 2 heures plus tard ; les listes précédentes restent en service.
+* Une liste inchangée n'est pas reprise. Source injoignable : nouvel essai 2 heures plus tard. Réponse illisible : le lendemain. Les listes précédentes restent en service.
+* Une liste que sa source ne tient plus à jour (Debian : plus de 14 jours ; CISA : plus de 60) est refusée, avec sa date dans *Dernière erreur*.
 * **Conservation** : 7 jours au plus, réglable de 1 à 90 (`keep_days`). Chaque téléchargement remplace la liste précédente. Une liste
   qui n'a pas été renouvelée dans ce délai est effacée, avec les failles qu'elle montrait : serveur sans accès sortant, version de
   Debian qui n'est plus dans le parc, vieux bulletin Windows.
@@ -1080,7 +1085,7 @@ patch, Docker) se taisent. Le modèle marche aussi avec un serveur plus ancien :
 
 **Intégrations → Homepage → Créer le bloc à coller** : le bloc va dans le `services.yaml` de Homepage. Il utilise son widget
 `customapi`, sans rien installer. Le jeton n'est affiché qu'une fois, ne sert qu'à cette lecture et est indépendant de
-celui de Zabbix. L'adresse doit être joignable depuis le serveur de Homepage.
+celui de Zabbix. L'adresse doit être joignable depuis le serveur de Homepage : elle se change dans la fenêtre, avant de copier le bloc.
 
 | Case | Nombre de machines |
 |---|---|
@@ -1646,7 +1651,7 @@ bloquée, et garde le fichier en place.
 * **0.3.11**, **0.3.12** : rien à faire sur les agents 0.3.10.
 * **0.3.13** : processeur et mémoire demandent un agent 0.3.13.
 * **0.3.14** : dépôts, failles Debian, scripts, vérifications et santé des disques demandent un agent 0.3.14. Le serveur
-  télécharge les listes de failles par défaut.
+  télécharge les listes de failles par défaut (plus depuis la 0.3.15).
 
 ### Dépannage
 

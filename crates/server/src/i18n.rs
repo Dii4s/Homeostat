@@ -372,6 +372,10 @@ mod tests {
             en.tr("désactivée, jeton inchangé"),
             "disabled, token unchanged"
         );
+        assert_eq!(
+            en.tr("osv.example : liste trop ancienne, datée du 2024-10-04 ; api.example : format inattendu (application/xml)"),
+            "osv.example: list too old, dated 2024-10-04; api.example: unexpected format (application/xml)"
+        );
         // Inconnu, ou déjà traduit : inchangé. En français : rien ne change.
         for s in [
             "",

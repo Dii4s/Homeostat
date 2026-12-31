@@ -1,6 +1,7 @@
 //! Essais des vraies routes : qui voit quoi, qui peut faire quoi, double authentification.
 
 mod busy;
+mod cves;
 mod fleet;
 mod hooks;
 mod portainer;
@@ -51,6 +52,9 @@ impl App {
         cfg.server.public_host = "patch.lan".into();
         // Une connexion vérifie la version publiée : jamais le vrai GitHub depuis un test.
         cfg.integrations.github_api = "http://127.0.0.1:9".into();
+        cfg.integrations.osv_url = "http://127.0.0.1:9".into();
+        cfg.integrations.kev_url = "http://127.0.0.1:9".into();
+        cfg.integrations.msrc_url = "http://127.0.0.1:9".into();
         set(&mut cfg);
         let _ = crate::pki::ring_provider().install_default();
         let pki = crate::pki::Pki::load_or_create(&cfg.pki_dir(), &crate::sans(&cfg)).unwrap();

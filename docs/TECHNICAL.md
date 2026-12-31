@@ -227,7 +227,7 @@ command; `homeostat-server info` also prints it on the command line.
    The server generates a **192-bit random token**, stores only its **SHA-256**, valid for
    `enroll_token_hours` (24 h by default), **single use**.
 2. The UI shows a command ready to copy:
-   * **Debian**: `curl -k --pinnedpubkey 'sha256//<7171 public key>' https://srv:7171/install.sh | sudo bash -s -- …`
+   * **Debian**: `curl -k --pinnedpubkey 'sha256//<7171 public key>' https://srv:7171/install.sh | $([ $(id -u) = 0 ] || echo sudo) bash -s -- …` (`sudo` only when not root)
      → `curl` refuses the connection if the server's public key does not match (anti-MITM without a
      public CA).
    * **Windows**: PowerShell (admin) that sets a `ServerCertificateValidationCallback` comparing the
@@ -893,9 +893,10 @@ fleet.
 Read every 6 hours at most (agent ≥ 0.3.14), in the **System** tab. Nothing is read in a container or on a virtual
 disk.
 
-* **Debian**: `smartctl`, from the `smartmontools` package, available in Debian's repositories. If it is missing on a physical machine, a button
+* **Debian**: `smartctl`, from the `smartmontools` package, available in Debian's repositories. If it is missing on a machine with a readable disk (not an SD card or a USB stick), a button
   installs it: *Disk health* panel, or group action of the **Hosts** page (`disk_tools` job). Homeostat never installs it
-  on its own. A sleeping disk is not woken up.
+  on its own. A sleeping disk is not woken up. The package also starts `smartd`: if it stops with an error for lack of a disk to
+  watch, its service is disabled, and the job says so. Wear is not shown if `smartctl` does not know the disk model.
 * **Windows**: `Get-PhysicalDisk` and its reliability counters, with nothing to install.
 
 | Verdict | When |
@@ -943,7 +944,7 @@ server's disk, when taking over a folder set in 0.3.4).
 ### Integrations
 
 **Integrations** page: external services connected to the server. Calls come from the **server**, never from the
-agents. Everything is off by default except vulnerabilities (CVE), and a disabled service is not contacted. Each card gives the last successful
+agents. Everything is off by default, and a disabled service is not contacted. Each card gives the last successful
 contact and the last error. Only an administrator configures an integration; every change is audited.
 Tokens are encrypted with `pki/secrets.key` and do not come out in the API, the logs or the audit. An integration
 that is down stops neither the agents, nor patches, nor the interface.
@@ -954,12 +955,16 @@ Each pending update carries the vulnerabilities it fixes, with their CVSS score 
 attacks. Once a day the server downloads **whole public lists** and does the matching itself: neither the
 names of the machines nor their packages leave it.
 
-* **Debian**: OSV list of each release present in the fleet (about 45 MB for Debian 13), taken from Debian's security tracker. A vulnerability
+* **Optional**: nothing is downloaded until an administrator turns it on in **Integrations**. Volume: 100 MB a day with
+  Debian machines; with Windows machines, 200 MB the first time, then 50 MB a day. Memory: about 100 MB more
+  during the download, 20 MB afterwards. Disk: 100 MB while the lists are read.
+* **Debian**: OSV list of all Debian releases, taken from Debian's security tracker; only those of the fleet are kept. A vulnerability
   is shown if the fixed version lies between the installed one and the one offered. Those Debian considers unimportant are
   left out. Only agents ≥ 0.3.14 send the source package this needs.
-* **Windows**: MSRC bulletins of the last 4 months, by KB number. Nothing for winget.
+* **Windows**: MSRC bulletins of the last 4 months, by KB number. The current month is read again every day, the others every week. Nothing for winget.
 * **Outgoing access from the server**: `osv-vulnerabilities.storage.googleapis.com`, `raw.githubusercontent.com`, `api.msrc.microsoft.com`, over HTTPS.
-* An unchanged list is not downloaded again. After a failure, new attempt 2 hours later; the previous lists stay in use.
+* An unchanged list is not downloaded again. Source unreachable: new attempt 2 hours later. Unreadable answer: the next day. The previous lists stay in use.
+* A list its source no longer maintains (Debian: more than 14 days old; CISA: more than 60) is refused, with its date in *Last error*.
 * **Retention**: 7 days at most, adjustable from 1 to 90 (`keep_days`). Each download replaces the previous list. A list
   that was not renewed within this time is deleted, with the vulnerabilities it showed: server without outgoing access, Debian release
   no longer in the fleet, old Windows bulletin.
@@ -1081,7 +1086,7 @@ patch, Docker) stay quiet. The template also works with an older server: the ite
 
 **Integrations → Homepage → Create the block to paste**: the block goes into Homepage's `services.yaml`. It uses its
 `customapi` widget, with nothing to install. The token is shown only once, is only good for this reading and is separate
-from the Zabbix one. The address must be reachable from the Homepage server.
+from the Zabbix one. The address must be reachable from the Homepage server: it can be changed in the window, before copying the block.
 
 | Box | Number of machines |
 |---|---|
@@ -1637,7 +1642,7 @@ Before that, or if the agent no longer answers:
 * **0.3.11**, **0.3.12**: nothing to do on 0.3.10 agents.
 * **0.3.13**: processor and memory need a 0.3.13 agent.
 * **0.3.14**: repositories, Debian vulnerabilities, scripts, checks and disk health need a 0.3.14 agent. The server downloads
-  the vulnerability lists by default.
+  the vulnerability lists by default (no longer since 0.3.15).
 
 ### Troubleshooting
 

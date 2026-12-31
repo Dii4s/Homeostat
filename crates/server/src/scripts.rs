@@ -244,8 +244,9 @@ fn commands_for(st: &AppState, url: String, token: &str) -> InstallCommands {
     let ca = &st.pki.ca_fingerprint;
     let pin = &st.pki.server_spki_pin;
     let thumb = &st.pki.server_cert_sha256;
+    // Une Debian minimale ou un conteneur Proxmox n'a pas sudo : on y est déjà root.
     let debian = format!(
-        "curl -fsSL -k --pinnedpubkey '{pin}' {url}/install.sh | sudo bash -s -- --server {url} --token {token} --ca-fingerprint {ca} --pin '{pin}'"
+        "curl -fsSL -k --pinnedpubkey '{pin}' {url}/install.sh | $([ $(id -u) = 0 ] || echo sudo) bash -s -- --server {url} --token {token} --ca-fingerprint {ca} --pin '{pin}'"
     );
     let windows = format!(
         "$fp='{thumb}'; [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; \

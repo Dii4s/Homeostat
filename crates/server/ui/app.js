@@ -121,7 +121,7 @@ async function copyText(text) {
 }
 function copyBtn(text) {
   const id = 'cp' + Math.random().toString(36).slice(2);
-  setTimeout(() => { const b = document.getElementById(id); if (b) b.onclick = () => copyText(text); });
+  setTimeout(() => { const b = document.getElementById(id); if (b) b.onclick = () => copyText(typeof text === 'function' ? text() : text); });
   return T`<button class="btn small" type="button" id="${id}">${ico('copy', 's')}Copier</button>`;
 }
 
@@ -1060,14 +1060,15 @@ function supportText(s) {
   return s.state === 'lts' ? T`jusqu'au ${day(s.end)}, par l'équipe LTS` : T`jusqu'au ${day(s.end)}`;
 }
 const badDisks = (h) => ((h.disk_health || {}).disks || []).filter((d) => ['worn', 'failing'].includes(d.state));
-const diskName = (d) => (d.model ? `${d.device} (${d.model})` : d.device);
+const diskDevice = (d) => (/^\d+$/.test(d.device) ? T`Disque ${d.device}` : d.device); // un simple numéro sous Windows
+const diskName = (d) => (d.model ? `${diskDevice(d)} (${d.model})` : diskDevice(d));
 const DISK_STATE = { ok: ['ok', 'circle-check', T('Bon état')], worn: ['warn', 'triangle-alert', T('À surveiller')], failing: ['err', 'circle-x', T('En panne')], unknown: ['', '', T('État inconnu')] };
 const DISK_KIND = { hdd: T('disque dur'), ssd: 'SSD', nvme: 'NVMe' };
 function healthPanel(h) {
   const r = h.disk_health;
-  if (!r || (!r.disks.length && !r.tool_missing)) return '';
+  if (!r) return '';
   const line = (d) => [DISK_KIND[d.kind], d.size_bytes && fmtBytes(d.size_bytes), d.temperature != null && `${d.temperature} °C`, d.hours != null && T`${plural(Math.floor(d.hours / 24), 'jour')} de marche`, d.wear != null && T`usé à ${d.wear} %`].filter(Boolean).join(', ');
-  return T`<section class="panel"><h2>Santé des disques</h2>${r.disks.map((d) => `<div class="disk"><p style="margin:0"><span><b>${esc(d.device)}</b> ${esc(d.model)}</span>${pill(...DISK_STATE[d.state])}</p>
+  return T`<section class="panel"><h2>Santé des disques</h2>${r.disks.length || r.tool_missing ? '' : T('<p class="muted" style="margin:0">Aucun disque lisible sur cette machine.</p>')}${r.disks.map((d) => `<div class="disk"><p style="margin:0"><span><b>${esc(diskDevice(d))}</b> ${esc(d.model)}</span>${pill(...DISK_STATE[d.state])}</p>
       <div class="small muted">${line(d)}</div>${d.why.length ? `<div class="small">${d.why.map(esc).join(', ')}</div>` : ''}</div>`).join('')}
     ${r.tool_missing ? T`<p class="small muted" style="margin:0">Pour lire l'état des disques, il faut le paquet <code>smartmontools</code> sur la machine.</p>${canOn(h, 'patches') ? T('<div class="actions" style="margin-top:10px"><button class="btn small" data-act="disk_tools">Installer smartmontools</button></div>') : ''}` : r.checked_at ? T`<p class="small muted" style="margin:6px 0 0">Relevé ${ago(r.checked_at)}</p>` : ''}</section>`;
 }
@@ -1162,9 +1163,10 @@ function reposPanel(h, repos) {
 // ---------------------------------------------------------------------------
 // Scripts d'un patch et services à vérifier (groupe ou host, administrateurs)
 // ---------------------------------------------------------------------------
-const CHECK = { service: [T('Service démarré'), 'name', 'nginx'], port: [T('Port ouvert'), 'port', '443'], web: [T('Page web qui répond'), 'url', 'https://localhost/'] };
-function checkRow(c) {
-  const [, key, ex] = CHECK[c.type];
+const CHECK = { service: [T('Service démarré'), 'name', 'nginx', 'Spooler'], port: [T('Port ouvert'), 'port', '443'], web: [T('Page web qui répond'), 'url', 'https://localhost/'] };
+const checkExample = (type, win) => (win && CHECK[type][3]) || CHECK[type][2];
+function checkRow(c, win) {
+  const key = CHECK[c.type][1], ex = checkExample(c.type, win);
   return T`<div class="check-row"><select aria-label="Type de vérification">${Object.entries(CHECK).map(([k, [l]]) => `<option value="${k}" ${k === c.type ? 'selected' : ''}>${l}</option>`).join('')}</select>
     <input aria-label="Service, port ou adresse" value="${esc(c[key] ?? '')}" placeholder="${ex}" maxlength="1024"><button type="button" class="icon-btn" data-rm title="Retirer" aria-label="Retirer">${ico('x', 's')}</button></div>`;
 }
@@ -1172,6 +1174,7 @@ async function hooksEditor(el, scope, id, h, after) {
   const { own, group } = await api('GET', `/hooks/${scope}/${id}`);
   if (!el.isConnected) return;
   const from = own ? null : group && group.hooks, v = own || from || { before: '', after: '', checks: [] };
+  const win = !!h && h.os === 'windows';
   const shell = !h ? T('Bash sous Linux, PowerShell sous Windows') : h.os === 'windows' ? 'PowerShell' : 'Bash';
   const note = scope === 'group' ? T('S\'appliquent à toutes les machines du groupe, sauf à celles qui ont leurs propres réglages.')
     : own && group ? T('Réglages <b>propres</b> à ce host : ceux du groupe ne s\'appliquent pas.')
@@ -1179,17 +1182,17 @@ async function hooksEditor(el, scope, id, h, after) {
   const old = h && h.hooks == null ? T('<div class="alert warn">L\'agent de cette machine est trop ancien : mettez-le à jour, sinon un patch avec scripts sera refusé.</div>')
     : h && h.hooks === false ? T('<div class="alert warn">Cette machine refuse les scripts (<code>scripts = false</code> dans agent.toml). Un patch avec scripts échouera ; les vérifications fonctionnent.</div>') : '';
   el.innerHTML = T`${old}${note && `<div class="alert">${note}</div>`}<form id="hk">
-      <label>Script avant le patch<textarea name="before" class="mono" spellcheck="false" maxlength="65536" placeholder="docker stop app">${esc(v.before)}</textarea><span class="small muted hint">S'il échoue, le patch est annulé.</span></label>
-      <label>Script après le patch<textarea name="after" class="mono" spellcheck="false" maxlength="65536" placeholder="docker start app">${esc(v.after)}</textarea><span class="small muted hint">Lancé même si le patch échoue, avant un éventuel redémarrage. <code>HOMEOSTAT_RESULT</code> vaut success, failed ou cancelled.</span></label>
+      <label>Script avant le patch<textarea name="before" class="mono" spellcheck="false" maxlength="65536" placeholder="${win ? T('Stop-Service Spooler') : T('docker stop app')}">${esc(v.before)}</textarea><span class="small muted hint">S'il échoue, le patch est annulé.</span></label>
+      <label>Script après le patch<textarea name="after" class="mono" spellcheck="false" maxlength="65536" placeholder="${win ? T('Start-Service Spooler') : T('docker start app')}">${esc(v.after)}</textarea><span class="small muted hint">Lancé même si le patch échoue, avant un éventuel redémarrage. <code>HOMEOSTAT_RESULT</code> vaut success, failed ou cancelled.</span></label>
       <p class="small muted" style="margin:-4px 0 16px">${shell}, avec tous les droits sur la machine, 30 minutes au plus.</p>
       <h3 style="margin:0 0 4px">Vérifier après le patch</h3><p class="small muted" style="margin:0 0 10px">Facultatif. Une alerte s'ouvre si quelque chose ne répond pas dans les 2 minutes ; après un redémarrage, la vérification attend le retour de la machine.</p>
-      <div id="hk-checks">${v.checks.map(checkRow).join('')}</div>
+      <div id="hk-checks">${v.checks.map((c) => checkRow(c, win)).join('')}</div>
       <button type="button" class="btn small" id="hk-add">${ico('plus', 's')}Ajouter une vérification</button>
       <div class="actions" style="margin-top:18px"><button class="btn primary" type="submit">Enregistrer</button>${own ? `<button type="button" class="btn" id="hk-reset">${group ? T('Revenir aux réglages du groupe') : T('Tout retirer')}</button>` : ''}</div></form>`;
   const f = $('#hk', el), list = $('#hk-checks', el);
-  $('#hk-add', el).onclick = () => { list.insertAdjacentHTML('beforeend', checkRow({ type: 'service' })); $('.check-row:last-child input', list).focus(); };
+  $('#hk-add', el).onclick = () => { list.insertAdjacentHTML('beforeend', checkRow({ type: 'service' }, win)); $('.check-row:last-child input', list).focus(); };
   list.onclick = (e) => { if (e.target.closest('[data-rm]')) e.target.closest('.check-row').remove(); };
-  list.onchange = (e) => { if (e.target.tagName === 'SELECT') { const i = $('input', e.target.parentNode); i.value = ''; i.placeholder = CHECK[e.target.value][2]; i.focus(); } };
+  list.onchange = (e) => { if (e.target.tagName === 'SELECT') { const i = $('input', e.target.parentNode); i.value = ''; i.placeholder = checkExample(e.target.value, win); i.focus(); } };
   f.onsubmit = async (e) => {
     e.preventDefault();
     const checks = $$('.check-row', list).map((row) => {
@@ -2625,8 +2628,9 @@ function githubProject(p, done) {
 
 function cveCard(el, c, again) {
   const name = (p) => (p === 'windows' ? 'Windows' : `Debian ${p.split(':')[1]}`);
-  el.innerHTML = T`${integrationHead(T('Failles (CVE)'), c)}<p class="muted" style="margin:0 0 10px">Montre les failles corrigées par chaque mise à jour en attente. Les listes de Debian, de Microsoft et de la CISA sont téléchargées une fois par jour ; rien de votre parc n'est envoyé.</p>
-    <dl class="dl"><dt>Dernier contact</dt><dd>${c.running ? T('<span class="live">Téléchargement en cours</span>') : ago(c.last_ok)}</dd>
+  el.innerHTML = T`${integrationHead(T('Failles (CVE)'), c)}<p class="muted" style="margin:0 0 10px">Montre les failles corrigées par chaque mise à jour en attente. Une fois activé, le serveur télécharge chaque jour les listes de Debian, de Microsoft et de la CISA ; rien de votre parc n'est envoyé.</p>
+    ${c.enabled ? '' : T('<p class="small muted" style="margin:0 0 10px">Environ 100 Mo par jour avec des machines Debian. Avec des machines Windows, environ 200 Mo la première fois, puis 50 Mo par jour.</p>')}
+    <dl class="dl"><dt>Dernier contact</dt><dd>${c.running ? T('<span class="live">Téléchargement en cours</span>') : ago([c.last_ok, ...c.lists.map((l) => l.at)].filter(Boolean).sort().pop())}</dd>
       ${c.last_error ? T`<dt>Dernière erreur</dt><dd>${esc(c.last_error)} <span class="muted">${ago(c.error_at)}</span></dd>` : ''}
       <dt>Listes</dt><dd>${c.lists.map((l) => T`${name(l.product)} : ${l.count.toLocaleString(I18N.locale)} failles <span class="muted">(${ago(l.at)})</span>`).join('<br>') || T('<span class="muted">aucune pour le moment</span>')}</dd>
       <dt>Conservation</dt><dd>${plural(c.keep_days, 'jour')} au plus</dd></dl>
@@ -2635,7 +2639,7 @@ function cveCard(el, c, again) {
     ${isAdmin() ? T`<div class="actions" style="margin-top:12px">${c.enabled ? T('<button class="btn" id="cve-now">Télécharger maintenant</button><button class="btn danger" id="cve-off">Désactiver</button>') : T('<button class="btn primary" id="cve-on">Activer</button>')}</div>` : ''}`;
   const set = (enabled, msg) => run(() => api('PUT', '/integrations/cve', { enabled }), msg).then(again);
   if ($('#cve-keep', el)) $('#cve-keep', el).onsubmit = (e) => { e.preventDefault(); run(() => api('PUT', '/integrations/cve', { enabled: true, keep_days: +e.target.days.value }), T('Durée enregistrée')).then(again); };
-  if ($('#cve-on', el)) $('#cve-on', el).onclick = () => set(true, T('Recherche des failles activée'));
+  if ($('#cve-on', el)) $('#cve-on', el).onclick = async () => { if (await confirmBox(T('Activer les failles'), T('Le premier téléchargement part tout de suite : environ 100 Mo pour Debian, 200 Mo pour Windows, selon les machines du parc. Ensuite, 100 et 50 Mo par jour. Le serveur utilise environ 100 Mo de mémoire en plus pendant le téléchargement, 20 Mo ensuite, et 100 Mo de disque le temps de lire les listes.'), false)) set(true, T('Recherche des failles activée')); };
   if ($('#cve-off', el)) $('#cve-off', el).onclick = async () => { if (await confirmBox(T('Désactiver les failles'), T('Les listes téléchargées sont effacées et les failles ne sont plus affichées.'), false)) set(false, T('Recherche des failles désactivée')); };
   if ($('#cve-now', el)) $('#cve-now', el).onclick = () => run(() => api('POST', '/integrations/cve/check'), T('Téléchargement lancé')).then(again);
 }
@@ -2687,9 +2691,13 @@ function homepageCard(el, p, again) {
   if ($('#hp-new', el)) $('#hp-new', el).onclick = async () => {
     if (p.enabled && !(await confirmBox(T('Refaire le bloc à coller'), T('Un nouveau jeton remplace l\'ancien : Homepage ne lira plus rien tant que son bloc n\'est pas remplacé.'), false))) return;
     const r = await run(() => api('POST', '/homepage/token'));
-    const yaml = homepageYaml(p.url, r.token), file = 'services.yaml';
-    modal(T('Bloc pour Homepage'), T`<p style="margin-top:0">À ajouter dans ${file}, à copier maintenant : le jeton ne sera plus affiché. Il ne donne qu'un accès en lecture à ces compteurs et à cette liste.</p>
-      <div class="cmd-head"><span class="mono small">${file}</span>${copyBtn(yaml)}</div><div class="cmd" id="hp-yaml" style="max-height:46vh;overflow:auto">${esc(yaml)}</div>`, { wide: true, foot: T('<button class="btn primary" data-close>Fermer</button>') });
+    const file = 'services.yaml', yaml = () => homepageYaml(url.value.trim().replace(/\/+$/, '') || p.url, r.token);
+    const m = modal(T('Bloc pour Homepage'), T`<p style="margin-top:0">À ajouter dans ${file}, à copier maintenant : le jeton ne sera plus affiché. Il ne donne qu'un accès en lecture à ces compteurs et à cette liste.</p>
+      <label>Adresse d'Homeostat, vue depuis Homepage<input type="url" id="hp-url" value="${esc(p.url)}" spellcheck="false" autocomplete="off"><span class="small muted hint">Si les compteurs restent à « - », Homepage ne joint pas cette adresse : mettez le nom ou l'adresse IP du serveur sur votre réseau.</span></label>
+      <div class="cmd-head"><span class="mono small">${file}</span>${copyBtn(() => yaml())}</div><div class="cmd" id="hp-yaml" style="max-height:40vh;overflow:auto"></div>`, { wide: true, foot: T('<button class="btn primary" data-close>Fermer</button>') });
+    const url = $('#hp-url', m.root), show = () => { $('#hp-yaml', m.root).textContent = yaml(); };
+    url.oninput = show;
+    show();
     again();
   };
   if ($('#hp-del', el)) $('#hp-del', el).onclick = async () => {

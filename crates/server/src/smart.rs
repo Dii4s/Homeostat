@@ -44,9 +44,14 @@ fn faults(d: &DiskHealth) -> Vec<String> {
 }
 
 fn name(d: &DiskHealth) -> String {
+    // Windows ne donne qu'un numéro.
+    let device = match d.device.parse::<u32>() {
+        Ok(n) => format!("Disque {n}"),
+        Err(_) => d.device.clone(),
+    };
     match d.model.as_str() {
-        "" => d.device.clone(),
-        m => format!("{} ({m})", d.device),
+        "" => device,
+        m => format!("{device} ({m})"),
     }
 }
 

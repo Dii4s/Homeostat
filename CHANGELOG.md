@@ -5,6 +5,24 @@
 This file and its French version feed the GitHub Release descriptions: one section per version, latest first.
 CI rejects a version that is missing from either file.
 
+## Unreleased
+
+- **Vulnerabilities (CVE) now optional**: off by default, on installation and on upgrade. To turn them on: **Integrations → Vulnerabilities (CVE)**, where the download volume and the memory used are announced first.
+- **Debian vulnerabilities**: the list used by 0.3.14 stopped in October 2024. Homeostat now reads the one that is maintained, and refuses a list that is too old instead of calling it up to date.
+- **Windows vulnerabilities**: Microsoft's bulletins were never read, and downloaded for nothing every 2 hours. An unreadable answer is no longer requested again before the next day.
+- **LXC containers**: a reboot is now noticed. Before, a "Reboot not confirmed" alert opened by mistake, and the check after a patch was not run.
+- **`smartmontools`**: offered only if the machine has a readable disk, so no longer on a Raspberry Pi with an SD card. Its service is disabled if it finds nothing to watch, instead of staying failed.
+- **Disk health**: the VirtIO disks of a Windows virtual machine are no longer shown, "0" becomes "Disk 0", "No readable disk" is written when that is the case, and wear is hidden when `smartctl` does not know the model.
+- **Adding a Debian machine**: the command also works as root without `sudo`.
+- **Homepage**: the address of Homeostat can be changed in the window with the block to paste.
+- **Scripts**: PowerShell examples for a Windows machine.
+
+**Upgrade**: the server first, then the agents.
+
+- **Vulnerabilities (CVE)**: turn them back on if you used them. The old lists are deleted.
+- **Agents**: "Update the agent" for LXC containers, `smartmontools` and virtual disks.
+- **Raspberry Pi in alert because of `smartmontools`**: `sudo apt remove smartmontools`.
+
 ## 0.3.14
 
 - **Update sources**: for each Debian machine, the list of its apt repositories, with the file that declares them and whether they answer. Each update shows the repository it comes from. Homeostat changes nothing on the machine.

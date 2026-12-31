@@ -23,7 +23,7 @@ Centralised update management for **Debian** fleets (amd64 and Raspberry Pi arm6
 - **Docker** or **native `.deb` package** deployment (the service is created for you)
 - Rotating log files, full audit trail, output of every patch
 - **Notifications**: e-mail, Discord, Telegram, ntfy, Gotify, webhook, with an optional **weekly summary**
-- **Vulnerabilities (CVE)** fixed by each update, with those already exploited; **apt repositories** of each machine and their state
+- **Vulnerabilities (CVE)** fixed by each update, with those already exploited (optional, off by default); **apt repositories** of each machine and their state
 - **Scripts** before and after a patch, then an optional **check** of services, ports and web pages
 - **End of support** of Debian and Windows, and **disk health** (SMART)
 - **Maintenance mode**: no alerts for a machine while you work on it
@@ -54,7 +54,7 @@ Centralised update management for **Debian** fleets (amd64 and Raspberry Pi arm6
 |---|---|
 | Server, native package | Debian 13 amd64 with `systemd`, plus `curl`, `sudo` and `ca-certificates` |
 | Server, Docker | `git`, and Docker with its Compose plugin (`docker compose version` must answer) |
-| Debian host | `systemd`, plus `curl`, `sudo` and `ca-certificates` |
+| Debian host | `systemd`, plus `curl` and `ca-certificates` (and `sudo` if you do not install as `root`) |
 | Windows host | Nothing to install: Windows PowerShell 5.1 comes with Windows 10, 11 and Server 2016 or later. `winget` is optional, for third-party applications |
 
 A minimal Debian has neither `curl` nor, if a root password was set during installation, `sudo`. As `root` (`su -`), on the server and on each Debian host:
@@ -136,7 +136,7 @@ The installation creates the system user, the directories and the `homeostat-ser
 
 | System | Where to run the command |
 |---|---|
-| Debian 12 or 13, 64-bit Raspberry Pi OS | Terminal on the machine, with a `sudo` account (the command calls `sudo bash`) |
+| Debian 12 or 13, 64-bit Raspberry Pi OS | Terminal on the machine, as `root` or with a `sudo` account |
 | Windows | **PowerShell as administrator** |
 
 The command checks the server's fingerprint, installs the agent as a service (`homeostat-agent` on Debian, `HomeostatAgent` on Windows) and enrols it. The host becomes **Online** in less than a minute, with its inventory: packages, applications, available updates.
@@ -258,7 +258,7 @@ Gestion centralisée des mises à jour pour parcs **Debian** (amd64 et Raspberry
 - Déploiement **Docker** ou **paquet `.deb` natif** (le service se crée tout seul)
 - Journaux fichiers à rotation, audit complet, sortie de chaque patch
 - **Notifications** : e-mail, Discord, Telegram, ntfy, Gotify, webhook, avec un **résumé hebdomadaire** facultatif
-- **Failles (CVE)** corrigées par chaque mise à jour, avec celles déjà exploitées ; **dépôts apt** de chaque machine et leur état
+- **Failles (CVE)** corrigées par chaque mise à jour, avec celles déjà exploitées (facultatif, désactivé par défaut) ; **dépôts apt** de chaque machine et leur état
 - **Scripts** avant et après un patch, puis **vérification** facultative des services, ports et pages web
 - **Fin de support** de Debian et de Windows, et **santé des disques** (SMART)
 - **Mode maintenance** : aucune alerte pour une machine pendant qu'on y travaille
@@ -289,7 +289,7 @@ Gestion centralisée des mises à jour pour parcs **Debian** (amd64 et Raspberry
 |---|---|
 | Serveur, paquet natif | Debian 13 amd64 avec `systemd`, plus `curl`, `sudo` et `ca-certificates` |
 | Serveur, Docker | `git`, et Docker avec son module Compose (`docker compose version` doit répondre) |
-| Host Debian | `systemd`, plus `curl`, `sudo` et `ca-certificates` |
+| Host Debian | `systemd`, plus `curl` et `ca-certificates` (et `sudo` si l'on n'installe pas en `root`) |
 | Host Windows | Rien à installer : Windows PowerShell 5.1 est fourni avec Windows 10, 11 et Server 2016 ou plus récent. `winget` est facultatif, pour les applications tierces |
 
 Une Debian minimale n'a pas `curl` ni, si un mot de passe root a été choisi à l'installation, `sudo`. En `root` (`su -`), sur le serveur et sur chaque host Debian :
@@ -371,7 +371,7 @@ L'installation crée l'utilisateur système, les répertoires et le service `hom
 
 | Système | Où lancer la commande |
 |---|---|
-| Debian 12 ou 13, Raspberry Pi OS 64 bits | Terminal sur la machine, avec un compte `sudo` (la commande appelle `sudo bash`) |
+| Debian 12 ou 13, Raspberry Pi OS 64 bits | Terminal sur la machine, en `root` ou avec un compte `sudo` |
 | Windows | **PowerShell en tant qu'administrateur** |
 
 La commande vérifie l'empreinte du serveur, installe l'agent en service (`homeostat-agent` sous Debian, `HomeostatAgent` sous Windows) et l'enrôle. Le host passe **En ligne** en moins d'une minute, avec son inventaire : paquets, applications, MAJ disponibles.

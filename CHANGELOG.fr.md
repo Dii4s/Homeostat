@@ -5,6 +5,24 @@
 Ce fichier et sa version anglaise alimentent la description des Releases GitHub : une section par version, la plus récente
 en haut. La CI refuse une version absente de l'un des deux.
 
+## À venir
+
+- **Failles (CVE) facultatives** : désactivées par défaut, à l'installation comme à la mise à niveau. Pour les activer : **Intégrations → Failles (CVE)**, où le volume téléchargé et la mémoire utilisée sont annoncés avant.
+- **Failles Debian** : la liste utilisée par la 0.3.14 s'arrêtait à octobre 2024. Homeostat lit maintenant celle qui est tenue à jour, et refuse une liste trop ancienne au lieu de la croire à jour.
+- **Failles Windows** : les bulletins de Microsoft n'étaient jamais lus, et téléchargés pour rien toutes les 2 heures. Une réponse illisible n'est plus redemandée avant le lendemain.
+- **Conteneurs LXC** : le redémarrage est bien vu. Avant, une alerte « Redémarrage non confirmé » s'ouvrait à tort, et la vérification après patch n'était pas lancée.
+- **`smartmontools`** : proposé seulement si la machine a un disque lisible, donc plus sur un Raspberry Pi avec carte SD. Son service est désactivé s'il ne trouve rien à surveiller, au lieu de rester en échec.
+- **Santé des disques** : les disques VirtIO d'une machine virtuelle Windows ne sont plus montrés, « 0 » devient « Disque 0 », « Aucun disque lisible » est écrit quand c'est le cas, et l'usure est masquée quand `smartctl` ne connaît pas le modèle.
+- **Ajout d'une machine Debian** : la commande marche aussi en root sans `sudo`.
+- **Homepage** : l'adresse d'Homeostat se change dans la fenêtre du bloc à coller.
+- **Scripts** : exemples PowerShell pour une machine Windows.
+
+**Mise à niveau** : le serveur d'abord, puis les agents.
+
+- **Failles (CVE)** : à réactiver si vous les utilisiez. Les anciennes listes sont effacées.
+- **Agents** : « Mettre à jour l'agent » pour les conteneurs LXC, `smartmontools` et les disques virtuels.
+- **Raspberry Pi en alerte à cause de `smartmontools`** : `sudo apt remove smartmontools`.
+
 ## 0.3.14
 
 - **Sources des mises à jour** : pour chaque machine Debian, la liste de ses dépôts apt, avec le fichier qui les déclare et s'ils répondent. Chaque mise à jour indique le dépôt d'où elle vient. Homeostat ne change rien sur la machine.

@@ -30,7 +30,8 @@ pub async fn report(paths: &Paths, cache: &Cache, force: bool) -> Option<SmartRe
 /// Disque émulé par un hyperviseur : ce qu'il annonce ne veut rien dire.
 fn emulated(model: &str) -> bool {
     let m = model.to_ascii_lowercase();
-    ["qemu", "vbox", "vmware", "virtual", "msft"]
+    // « Red Hat VirtIO » : disque VirtIO vu par Windows.
+    ["qemu", "vbox", "vmware", "virtual", "virtio", "msft"]
         .iter()
         .any(|k| m.contains(k))
 }
@@ -111,10 +112,11 @@ async fn read(_paths: &Paths, old: Option<&SmartReport>) -> Option<SmartReport> 
     let scan = match run("smartctl", &["--scan", "-j"], APT_ENV, WAIT).await {
         Ok(o) => serde_json::from_str::<Value>(&o.stdout).unwrap_or_default(),
         Err(_) => {
-            return physical.then(|| SmartReport {
+            let any = has_disk(std::path::Path::new("/sys/block"));
+            return (physical && any).then(|| SmartReport {
                 tool_missing: true,
                 ..Default::default()
-            })
+            });
         }
     };
     let mut disks: Vec<DiskHealth> = vec![];
@@ -163,6 +165,23 @@ async fn read(_paths: &Paths, old: Option<&SmartReport>) -> Option<SmartReport> 
     })
 }
 
+/// Un disque que SMART peut lire : ni carte SD, ni clé USB, ni disque virtuel.
+#[cfg(not(windows))]
+fn has_disk(sys: &std::path::Path) -> bool {
+    let read = |p: std::path::PathBuf| std::fs::read_to_string(p).unwrap_or_default();
+    std::fs::read_dir(sys)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|d| {
+            let name = d.file_name();
+            let name = name.to_string_lossy();
+            (name.starts_with("sd") || name.starts_with("nvme") || name.starts_with("hd"))
+                && read(d.path().join("removable")).trim() != "1"
+                && read(d.path().join("size")).trim() != "0"
+        })
+}
+
 #[cfg_attr(windows, allow(dead_code))]
 fn asleep(j: &Value) -> bool {
     j["smartctl"]["messages"]
@@ -199,7 +218,11 @@ fn parse_smartctl(j: &Value, device: String) -> DiskHealth {
             .or_else(|| a["raw"]["value"].as_u64())
     };
     let nvme = &j["nvme_smart_health_information_log"];
+    // Hors de sa base, smartctl devine le sens de ces attributs : mieux vaut ne rien dire.
     let life = || {
+        if j["in_smartctl_database"] == false {
+            return None;
+        }
         let a = attrs
             .iter()
             .find(|a| a["name"].as_str().is_some_and(|n| LIFE_LEFT.contains(&n)))?;
@@ -302,6 +325,39 @@ mod tests {
                 && emulated("Msft Virtual Disk")
                 && !emulated("WDC WD140EDFZ")
         );
+        assert!(emulated("Red Hat VirtIO"));
+        // Modèle inconnu de smartctl : l'usure n'est pas sûre, le reste est gardé.
+        let unknown = parse_smartctl(
+            &json!({
+                "device": {"protocol": "ATA"}, "model_name": "SSD 256GB", "rotation_rate": 0,
+                "in_smartctl_database": false, "smart_status": {"passed": true},
+                "ata_smart_attributes": {"table": [
+                    {"id": 5, "value": 100, "raw": {"value": 0, "string": "0"}},
+                    {"id": 177, "value": 3, "raw": {"value": 1800, "string": "1800"}}
+                ]}
+            }),
+            "/dev/sda".into(),
+        );
+        assert_eq!((unknown.wear, unknown.reallocated), (None, Some(0)));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_sd_card_or_a_usb_stick_is_not_a_readable_disk() {
+        let sys = std::env::temp_dir().join(format!("homeostat-block-{}", std::process::id()));
+        let disk = |name: &str, removable: &str, size: &str| {
+            std::fs::create_dir_all(sys.join(name)).unwrap();
+            std::fs::write(sys.join(name).join("removable"), removable).unwrap();
+            std::fs::write(sys.join(name).join("size"), size).unwrap();
+        };
+        assert!(!has_disk(&sys));
+        disk("mmcblk0", "0\n", "62333952\n");
+        disk("sda", "1\n", "30000000\n"); // clé USB
+        disk("sdb", "0\n", "0\n"); // lecteur de cartes vide
+        assert!(!has_disk(&sys));
+        disk("nvme0n1", "0\n", "1000215216\n");
+        assert!(has_disk(&sys));
+        std::fs::remove_dir_all(&sys).unwrap();
     }
 
     #[test]

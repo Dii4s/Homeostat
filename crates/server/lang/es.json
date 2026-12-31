@@ -1281,7 +1281,6 @@
   "Téléchargement en cours": "Descarga en curso",
   "aucune pour le moment": "ninguna por ahora",
   "Télécharger maintenant": "Descargar ahora",
-  "Montre les failles corrigées par chaque mise à jour en attente. Les listes de Debian, de Microsoft et de la CISA sont téléchargées une fois par jour ; rien de votre parc n'est envoyé.": "Muestra las vulnerabilidades corregidas por cada actualización pendiente. Las listas de Debian, de Microsoft y de la CISA se descargan una vez al día; no se envía nada de su parque.",
   "Listes": "Listas",
   "Recherche des failles activée": "Búsqueda de vulnerabilidades activada",
   "Désactiver les failles": "Desactivar las vulnerabilidades",
@@ -1302,7 +1301,17 @@
   "Conservation": "Conservación",
   "{0} au plus": "{0} como máximo",
   "Durée enregistrée": "Duración guardada",
-  "{0} : {1} failles <1>({2})</1>": "{0}: {1} vulnerabilidades <1>({2})</1>"
+  "{0} : {1} failles <1>({2})</1>": "{0}: {1} vulnerabilidades <1>({2})</1>",
+  "Disque {0}": "Disco {0}",
+  "Stop-Service Spooler": "Stop-Service Spooler",
+  "Start-Service Spooler": "Start-Service Spooler",
+  "Aucun disque lisible sur cette machine.": "Ningún disco legible en esta máquina.",
+  "Environ 100 Mo par jour avec des machines Debian. Avec des machines Windows, environ 200 Mo la première fois, puis 50 Mo par jour.": "Unos 100 MB al día con máquinas Debian. Con máquinas Windows, unos 200 MB la primera vez y después 50 MB al día.",
+  "Montre les failles corrigées par chaque mise à jour en attente. Une fois activé, le serveur télécharge chaque jour les listes de Debian, de Microsoft et de la CISA ; rien de votre parc n'est envoyé.": "Muestra las vulnerabilidades corregidas por cada actualización pendiente. Una vez activado, el servidor descarga cada día las listas de Debian, de Microsoft y de la CISA; no se envía nada de su parque.",
+  "Activer les failles": "Activar las vulnerabilidades",
+  "Le premier téléchargement part tout de suite : environ 100 Mo pour Debian, 200 Mo pour Windows, selon les machines du parc. Ensuite, 100 et 50 Mo par jour. Le serveur utilise environ 100 Mo de mémoire en plus pendant le téléchargement, 20 Mo ensuite, et 100 Mo de disque le temps de lire les listes.": "La primera descarga empieza enseguida: unos 100 MB para Debian y 200 MB para Windows, según las máquinas del parque. Después, 100 y 50 MB al día. El servidor usa unos 100 MB más de memoria durante la descarga, 20 MB después, y 100 MB de disco mientras se leen las listas.",
+  "Adresse d'Homeostat, vue depuis Homepage": "Dirección de Homeostat, vista desde Homepage",
+  "Si les compteurs restent à « - », Homepage ne joint pas cette adresse : mettez le nom ou l'adresse IP du serveur sur votre réseau.": "Si los contadores se quedan en «-», Homepage no puede acceder a esta dirección: ponga el nombre o la dirección IP del servidor en su red."
  },
  "server": {
   "1 MAJ de sécurité": "1 actualización de seguridad",
@@ -1827,7 +1836,6 @@
   "Version installée : {}. Nouveautés et commande de mise à jour : dans Homeostat, cliquer sur la version à côté du logo.": "Versión instalada: {0}. Novedades y comando de actualización: en Homeostat, haga clic en la versión junto al logotipo.",
   "base de données occupée, réessayez": "base de datos ocupada, inténtelo de nuevo",
   "Vérification #{} en échec : {}": "Comprobación n.º {0} fallida: {1}",
-  "aucune faille dans la liste de {}": "ninguna vulnerabilidad en la lista de {0}",
   "{} injoignable": "{0} inaccesible",
   "{} répond {}": "{0} responde {1}",
   "liste illisible": "lista ilegible",
@@ -1888,7 +1896,15 @@
   "smartmontools : seulement pour une machine Debian physique qui ne l'a pas": "smartmontools: solo para una máquina Debian física que no lo tiene",
   "action inconnue (scan, upgrade, reboot, repair, containers, agent, check, disk_tools)": "acción desconocida (scan, upgrade, reboot, repair, containers, agent, check, disk_tools)",
   "rien à installer sous Windows": "nada que instalar en Windows",
-  "installation de smartmontools": "instalación de smartmontools"
+  "installation de smartmontools": "instalación de smartmontools",
+  "{} : format inattendu ({})": "{0}: formato inesperado ({1})",
+  "{} : liste illisible ({})": "{0}: lista ilegible ({1})",
+  "{} : liste trop ancienne, datée du {}": "{0}: lista demasiado antigua, del {1}",
+  "{} : aucune faille pour Debian {}": "{0}: ninguna vulnerabilidad para Debian {1}",
+  "{} : aucun KB dans le bulletin {}": "{0}: ningún KB en el boletín {1}",
+  "Disque {}": "Disco {0}",
+  "Le service smartmontools ne trouve aucun disque à surveiller et s'arrête en erreur : il est désactivé. Homeostat ne se sert que de la commande smartctl.": "El servicio smartmontools no encuentra ningún disco que vigilar y se detiene con error: queda desactivado. Homeostat solo usa el comando smartctl.",
+  "smartmontools est installé, mais son service reste en échec": "smartmontools está instalado, pero su servicio sigue en error"
  },
  "scripts": {
   "option inconnue: ": "opción desconocida: ",

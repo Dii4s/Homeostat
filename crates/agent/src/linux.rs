@@ -1259,7 +1259,38 @@ pub fn parse_btime(stat: &str) -> Option<chrono::DateTime<chrono::Utc>> {
 }
 
 fn boot_time() -> Option<chrono::DateTime<chrono::Utc>> {
-    parse_btime(&std::fs::read_to_string("/proc/stat").ok()?)
+    first_process_start().or_else(|| parse_btime(&std::fs::read_to_string("/proc/stat").ok()?))
+}
+
+/// Démarrage du premier processus : celui de la machine, ou du conteneur. Dans un conteneur
+/// LXC, `/proc/stat` donne l'heure de l'hôte, qui ne change pas quand le conteneur redémarre.
+fn first_process_start() -> Option<chrono::DateTime<chrono::Utc>> {
+    let ticks = parse_start_ticks(&std::fs::read_to_string("/proc/1/stat").ok()?)?;
+    let mut t = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY : l'horloge existe depuis Linux 2.6.39 et `t` est un `timespec` valide.
+    let (got, hz) = unsafe {
+        (
+            libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut t),
+            libc::sysconf(libc::_SC_CLK_TCK),
+        )
+    };
+    if got != 0 || hz <= 0 {
+        return None;
+    }
+    // Les deux partent du démarrage de l'hôte.
+    #[allow(clippy::unnecessary_cast)]
+    let age = t.tv_sec as i64 * 1000 + t.tv_nsec as i64 / 1_000_000 - ticks * 1000 / hz as i64;
+    Some(chrono::Utc::now() - chrono::Duration::milliseconds(age.max(0)))
+}
+
+/// Champ 22 de `/proc/<pid>/stat` : démarrage du processus, en battements d'horloge. Le nom
+/// du programme, entre parenthèses, peut contenir des espaces.
+fn parse_start_ticks(stat: &str) -> Option<i64> {
+    let (_, rest) = stat.rsplit_once(')')?;
+    rest.split_whitespace().nth(19)?.parse().ok()
 }
 
 /// Unités systemd en échec (`systemctl list-units --state=failed --plain --no-legend`).
@@ -1500,16 +1531,60 @@ pub async fn disk_tools(ctx: Option<&UnitCtx>, log: &mut String) -> Option<Strin
     match run_pkg(ctx, "apt-get", &args, Duration::from_secs(1800)).await {
         Ok(out) => {
             log.push_str(&out.combined());
-            (!out.ok()).then(|| {
-                format!(
+            if !out.ok() {
+                return Some(format!(
                     "apt-get a échoué (code {}) : {}",
                     out.code,
                     apt_error_message(&out.combined())
-                )
-            })
+                ));
+            }
+            quiet_smartd(log).await
         }
         Err(e) => Some(format!("apt-get : {e:#}")),
     }
+}
+
+/// Le paquet lance aussi un service de surveillance, qui s'arrête en erreur quand il ne trouve
+/// aucun disque à suivre. Homeostat ne se sert que de `smartctl` : ne pas laisser derrière soi
+/// un service en échec. Rend l'erreur s'il le reste.
+async fn quiet_smartd(log: &mut String) -> Option<String> {
+    const SERVICE: &str = "smartmontools.service";
+    const WAIT: Duration = Duration::from_secs(60);
+    if !has_systemd() {
+        return None;
+    }
+    let systemctl = |args: &'static [&'static str]| run("systemctl", args, APT_ENV, WAIT);
+    let mut state = String::new();
+    for _ in 0..10 {
+        state = match systemctl(&["is-active", SERVICE]).await {
+            Ok(o) => o.stdout.trim().to_string(),
+            Err(_) => return None,
+        };
+        if state != "activating" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    if state != "failed" {
+        return None;
+    }
+    log.push_str(
+        "\nLe service smartmontools ne trouve aucun disque à surveiller et s'arrête en erreur : il est désactivé. Homeostat ne se sert que de la commande smartctl.\n",
+    );
+    for args in [
+        &["disable", "--now", SERVICE] as &[&str],
+        &["reset-failed", SERVICE],
+    ] {
+        match run("systemctl", args, APT_ENV, WAIT).await {
+            Ok(o) if o.ok() => log.push_str(&o.combined()),
+            Ok(o) => {
+                log.push_str(&o.combined());
+                return Some("smartmontools est installé, mais son service reste en échec".into());
+            }
+            Err(e) => return Some(format!("systemctl : {e:#}")),
+        }
+    }
+    None
 }
 
 /// Nettoyage après un patch réussi : `apt-get autoremove` (paquets devenus inutiles,
@@ -2060,6 +2135,17 @@ a-la-main:
             "2025-12-21T23:00:00+00:00"
         );
         assert!(parse_btime("cpu 1\n").is_none());
+        let pid1 = "1 (a) b (x) S 0 1 1 0 -1 4194560 9 8 7 6 5 4 3 2 20 0 1 0 13320000 169 3\n";
+        assert_eq!(parse_start_ticks(pid1), Some(13320000));
+        assert!(parse_start_ticks("").is_none());
+        // Un processus ne démarre ni avant la machine, ni dans le futur.
+        let start = first_process_start().unwrap();
+        assert!(start <= chrono::Utc::now());
+        assert!(
+            start
+                >= parse_btime(&std::fs::read_to_string("/proc/stat").unwrap()).unwrap()
+                    - chrono::Duration::seconds(5)
+        );
         let out = "● nginx.service loaded failed failed A high performance web server\n\
                    systemd-networkd-wait-online.service loaded failed failed Wait for Network\n";
         assert_eq!(

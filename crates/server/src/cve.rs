@@ -1,7 +1,9 @@
 //! Failles corrigées par chaque mise à jour, d'après des listes publiques téléchargées
-//! entières : rien de ce qui est installé dans le parc ne sort du serveur.
+//! entières : rien de ce qui est installé dans le parc ne sort du serveur. Facultatif : rien
+//! n'est téléchargé tant qu'un administrateur ne l'a pas activé.
 //!
-//! - Debian : liste OSV d'une version de Debian (reprise du suivi de sécurité de Debian) ;
+//! - Debian : liste OSV de toutes les versions de Debian (reprise du suivi de sécurité de
+//!   Debian). Celle d'une seule version (« Debian:13 ») n'est plus tenue à jour depuis 2024 ;
 //! - Windows : bulletins mensuels du MSRC, qui relient chaque KB à ses failles ;
 //! - CISA KEV : failles exploitées dans la nature.
 
@@ -10,7 +12,7 @@ use crate::integrations::{load, record};
 use crate::state::{ApiError, ApiResult, AppState, Shared};
 use crate::support::debian_release;
 use crate::web::auth::CurrentUser;
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::Json;
@@ -31,11 +33,20 @@ const KEEP_DEFAULT: i64 = 7;
 const KEEP_MAX: i64 = 90;
 const EVERY_HOURS: i64 = 24;
 const RETRY_HOURS: i64 = 2;
+/// Une liste reçue, ou illisible, depuis moins longtemps n'est pas reprise.
+const FRESH_HOURS: i64 = 20;
+/// Une liste qui n'a pas changé depuis n'est plus tenue à jour par sa source.
+const STALE_DAYS: i64 = 14;
+const KEV_STALE_DAYS: i64 = 60;
+/// Liste Debian dans `State_` : la même pour toutes les versions.
+const DEBIAN: &str = "debian";
 /// Bulletins Windows relus : un KB cumulatif n'est décrit que dans celui de son mois.
 const MONTHS: u32 = 4;
 /// Une liste Debian fait 45 Mo compressée. Au-delà, quelque chose ne va pas.
 const MAX_DOWNLOAD: u64 = 400 * 1024 * 1024;
 const MAX_ENTRY: u64 = 32 * 1024 * 1024;
+/// Bulletin décompressé.
+const MAX_JSON: u64 = 1024 * 1024 * 1024;
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -47,7 +58,21 @@ struct State_ {
     etags: BTreeMap<String, String>,
     /// Dernière fois où chaque liste a été reçue, ou confirmée inchangée.
     got: BTreeMap<String, String>,
+    /// Date donnée par la source à chaque liste.
+    dates: BTreeMap<String, String>,
+    /// Listes reçues mais inutilisables : quand, et pourquoi.
+    bad: BTreeMap<String, (String, String)>,
 }
+
+/// La source a répondu, mais pas avec une liste utilisable : inutile d'insister avant demain.
+#[derive(Debug)]
+struct Unusable(String);
+impl std::fmt::Display for Unusable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Unusable {}
 
 /// Faille corrigée par une MAJ, telle qu'enregistrée et montrée.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -192,88 +217,223 @@ fn cvss3(vector: &str) -> Option<f64> {
 // Lecture des listes
 // ---------------------------------------------------------------------------
 
-/// Failles d'un avis OSV pour une version de Debian.
-fn parse_osv(v: &Value, ecosystem: &str, exploited: &HashSet<String>, out: &mut Vec<Entry>) {
-    let Some(id) = v["id"].as_str().filter(|_| v["withdrawn"].is_null()) else {
-        return;
-    };
-    // « CVE-2026-1 », ou « DEBIAN-CVE-2026-1 ».
-    let cve = id.strip_prefix("DEBIAN-").unwrap_or(id);
-    let list = |v: &Value| v.as_array().cloned().unwrap_or_default();
-    let score = list(&v["severity"])
-        .iter()
-        .filter_map(|s| cvss3(s["score"].as_str()?))
-        .next();
-    for a in list(&v["affected"]) {
-        let (Some(package), Some(eco)) = (
-            a["package"]["name"].as_str(),
-            a["package"]["ecosystem"].as_str(),
-        ) else {
-            continue;
+// Seuls les champs utiles sont gardés en lecture : un bulletin fait plusieurs dizaines de Mo.
+
+fn nullable<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::deserialize(d)?.unwrap_or_default())
+}
+
+/// Avis OSV.
+#[derive(Deserialize)]
+struct Osv {
+    id: String,
+    withdrawn: Option<String>,
+    #[serde(default, deserialize_with = "nullable")]
+    upstream: Vec<String>,
+    #[serde(default, deserialize_with = "nullable")]
+    severity: Vec<Severity>,
+    #[serde(default, deserialize_with = "nullable")]
+    affected: Vec<Affected>,
+}
+#[derive(Deserialize)]
+struct Severity {
+    #[serde(default)]
+    score: String,
+}
+#[derive(Deserialize)]
+struct Affected {
+    package: Option<Package>,
+    #[serde(default, deserialize_with = "nullable")]
+    ranges: Vec<Range>,
+    ecosystem_specific: Option<Specific>,
+}
+#[derive(Deserialize)]
+struct Package {
+    name: String,
+    ecosystem: String,
+}
+#[derive(Deserialize)]
+struct Range {
+    #[serde(default, deserialize_with = "nullable")]
+    events: Vec<Event>,
+}
+#[derive(Deserialize)]
+struct Event {
+    fixed: Option<String>,
+}
+#[derive(Deserialize)]
+struct Specific {
+    urgency: Option<String>,
+}
+
+/// Failles de quelques versions de Debian (« 13 »).
+#[derive(Default)]
+struct Debian {
+    releases: BTreeSet<String>,
+    found: BTreeMap<String, BTreeMap<(String, String), Entry>>,
+    /// Failles suivies une par une (version, faille), même sans correctif.
+    tracked: HashSet<(String, String)>,
+    /// Ce que disent les annonces groupées (DSA, DLA).
+    notices: Vec<(String, Entry)>,
+}
+
+impl Debian {
+    fn new(releases: BTreeSet<String>) -> Self {
+        Debian {
+            releases,
+            ..Default::default()
+        }
+    }
+
+    fn add(&mut self, v: Osv, exploited: &HashSet<String>) {
+        if v.withdrawn.is_some() {
+            return;
+        }
+        // « CVE-2026-1 » ou « DEBIAN-CVE-2026-1 » ; « DSA-1000-1 » en cite plusieurs.
+        let id = v.id.strip_prefix("DEBIAN-").unwrap_or(&v.id);
+        let single = id.starts_with("CVE-");
+        let cves: Vec<&str> = if single {
+            vec![id]
+        } else {
+            v.upstream
+                .iter()
+                .map(String::as_str)
+                .filter(|c| c.starts_with("CVE-"))
+                .collect()
         };
-        // Debian classe « unimportant » ce qui ne touche pas ses paquets en pratique.
-        if eco != ecosystem || a["ecosystem_specific"]["urgency"] == "unimportant" {
-            continue;
+        let score = v.severity.iter().find_map(|s| cvss3(&s.score));
+        for a in &v.affected {
+            let Some(p) = &a.package else { continue };
+            let Some(release) = p
+                .ecosystem
+                .strip_prefix("Debian:")
+                .filter(|r| self.releases.contains(*r))
+            else {
+                continue;
+            };
+            if single {
+                self.tracked.insert((release.into(), id.into()));
+            }
+            // Debian classe « unimportant » ce qui ne touche pas ses paquets en pratique.
+            let urgency = a.ecosystem_specific.as_ref();
+            if urgency.is_some_and(|e| e.urgency.as_deref() == Some("unimportant")) {
+                continue;
+            }
+            let mut events = a.ranges.iter().flat_map(|r| &r.events);
+            let Some(fixed) = events.find_map(|e| e.fixed.clone()).filter(|f| f != "0") else {
+                continue;
+            };
+            for cve in &cves {
+                let e = Entry {
+                    package: p.name.clone(),
+                    cve: cve.to_string(),
+                    fixed: fixed.clone(),
+                    score,
+                    exploited: exploited.contains(*cve),
+                };
+                if single {
+                    self.keep(release, e);
+                } else {
+                    self.notices.push((release.into(), e));
+                }
+            }
         }
-        let fixed = list(&a["ranges"])
-            .iter()
-            .flat_map(|r| list(&r["events"]))
-            .find_map(|e| e["fixed"].as_str().map(String::from));
-        if let Some(fixed) = fixed.filter(|f| f != "0") {
-            out.push(Entry {
-                package: package.into(),
-                cve: cve.into(),
-                fixed,
-                score,
-                exploited: exploited.contains(cve),
-            });
+    }
+
+    fn keep(&mut self, release: &str, e: Entry) {
+        let list = self.found.entry(release.into()).or_default();
+        list.insert((e.package.clone(), e.cve.clone()), e);
+    }
+
+    /// Une annonce ne sert que pour une faille qui n'a pas son propre suivi : les vieilles
+    /// versions de Debian n'en ont pas.
+    fn finish(mut self) -> BTreeMap<String, Vec<Entry>> {
+        for (release, e) in std::mem::take(&mut self.notices) {
+            if !self.tracked.contains(&(release.clone(), e.cve.clone())) {
+                self.keep(&release, e);
+            }
         }
+        let lists = self.found.into_iter();
+        lists.map(|(r, l)| (r, l.into_values().collect())).collect()
     }
 }
 
-/// Archive OSV d'un écosystème : un fichier JSON par faille.
+/// Archive OSV de Debian : un fichier JSON par faille.
 fn read_osv(
     zip: impl Read + Seek,
-    ecosystem: &str,
+    releases: BTreeSet<String>,
     exploited: &HashSet<String>,
-) -> Result<Vec<Entry>> {
-    let mut zip = zip::ZipArchive::new(zip).context("archive illisible")?;
-    let mut out = vec![];
+) -> Result<BTreeMap<String, Vec<Entry>>> {
+    let mut zip = zip::ZipArchive::new(zip)?;
+    let mut out = Debian::new(releases);
     let mut text = Vec::new();
     for i in 0..zip.len() {
         let f = zip.by_index(i)?;
         text.clear();
         f.take(MAX_ENTRY).read_to_end(&mut text)?;
-        if let Ok(v) = serde_json::from_slice::<Value>(&text) {
-            parse_osv(&v, ecosystem, exploited, &mut out);
+        if let Ok(v) = serde_json::from_slice::<Osv>(&text) {
+            out.add(v, exploited);
         }
     }
-    if out.is_empty() {
-        bail!("aucune faille dans la liste de {ecosystem}");
-    }
-    Ok(out)
+    Ok(out.finish())
 }
 
 /// Bulletin mensuel du MSRC : failles corrigées par chaque KB.
-fn parse_msrc(v: &Value, exploited: &HashSet<String>) -> Vec<Entry> {
-    let list = |v: &Value| v.as_array().cloned().unwrap_or_default();
+#[derive(Deserialize)]
+struct Msrc {
+    #[serde(rename = "Vulnerability", default, deserialize_with = "nullable")]
+    flaws: Vec<Flaw>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Flaw {
+    #[serde(rename = "CVE")]
+    cve: Option<String>,
+    #[serde(rename = "CVSSScoreSets", default, deserialize_with = "nullable")]
+    scores: Vec<Score>,
+    #[serde(default, deserialize_with = "nullable")]
+    threats: Vec<Described>,
+    #[serde(default, deserialize_with = "nullable")]
+    remediations: Vec<Described>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Score {
+    base_score: Option<f64>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Described {
+    description: Option<Text>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Text {
+    value: Option<String>,
+}
+impl Described {
+    fn text(&self) -> &str {
+        let d = self.description.as_ref();
+        d.and_then(|d| d.value.as_deref()).unwrap_or("").trim()
+    }
+}
+
+fn parse_msrc(v: &Msrc, exploited: &HashSet<String>) -> Vec<Entry> {
     let mut found: BTreeMap<(String, String), Entry> = BTreeMap::new();
-    for x in list(&v["Vulnerability"]) {
-        let Some(cve) = x["CVE"].as_str().filter(|c| c.starts_with("CVE-")) else {
+    for x in &v.flaws {
+        let Some(cve) = x.cve.as_deref().filter(|c| c.starts_with("CVE-")) else {
             continue;
         };
-        let score = list(&x["CVSSScoreSets"])
-            .iter()
-            .filter_map(|s| s["BaseScore"].as_f64())
-            .fold(None, |m: Option<f64>, s| Some(m.map_or(s, |m| m.max(s))));
-        let known = exploited.contains(cve)
-            || list(&x["Threats"]).iter().any(|t| {
-                t["Description"]["Value"]
-                    .as_str()
-                    .is_some_and(|d| d.split(';').any(|p| p.trim() == "Exploited:Yes"))
-            });
-        for r in list(&x["Remediations"]) {
-            let kb = r["Description"]["Value"].as_str().unwrap_or("").trim();
+        let score = x.scores.iter().filter_map(|s| s.base_score);
+        let score = score.fold(None, |m: Option<f64>, s| Some(m.map_or(s, |m| m.max(s))));
+        let said = |t: &Described| t.text().split(';').any(|p| p.trim() == "Exploited:Yes");
+        let known = exploited.contains(cve) || x.threats.iter().any(said);
+        for r in &x.remediations {
+            let kb = r.text();
             if kb.len() < 6 || !kb.bytes().all(|b| b.is_ascii_digit()) {
                 continue; // « Release Notes », « Click to Run »…
             }
@@ -293,13 +453,17 @@ fn parse_msrc(v: &Value, exploited: &HashSet<String>) -> Vec<Entry> {
     found.into_values().collect()
 }
 
-fn parse_kev(v: &Value) -> HashSet<String> {
-    v["vulnerabilities"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|x| x["cveID"].as_str().map(String::from))
-        .collect()
+/// Catalogue KEV de la CISA.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Kev {
+    date_released: Option<String>,
+    vulnerabilities: Vec<KevEntry>,
+}
+#[derive(Deserialize)]
+struct KevEntry {
+    #[serde(rename = "cveID")]
+    cve: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -456,18 +620,30 @@ impl Drop for Temp {
     }
 }
 
+/// Liste reçue, encore à lire.
+struct Download {
+    file: Temp,
+    /// Pour les messages d'erreur.
+    host: String,
+    gzip: bool,
+    etag: Option<String>,
+    date: Option<DateTime<Utc>>,
+}
+
 /// Télécharge une liste. `None` : inchangée depuis la dernière fois.
 async fn download(
     st: &AppState,
     url: &str,
+    accept: &str,
     etag: Option<&String>,
-) -> Result<Option<(Temp, Option<String>)>> {
+) -> Result<Option<Download>> {
     use tokio::io::AsyncWriteExt;
     let host = url.split('/').nth(2).unwrap_or(url).to_string();
     let mut req = st
         .http
         .get(url)
-        .header("Accept", "application/json, */*;q=0.5")
+        .header("Accept", accept)
+        .header("Accept-Encoding", "gzip")
         .timeout(std::time::Duration::from_secs(900));
     if let Some(e) = etag {
         req = req.header("If-None-Match", e);
@@ -482,11 +658,21 @@ async fn download(
     if !r.status().is_success() {
         bail!("{host} répond {}", r.status().as_u16());
     }
-    let etag = r
-        .headers()
-        .get("etag")
-        .and_then(|v| v.to_str().ok())
-        .map(String::from);
+    let header = |k: &str| {
+        let v = r.headers().get(k).and_then(|v| v.to_str().ok());
+        v.map(String::from)
+    };
+    // Vu d'avance : inutile de recevoir des dizaines de Mo qu'on ne saura pas lire.
+    let kind = header("content-type").unwrap_or_default();
+    if ["xml", "html"].iter().any(|k| kind.contains(k)) {
+        let kind = kind.split(';').next().unwrap_or("").trim().to_string();
+        return Err(Unusable(format!("{host} : format inattendu ({kind})")).into());
+    }
+    let gzip = header("content-encoding").is_some_and(|e| e.contains("gzip"));
+    let etag = header("etag");
+    let date = header("last-modified")
+        .and_then(|d| DateTime::parse_from_rfc2822(&d).ok())
+        .map(|d| d.with_timezone(&Utc));
     let file = Temp(
         st.cfg
             .server
@@ -500,20 +686,62 @@ async fn download(
     })? {
         size += chunk.len() as u64;
         if size > MAX_DOWNLOAD {
-            bail!("{host} : liste trop grosse");
+            return Err(Unusable(format!("{host} : liste trop grosse")).into());
         }
         out.write_all(&chunk).await?;
     }
     out.flush().await?;
-    Ok(Some((file, etag)))
+    Ok(Some(Download {
+        file,
+        host,
+        gzip,
+        etag,
+        date,
+    }))
 }
 
-async fn json_of(file: Temp) -> Result<Value> {
-    tokio::task::spawn_blocking(move || {
-        let f = std::io::BufReader::new(std::fs::File::open(&file.0)?);
-        serde_json::from_reader(f).context("liste illisible")
-    })
-    .await?
+impl Download {
+    /// Lit la liste hors de la boucle d'événements, puis efface le fichier.
+    async fn read<T: Send + 'static>(
+        self,
+        f: impl FnOnce(std::fs::File) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let host = self.host;
+        let r = tokio::task::spawn_blocking(move || {
+            let file = self.file;
+            f(std::fs::File::open(&file.0)?)
+        });
+        let r = r.await?;
+        r.map_err(|e| Unusable(format!("{host} : liste illisible ({e:#})")).into())
+    }
+
+    async fn json<T: serde::de::DeserializeOwned + Send + 'static>(self) -> Result<T> {
+        let gzip = self.gzip;
+        self.read(move |f| {
+            let f: Box<dyn Read> = if gzip {
+                Box::new(flate2::read::GzDecoder::new(f))
+            } else {
+                Box::new(f)
+            };
+            read_json(f)
+        })
+        .await
+    }
+}
+
+/// JSON lu au fil de l'eau, précédé ou non d'une marque d'ordre des octets.
+fn read_json<T: serde::de::DeserializeOwned>(f: impl Read) -> Result<T> {
+    use std::io::BufRead;
+    let mut f = std::io::BufReader::with_capacity(64 * 1024, f.take(MAX_JSON));
+    if f.fill_buf()?.starts_with(b"\xEF\xBB\xBF") {
+        f.consume(3);
+    }
+    Ok(serde_json::from_reader(f)?)
+}
+
+/// « 2024-10-04 », lisible dans toutes les langues
+fn day(t: DateTime<Utc>) -> String {
+    t.format("%Y-%m-%d").to_string()
 }
 
 /// Listes utiles au parc : `debian:13`, `windows`.
@@ -550,71 +778,177 @@ fn months(now: DateTime<Utc>) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Failles exploitées, d'après la CISA.
+async fn exploited(st: &AppState, now: DateTime<Utc>) -> Result<HashSet<String>> {
+    let url = &st.cfg.integrations.kev_url;
+    let Some(d) = download(st, url, "application/json, */*;q=0.5", None).await? else {
+        return Ok(HashSet::new());
+    };
+    let host = d.host.clone();
+    let kev: Kev = d.json().await?;
+    let date = kev.date_released.as_deref();
+    if let Some(d) = date.and_then(|d| DateTime::parse_from_rfc3339(d).ok()) {
+        fresh_enough(&host, d.with_timezone(&Utc), KEV_STALE_DAYS, now)?;
+    }
+    Ok(kev.vulnerabilities.into_iter().map(|v| v.cve).collect())
+}
+
+/// Une liste que sa source ne tient plus à jour ferait passer une MAJ urgente pour anodine.
+fn fresh_enough(host: &str, date: DateTime<Utc>, days: i64, now: DateTime<Utc>) -> Result<()> {
+    if now - date > Duration::days(days) {
+        let text = format!("{host} : liste trop ancienne, datée du {}", day(date));
+        return Err(Unusable(text).into());
+    }
+    Ok(())
+}
+
+/// Liste Debian : une archive pour toutes les versions du parc.
+async fn update_debian(
+    st: &AppState,
+    state: &mut State_,
+    releases: BTreeSet<String>,
+    kev: &HashSet<String>,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    let base = st.cfg.integrations.osv_url.trim_end_matches('/');
+    let url = format!("{base}/Debian/all.zip");
+    let products: Vec<String> = releases.iter().map(|r| format!("debian:{r}")).collect();
+    // Une version de Debian qui vient d'arriver n'est pas dans ce qui a été gardé.
+    let all = products.iter().all(|p| state.got.contains_key(p));
+    let etag = state.etags.get(DEBIAN).filter(|_| all);
+    let Some(d) = download(st, &url, "application/zip, */*;q=0.5", etag).await? else {
+        if let Some(t) = state.dates.get(DEBIAN).and_then(|t| db::parse(t)) {
+            let host = url.split('/').nth(2).unwrap_or(&url);
+            fresh_enough(host, t, STALE_DAYS, now)?;
+        }
+        products.iter().for_each(|p| state.keep(p, now));
+        return Ok(());
+    };
+    if let Some(t) = d.date {
+        fresh_enough(&d.host, t, STALE_DAYS, now)?;
+    }
+    let (host, etag, date) = (d.host.clone(), d.etag.clone(), d.date);
+    let known = kev.clone();
+    let mut lists = d.read(move |f| read_osv(f, releases, &known)).await?;
+    let mut missing = vec![];
+    for p in &products {
+        let release = p.trim_start_matches("debian:");
+        let Some(list) = lists.remove(release).filter(|l| !l.is_empty()) else {
+            missing.push(release.to_string());
+            continue;
+        };
+        store(&st.db, p, p, &list).await?;
+        state.keep(p, now);
+        let count = list.iter().map(|e| &e.cve).collect::<HashSet<_>>().len();
+        tracing::info!(product = p, failles = count, "liste des failles à jour");
+    }
+    if !missing.is_empty() {
+        let text = format!("{host} : aucune faille pour Debian {}", missing.join(", "));
+        return Err(Unusable(text).into());
+    }
+    let set = |m: &mut BTreeMap<String, String>, v: Option<String>| match v {
+        Some(v) => m.insert(DEBIAN.into(), v),
+        None => m.remove(DEBIAN),
+    };
+    set(&mut state.etags, etag);
+    set(&mut state.dates, date.map(db::fmt));
+    Ok(())
+}
+
+async fn update_windows(
+    st: &AppState,
+    state: &mut State_,
+    month: &str,
+    name: &str,
+    kev: &HashSet<String>,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    let base = st.cfg.integrations.msrc_url.trim_end_matches('/');
+    let url = format!("{base}/{name}");
+    // Avec un second choix dans cet en-tête, le MSRC répond en XML.
+    let etag = state.etags.get(month);
+    if let Some(d) = download(st, &url, "application/json", etag).await? {
+        let (host, etag) = (d.host.clone(), d.etag.clone());
+        let list = parse_msrc(&d.json::<Msrc>().await?, kev);
+        if list.is_empty() {
+            return Err(Unusable(format!("{host} : aucun KB dans le bulletin {name}")).into());
+        }
+        store(&st.db, "windows", month, &list).await?;
+        tracing::info!(
+            bulletin = name,
+            lignes = list.len(),
+            "liste des failles à jour"
+        );
+        if let Some(e) = etag {
+            state.etags.insert(month.into(), e);
+        }
+    }
+    state.keep(month, now);
+    Ok(())
+}
+
+/// Reprend les listes qui datent. `all` : toutes, sur demande.
 async fn update(
     st: &AppState,
     state: &mut State_,
     fleet: &BTreeSet<String>,
+    all: bool,
     now: DateTime<Utc>,
 ) -> Result<()> {
-    let urls = &st.cfg.integrations;
-    let mut errors = vec![];
+    let mut errors: Vec<String> = vec![];
     // Failles exploitées : sans cette liste, les autres restent utiles.
-    let kev = match download(st, &urls.kev_url, None).await {
-        Ok(Some((f, _))) => json_of(f).await.map(|v| parse_kev(&v)),
-        Ok(None) => Ok(HashSet::new()),
-        Err(e) => Err(e),
-    }
-    .unwrap_or_else(|e| {
+    let kev = exploited(st, now).await.unwrap_or_else(|e| {
         errors.push(format!("{e:#}"));
         HashSet::new()
     });
-    for r in fleet.iter().filter_map(|p| p.strip_prefix("debian:")) {
-        let product = format!("debian:{r}");
-        let url = format!("{}/Debian:{r}/all.zip", urls.osv_url.trim_end_matches('/'));
-        match download(st, &url, state.etags.get(&product)).await {
-            Ok(None) => state.keep(&product, now),
-            Ok(Some((file, etag))) => {
-                let (eco, known) = (format!("Debian:{r}"), kev.clone());
-                let read = tokio::task::spawn_blocking(move || {
-                    read_osv(std::fs::File::open(&file.0)?, &eco, &known)
-                })
-                .await?;
-                match read {
-                    Ok(list) => {
-                        store(&st.db, &product, &product, &list).await?;
-                        state.keep(&product, now);
-                        tracing::info!(product, failles = list.len(), "liste des failles à jour");
-                        if let Some(e) = etag {
-                            state.etags.insert(product, e);
-                        }
-                    }
-                    Err(e) => errors.push(format!("{e:#}")),
-                }
-            }
-            Err(e) => errors.push(format!("{e:#}")),
+    if all {
+        state.bad.clear();
+    }
+    let recent =
+        |at: &str, hours: i64| db::parse(at).is_some_and(|t| now - t < Duration::hours(hours));
+    let releases: BTreeSet<String> = fleet
+        .iter()
+        .filter_map(|p| p.strip_prefix("debian:").map(String::from))
+        .collect();
+    let known = |state: &State_, list: &str, hours: i64| {
+        !all && state.got.get(list).is_some_and(|t| recent(t, hours))
+    };
+    let current = releases
+        .iter()
+        .all(|r| known(state, &format!("debian:{r}"), FRESH_HOURS));
+    if !current {
+        if let Some((_, why)) = state.bad.get(DEBIAN).filter(|b| recent(&b.0, FRESH_HOURS)) {
+            errors.push(why.clone());
+        } else {
+            let r = update_debian(st, state, releases, &kev, now).await;
+            state.note(DEBIAN, r, &mut errors, now);
         }
     }
     if fleet.contains("windows") {
+        // Un ancien bulletin ne bouge presque plus : une fois par semaine suffit, mais avant
+        // que la durée de conservation ne l'efface.
+        let old = (keep_days(&st.db).await?.min(7) * 24 - 4).max(FRESH_HOURS);
         for (i, (m, name)) in months(now).iter().enumerate() {
-            let url = format!("{}/{name}", urls.msrc_url.trim_end_matches('/'));
-            match download(st, &url, state.etags.get(m)).await {
-                Ok(None) => state.keep(m, now),
-                Ok(Some((file, etag))) => match json_of(file).await {
-                    Ok(v) => {
-                        store(&st.db, "windows", m, &parse_msrc(&v, &kev)).await?;
-                        state.keep(m, now);
-                        if let Some(e) = etag {
-                            state.etags.insert(m.clone(), e);
-                        }
-                    }
-                    Err(e) => errors.push(format!("{e:#}")),
-                },
-                // Le bulletin du mois n'existe pas avant son « Patch Tuesday ».
-                Err(e) if i == 0 && e.to_string().ends_with(" 404") => {}
-                Err(e) => {
-                    errors.push(format!("{e:#}"));
-                    break;
-                }
+            if known(state, m, if i == 0 { FRESH_HOURS } else { old }) {
+                continue;
+            }
+            if let Some((_, why)) = state
+                .bad
+                .get("windows")
+                .filter(|b| recent(&b.0, FRESH_HOURS))
+            {
+                errors.push(why.clone());
+                break;
+            }
+            let r = update_windows(st, state, m, name, &kev, now).await;
+            // Le bulletin du mois n'existe pas avant son « Patch Tuesday ».
+            if i == 0 && r.as_ref().is_err_and(|e| e.to_string().ends_with(" 404")) {
+                continue;
+            }
+            let failed = r.is_err();
+            state.note("windows", r, &mut errors, now);
+            if failed {
+                break; // les autres bulletins ont la même source
             }
         }
     }
@@ -644,6 +978,18 @@ impl State_ {
     fn keep(&mut self, list: &str, now: DateTime<Utc>) {
         self.got.insert(list.to_string(), db::fmt(now));
     }
+
+    /// Retient l'échec d'une source ; `bad` seulement si réessayer bientôt ne sert à rien.
+    fn note(&mut self, source: &str, r: Result<()>, errors: &mut Vec<String>, now: DateTime<Utc>) {
+        self.bad.remove(source);
+        if let Err(e) = r {
+            let why = format!("{e:#}");
+            if e.is::<Unusable>() {
+                self.bad.insert(source.into(), (db::fmt(now), why.clone()));
+            }
+            errors.push(why);
+        }
+    }
 }
 
 async fn keep_days(db: &Db) -> sqlx::Result<i64> {
@@ -659,7 +1005,7 @@ async fn purge(db: &Db, state: &mut State_, now: DateTime<Utc>) -> sqlx::Result<
         .got
         .retain(|_, at| db::parse(at).is_some_and(|t| t > limit));
     let State_ { got, etags, .. } = state;
-    etags.retain(|list, _| got.contains_key(list));
+    etags.retain(|list, _| list == DEBIAN || got.contains_key(list));
     let gone = sqlx::query("DELETE FROM cves WHERE list NOT IN (SELECT value FROM json_each(?))")
         .bind(json!(got.keys().collect::<Vec<_>>()).to_string())
         .execute(db)
@@ -718,7 +1064,8 @@ async fn run(st: &AppState) {
             db::set_setting(&st.db, KEY, &json!(s).to_string()).await?;
             return Ok(());
         }
-        let done = update(st, &mut s, &fleet, now).await;
+        let all = s.next_at.is_none();
+        let done = update(st, &mut s, &fleet, all, now).await;
         s.seen = fleet;
         let hours = if done.is_ok() {
             EVERY_HOURS
@@ -738,6 +1085,16 @@ async fn run(st: &AppState) {
     .await;
     if let Err(e) = r {
         tracing::error!("listes des failles : {e:#}");
+    }
+    release_memory();
+}
+
+/// Lire ces listes demande cent Mo que la glibc garderait ensuite pour elle.
+fn release_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY : aucune condition d'appel ; rend seulement au système la mémoire déjà libérée.
+    unsafe {
+        libc::malloc_trim(0);
     }
 }
 
@@ -791,11 +1148,14 @@ pub async fn configure(
     }
     if !b.enabled {
         clear(&st.db).await?;
-    } else if let Ok(_one) = st.cve_lock.try_lock() {
+    } else {
         // Pendant un téléchargement, c'est lui qui applique la nouvelle durée, à la fin.
-        let mut s = state(&st.db).await?;
-        purge(&st.db, &mut s, Utc::now()).await?;
-        db::set_setting(&st.db, KEY, &json!(s).to_string()).await?;
+        if let Ok(_one) = st.cve_lock.try_lock() {
+            let mut s = state(&st.db).await?;
+            purge(&st.db, &mut s, Utc::now()).await?;
+            db::set_setting(&st.db, KEY, &json!(s).to_string()).await?;
+        }
+        tick(&st).await?;
     }
     let what = if b.enabled {
         format!("activées, listes gardées {} j", keep_days(&st.db).await?)
@@ -863,24 +1223,26 @@ mod tests {
         assert_eq!(cvss3("n'importe quoi"), None);
     }
 
-    fn osv(id: &str, pkg: &str, eco: &str, fixed: Option<&str>, urgency: &str) -> Value {
+    fn osv(id: &str, pkg: &str, eco: &str, fixed: Option<&str>, urgency: &str) -> Osv {
         let mut events = vec![json!({"introduced": "0"})];
         events.extend(fixed.map(|f| json!({ "fixed": f })));
-        json!({
+        serde_json::from_value(json!({
             "id": id,
+            "upstream": ["CVE-2026-1", "CVE-2026-5", "CVE-2026-7", "DEBIAN-CVE-2026-7"],
             "severity": [{"type": "CVSS_V3", "score": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"}],
             "affected": [
                 {"ranges": []},
                 {"package": {"name": pkg, "ecosystem": eco}, "ranges": [{"type": "ECOSYSTEM", "events": events}],
                  "ecosystem_specific": {"urgency": urgency}}
             ]
-        })
+        }))
+        .unwrap()
     }
 
     #[test]
     fn only_fixed_flaws_of_this_release_are_kept() {
         let kev = HashSet::from(["CVE-2026-1".to_string()]);
-        let mut out = vec![];
+        let mut out = Debian::new(BTreeSet::from(["13".to_string()]));
         for v in [
             osv(
                 "CVE-2026-1",
@@ -906,25 +1268,30 @@ mod tests {
                 "unimportant",
             ),
             osv("CVE-2026-6", "openssl", "Debian:13", Some("0"), "low"),
+            // Annonce : seule la faille sans suivi propre en est tirée.
+            osv("DSA-6000-1", "bind9", "Debian:13", Some("9.20-1"), ""),
         ] {
-            parse_osv(&v, "Debian:13", &kev, &mut out);
+            out.add(v, &kev);
         }
-        let got: Vec<_> = out
+        let out = out.finish();
+        assert_eq!(out.len(), 1);
+        let got: Vec<_> = out["13"]
             .iter()
             .map(|e| (e.package.as_str(), e.cve.as_str(), e.score, e.exploited))
             .collect();
         assert_eq!(
             got,
             [
+                ("bind9", "CVE-2026-7", Some(9.8), false),
+                ("curl", "CVE-2026-2", Some(9.8), false),
                 ("openssl", "CVE-2026-1", Some(9.8), true),
-                ("curl", "CVE-2026-2", Some(9.8), false)
             ]
         );
     }
 
     #[test]
     fn microsoft_bulletin() {
-        let v = json!({"Vulnerability": [
+        let v = json!({"DocumentTitle": {"Value": "December 2026"}, "Vulnerability": [
             {"CVE": "CVE-2026-62221",
              "Threats": [{"Description": {"Value": "Publicly Disclosed:No;Exploited:Yes;Latest Software Release:Exploitation Detected"}, "Type": 1}],
              "CVSSScoreSets": [{"BaseScore": 7.8}, {"BaseScore": 7.0}],
@@ -932,9 +1299,12 @@ mod tests {
                 {"Description": {"Value": "5072033"}, "Type": 2, "ProductID": ["1"]},
                 {"Description": {"Value": "5072033"}, "Type": 2, "ProductID": ["2"]},
                 {"Description": {"Value": "Release Notes"}, "Type": 5}]},
+            {"CVE": "CVE-2026-1", "Threats": null, "Remediations": [{"Description": null}, {"Description": {}}]},
             {"CVE": "ADV990001", "Remediations": [{"Description": {"Value": "5072033"}}]}
         ]});
-        let r = parse_msrc(&v, &HashSet::new());
+        // Avec une marque d'ordre des octets, comme le font certains services de Microsoft.
+        let text = format!("\u{feff}{v}");
+        let r = parse_msrc(&read_json(text.as_bytes()).unwrap(), &HashSet::new());
         assert_eq!(r.len(), 1, "{r:?}");
         assert_eq!(
             (r[0].package.as_str(), r[0].score, r[0].exploited),

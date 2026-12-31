@@ -4,7 +4,7 @@
 #  Servi par le serveur sur https://<serveur>:7171/install.sh
 #  Usage (commande générée par l'interface, menu Hosts → Ajouter) :
 #    curl -fsSL -k --pinnedpubkey 'sha256//…' https://srv:7171/install.sh \
-#      | sudo bash -s -- --server https://srv:7171 --token XXX --ca-fingerprint sha256:… --pin 'sha256//…'
+#      | $([ $(id -u) = 0 ] || echo sudo) bash -s -- --server https://srv:7171 --token XXX --ca-fingerprint sha256:… --pin 'sha256//…'
 # =============================================================================
 set -euo pipefail
 

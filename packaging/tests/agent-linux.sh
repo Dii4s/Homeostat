@@ -61,7 +61,7 @@ job() { # corps → identifiant
   api POST "/hosts/$ID/actions" "$1" | jq -r .job_id
 }
 seen_since() { [ "$(date -d "$(host .last_seen)" +%s)" -gt "$SINCE" ] && echo oui || echo non; }
-install_agent() { set +e; OUT="$(bash -c "${CMD/sudo bash/bash}" 2>&1)"; CODE=$?; set -e; echo "$OUT" | sed 's/^/  | /'; }
+install_agent() { set +e; OUT="$(bash -c "$CMD" 2>&1)"; CODE=$?; set -e; echo "$OUT" | sed 's/^/  | /'; }
 
 FIRST="$(cat "$W/data/initial-admin-password")"
 login "$FIRST"
